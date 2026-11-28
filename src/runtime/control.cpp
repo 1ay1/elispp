@@ -112,6 +112,10 @@ static void define_errors() {
   define_error(Q<"json-trailing-content">, "trailing content after JSON stream", {Q<"json-parse-error">});
   define_error(Q<"json-object-too-deep">, "object cyclic or Lisp evaluation too deep", {Q<"json-error">});
   define_error(Q<"json-unavailable">, "JSON support unavailable", {E});
+  define_error(Q<"json-utf8-decode-error">, "invalid utf-8 encoding", {Q<"json-error">});
+  define_error(Q<"json-invalid-surrogate-error">, "invalid surrogate pair", {Q<"json-error">});
+  define_error(Q<"json-number-out-of-range">, "number out of range", {Q<"json-error">});
+  define_error(Q<"json-escape-sequence-error">, "invalid escape sequence", {Q<"json-parse-error">});
 }
 
 // ------------------------------------------------------------ helpers

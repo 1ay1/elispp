@@ -148,6 +148,15 @@ Value make_hash_table_from_read(Value plist) {
   return h;
 }
 
+// Helpers for C++ subsystems (src/libs/json.cpp).
+Value make_equal_hash_table() { return new_hash_table({Qequal, Qnil, Qnil, 2}, Qnil); }
+void hash_table_put(Value h, Value k, Value v) { native_of<HashTable>(h)->put(k, v); }
+void hash_table_each(Value hv, void (*fn)(void*, Value, Value), void* ctx) {
+  HashTable* h = native_of<HashTable>(hv);
+  for (size_t i = 0; i < h->keys.size(); ++i)
+    if (!(h->keys[i] == Qunbound)) fn(ctx, h->keys[i], h->vals[i]);
+}
+
 std::string hash_table_print(Value hv, bool escape, void (*pr)(std::string&, Value, bool)) {
   HashTable* h = native_of<HashTable>(hv);
   std::string out = "#s(hash-table";
