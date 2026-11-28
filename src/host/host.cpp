@@ -129,9 +129,7 @@ EL_INIT(init_host) {
       if (nilp(e) || fixnump(e)) return e;
     }
   });
-  DEFUN("selected-frame", () -> Value { return host().selected_frame(); });
   DEFUN("selected-window", () -> Value { return host().selected_window(); });
-  DEFUN("frame-list", () -> Value { return host().frame_list(); });
   DEFUN("terminal-name", (Opt<Value> t) -> Value { return make_string_auto("initial_terminal"); });
   DEFUN("internal--before-save-selected-window", () -> Value { return host().selected_window(); });
   DEFUN("internal--after-save-selected-window", (Value s) -> Value { return Qnil; });

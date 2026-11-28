@@ -40,14 +40,15 @@
     gcs-done gc-elapsed cons-cells-consed floats-consed vector-cells-consed
     symbols-consed string-chars-consed intervals-consed strings-consed
     memory-full purify-flag max-lisp-eval-depth lexical-binding
-    command-error-function shell-file-name temporary-file-directory
+    shell-file-name temporary-file-directory
     initial-environment path-separator report-emacs-bug-address))
 
 (let ((vars nil) (subrs nil))
   (mapatoms
    (lambda (s)
      (when (and (special-variable-p s) (boundp s) (not (memq s gen-cvars--skip))
-                (not (keywordp s)) (null (symbol-file s 'defvar)))
+                (not (keywordp s)) (null (symbol-file s 'defvar))
+                (not (string-prefix-p "gen-cvars-" (symbol-name s))))
        (push s vars))
      (when (and (fboundp s) (subrp (symbol-function s))
                 (not (special-form-p s)))

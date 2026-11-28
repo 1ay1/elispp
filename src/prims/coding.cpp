@@ -1,0 +1,661 @@
+// prims/coding.cpp — charsets, coding systems, encode/decode, hashing, base64.
+//
+// The registries mirror Emacs's C structures, populated by mule-conf.el
+// through define-charset-internal / define-coding-system-internal, so all
+// introspection matches GNU Emacs. Conversion is implemented for the coding
+// types that carry real text: utf-8, utf-16, iso-8859-1 charsets,
+// raw-text/no-conversion and undecided, with unix/dos/mac EOL handling.
+#include <nettle/md5.h>
+#include <nettle/sha1.h>
+#include <nettle/sha2.h>
+#include <nettle/sha3.h>
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include "core/chars.hpp"
+#include "editor/buffer.hpp"
+#include "editor/textprop.hpp"
+#include "prims/charset.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+namespace el {
+
+void mark_coding_roots(Tracer& t);
+Value symbol_name_string(Value sym);
+Value nconc_append(Value list, Value x);
+
+// ------------------------------------------------------------ coding systems
+enum class CodingType : uint8_t { Utf8, Utf16, Charset, RawText, Undecided, Other };
+enum Eol : int8_t { EOL_UNIX = 0, EOL_DOS = 1, EOL_MAC = 2, EOL_DETECT = -1 };
+
+struct Coding {
+  Value name, base, plist, aliases;   // aliases: list
+  Value spec_type;                    // coding-type symbol
+  CodingType type;
+  int8_t eol;
+  bool bom = false, big_endian = true;
+  Value charset_list = Qnil;          // charset-type codings: charsets tried in order
+  Value subsidiaries = Qnil;          // [unix dos mac] or nil
+};
+static std::vector<Coding> codings;
+static std::unordered_map<uint64_t, size_t> coding_index;
+static Value coding_priority = Qnil;
+
+static Coding* find_coding(Value sym) {
+  if (nilp(sym)) sym = Q<"no-conversion">;
+  if (!symbolp(sym)) return nullptr;
+  auto it = coding_index.find(sym.bits);
+  return it == coding_index.end() ? nullptr : &codings[it->second];
+}
+
+static Coding& check_coding(Value sym) {
+  Coding* c = find_coding(sym);
+  if (!c) xsignal1(Q<"coding-system-error">, sym);
+  return *c;
+}
+
+static void register_coding_name(Value name, size_t idx) {
+  coding_index[name.bits] = idx;
+  set_default(Q<"coding-system-list">, cons(name, default_value(Q<"coding-system-list">)));
+  Value alist = default_value(Q<"coding-system-alist">);
+  set_default(Q<"coding-system-alist">, cons(list1(symbol_name_string(name)), alist));
+}
+
+Value symbol_name_string(Value sym) { return xsymbol(sym)->name; }
+
+static CodingType type_of(Value t) {
+  if (t == Q<"utf-8">) return CodingType::Utf8;
+  if (t == Q<"utf-16">) return CodingType::Utf16;
+  if (t == Q<"charset">) return CodingType::Charset;
+  if (t == Q<"raw-text">) return CodingType::RawText;
+  if (t == Q<"undecided">) return CodingType::Undecided;
+  return CodingType::Other;
+}
+
+// args: coding_arg_name .. coding_arg_eol_type (13) + type-specific.
+static void define_coding(Rest a) {
+  if (a.n < 13) xsignal2(Qwrong_number_of_arguments, Q<"define-coding-system-internal">, make_fixnum(a.n));
+  Value name = a[0];
+  check_symbol(name);
+  Coding c;
+  c.name = c.base = name;
+  c.spec_type = a[2];
+  c.type = type_of(a[2]);
+  c.plist = a[11];
+  c.aliases = list1(name);
+  Value eol = a[12];
+  c.eol = fixnump(eol) ? int8_t(xfixnum(eol)) : EOL_DETECT;
+  if (c.type == CodingType::Utf8 && a.n > 13) c.bom = !nilp(a[13]) && !(a[13] == Qnil);
+  if (c.type == CodingType::Utf16 && a.n > 14) {
+    c.bom = !nilp(a[13]);
+    c.big_endian = !(a[14] == Q<"little">);
+  }
+  if (c.type == CodingType::Charset) c.charset_list = a[3];
+  // `:bom' for utf-8 may be (with-signature . without) for auto-detection.
+  size_t idx = codings.size();
+  if (auto it = coding_index.find(name.bits); it != coding_index.end()) idx = it->second;
+  if (idx == codings.size()) codings.push_back(c);
+  else codings[idx] = c;
+  register_coding_name(name, idx);
+  if (c.eol == EOL_DETECT) {
+    // Subsidiary NAME-unix, NAME-dos, NAME-mac like Emacs's make_subsidiaries.
+    Value subs = make_vector(3, Qnil);
+    const char* suffix[] = {"-unix", "-dos", "-mac"};
+    for (int k = 0; k < 3; ++k) {
+      Value sub = intern(std::string(symbol_name(name)) + suffix[k]);
+      Coding s = c;
+      s.name = sub;
+      s.eol = int8_t(k);
+      s.aliases = list1(sub);
+      size_t si = codings.size();
+      if (auto it = coding_index.find(sub.bits); it != coding_index.end()) si = it->second;
+      if (si == codings.size()) codings.push_back(s);
+      else codings[si] = s;
+      register_coding_name(sub, si);
+      xvector(subs)->items()[k] = sub;
+    }
+    codings[idx].subsidiaries = subs;
+  }
+}
+
+// ------------------------------------------------------------ conversion
+static std::string decode_eol(std::string_view in, int8_t eol, int8_t* detected) {
+  if (eol == EOL_DETECT) {
+    eol = EOL_UNIX;
+    size_t cr = in.find('\r');
+    if (cr != std::string_view::npos) eol = cr + 1 < in.size() && in[cr + 1] == '\n' ? EOL_DOS : EOL_MAC;
+  }
+  if (detected) *detected = eol;
+  if (eol == EOL_UNIX) return std::string(in);
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '\r') {
+      if (eol == EOL_DOS && i + 1 < in.size() && in[i + 1] == '\n') continue;
+      if (eol == EOL_MAC) { out.push_back('\n'); continue; }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+static std::string bytes_of(Value s) {
+  if (!xstring(s)->multibyte()) return std::string(xstring(s)->sv());
+  std::string out;
+  for (int64_t c : string_to_chars(s)) {
+    if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
+    else append_char(out, c);
+  }
+  return out;
+}
+
+static bool valid_utf8(std::string_view s) {
+  bool na;
+  std::string m = bytes_to_multibyte(s, &na);
+  for (size_t i = 0; i < m.size();) {
+    int len;
+    int64_t c = string_char(reinterpret_cast<const uint8_t*>(m.data()) + i, &len);
+    if (char_byte8_p(c) || c > MAX_UNICODE_CHAR) return false;
+    i += size_t(len);
+  }
+  return true;
+}
+
+static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
+  Coding* c = &cs;
+  CodingType t = c->type;
+  if (t == CodingType::Undecided) t = valid_utf8(raw) ? CodingType::Utf8 : CodingType::RawText;
+  int8_t eol_used;
+  std::string in = decode_eol(raw, c->eol, &eol_used);
+  std::string out;
+  bool latin_props = false;
+  Value latin_charset = Qnil;
+  switch (t) {
+    case CodingType::Utf8: {
+      std::string_view v = in;
+      if (v.starts_with("\xEF\xBB\xBF") && (c->bom || cs.type == CodingType::Undecided)) v.remove_prefix(3);
+      bool na;
+      out = bytes_to_multibyte(v, &na);
+      break;
+    }
+    case CodingType::Utf16: {
+      bool be = c->big_endian;
+      size_t i = 0;
+      if (in.size() >= 2) {
+        uint8_t a = uint8_t(in[0]), b = uint8_t(in[1]);
+        if (a == 0xFE && b == 0xFF) { be = true; i = 2; }
+        else if (a == 0xFF && b == 0xFE) { be = false; i = 2; }
+      }
+      for (; i + 1 < in.size(); i += 2) {
+        uint32_t u = be ? (uint8_t(in[i]) << 8 | uint8_t(in[i + 1])) : (uint8_t(in[i + 1]) << 8 | uint8_t(in[i]));
+        if (u >= 0xD800 && u < 0xDC00 && i + 3 < in.size()) {
+          uint32_t l = be ? (uint8_t(in[i + 2]) << 8 | uint8_t(in[i + 3])) : (uint8_t(in[i + 3]) << 8 | uint8_t(in[i + 2]));
+          if (l >= 0xDC00 && l < 0xE000) { u = 0x10000 + ((u - 0xD800) << 10) + (l - 0xDC00); i += 2; }
+        }
+        append_char(out, u);
+      }
+      break;
+    }
+    case CodingType::Charset:
+      for (unsigned char b : in) {
+        // First charset in the coding's list that decodes this byte wins.
+        Value ch = Qnil, which = Qnil;
+        for (Value l = c->charset_list; consp(l) && nilp(ch); l = XCDR(l)) {
+          Charset* cs = find_charset(XCAR(l));
+          if (cs && cs->dimension == 1) { ch = decode_char(*cs, b); which = XCAR(l); }
+        }
+        if (!fixnump(ch)) { append_char(out, b < 0x80 ? b : byte8_to_char(b)); continue; }
+        append_char(out, xfixnum(ch));
+        if (xfixnum(ch) >= 0x80 && !(which == Q<"ascii">)) { latin_props = true; latin_charset = which; }
+      }
+      break;
+    default:
+      for (unsigned char b : in) {
+        if (b < 0x80) out.push_back(char(b));
+        else append_char(out, byte8_to_char(b));
+      }
+      break;
+  }
+  Value base = c->base;
+  Coding* bc = find_coding(base);
+  *used = bc && vectorp(bc->subsidiaries) && cs.eol == EOL_DETECT ? xvector(bc->subsidiaries)->items()[eol_used] : c->name;
+  Value r = make_string(out, true);
+  if (latin_props) {
+    // Like Emacs: decoded non-ASCII runs carry (charset iso-8859-1).
+    std::vector<int64_t> chars = string_to_chars(r);
+    PropList pl;
+    for (int64_t i = 0; i < int64_t(chars.size());) {
+      if (chars[size_t(i)] < 0x80) { ++i; continue; }
+      int64_t j = i;
+      while (j < int64_t(chars.size()) && chars[size_t(j)] >= 0x80) ++j;
+      pl.modify(int64_t(chars.size()), i, j, list2(Q<"charset">, latin_charset), 0);
+      i = j;
+    }
+    set_string_props(r, pl);
+  }
+  return r;
+}
+
+static Value encode_chars(Value s, Coding& c, Value* used) {
+  std::string out;
+  std::vector<int64_t> chars = stringp(s) ? string_to_chars(s) : std::vector<int64_t>{};
+  int8_t eol = c.eol == EOL_DETECT ? EOL_UNIX : c.eol;
+  auto put_byte_seq = [&](int64_t ch) {
+    switch (c.type) {
+      case CodingType::Utf8:
+      case CodingType::Undecided:
+        if (char_byte8_p(ch)) out.push_back(char(char_to_byte8(ch)));
+        else append_char(out, ch);
+        break;
+      case CodingType::Utf16: {
+        auto unit = [&](uint32_t u) {
+          if (c.big_endian) { out.push_back(char(u >> 8)); out.push_back(char(u & 0xFF)); }
+          else { out.push_back(char(u & 0xFF)); out.push_back(char(u >> 8)); }
+        };
+        if (ch >= 0x10000) { ch -= 0x10000; unit(uint32_t(0xD800 + (ch >> 10))); unit(uint32_t(0xDC00 + (ch & 0x3FF))); }
+        else unit(uint32_t(ch));
+        break;
+      }
+      case CodingType::Charset: {
+        if (char_byte8_p(ch)) { out.push_back(char(char_to_byte8(ch))); break; }
+        bool done = false;
+        for (Value l = c.charset_list; consp(l) && !done; l = XCDR(l)) {
+          Charset* cs = find_charset(XCAR(l));
+          if (!cs) continue;
+          Value code = encode_char(*cs, ch);
+          if (!fixnump(code)) continue;
+          int64_t k = xfixnum(code);
+          for (int64_t d = cs->dimension - 1; d >= 0; --d) out.push_back(char((k >> (8 * d)) & 0xFF));
+          done = true;
+        }
+        if (!done) out.push_back(' ');   // unencodable
+        break;
+      }
+      default:
+        if (char_byte8_p(ch)) out.push_back(char(char_to_byte8(ch)));
+        else if (ch < 0x100) out.push_back(char(ch));
+        else append_char(out, ch);
+    }
+  };
+  if (c.type == CodingType::Utf16 && c.bom) {
+    if (c.big_endian) out += "\xFE\xFF";
+    else out += "\xFF\xFE";
+  }
+  if (c.type == CodingType::Utf8 && c.bom) out += "\xEF\xBB\xBF";
+  for (int64_t ch : chars) {
+    if (ch == '\n' && eol != EOL_UNIX) {
+      if (eol == EOL_DOS) put_byte_seq('\r');
+      put_byte_seq(eol == EOL_MAC ? '\r' : '\n');
+      continue;
+    }
+    put_byte_seq(ch);
+  }
+  *used = c.name;
+  return make_string(out, false);
+}
+
+// ------------------------------------------------------------ hashing / base64
+static std::string object_bytes(Value object, Value start, Value end) {
+  if (stringp(object)) {
+    Value s = object;
+    if (!nilp(start) || !nilp(end)) s = Fsubstring(object, start, end);
+    return bytes_of(s);
+  }
+  Value buf = nilp(object) ? current_buffer_value() : object;
+  BufferObj* b = as<BufferObj>(buf).ptr();
+  int64_t a = nilp(start) ? b->begv : position_arg(start), e = nilp(end) ? b->zv : position_arg(end);
+  if (a > e) std::swap(a, e);
+  std::string out;
+  for (int64_t i = a; i < e; ++i) {
+    int64_t c = int64_t(b->text[size_t(i - 1)]);
+    if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
+    else append_char(out, c);
+  }
+  return out;
+}
+
+static std::string digest(Value alg, std::string_view data) {
+  std::string d;
+  // nettle >= 4 dropped the length argument of *_digest; support both.
+  auto run = [&](auto& ctx, auto init, auto update, auto final, size_t n) {
+    init(&ctx);
+    update(&ctx, data.size(), reinterpret_cast<const uint8_t*>(data.data()));
+    d.resize(n);
+    if constexpr (requires { final(&ctx, n, reinterpret_cast<uint8_t*>(d.data())); })
+      final(&ctx, n, reinterpret_cast<uint8_t*>(d.data()));
+    else
+      final(&ctx, reinterpret_cast<uint8_t*>(d.data()));
+  };
+  if (alg == Q<"md5">) { md5_ctx c; run(c, md5_init, md5_update, md5_digest, MD5_DIGEST_SIZE); }
+  else if (alg == Q<"sha1">) { sha1_ctx c; run(c, sha1_init, sha1_update, sha1_digest, SHA1_DIGEST_SIZE); }
+  else if (alg == Q<"sha224">) { sha224_ctx c; run(c, sha224_init, sha224_update, sha224_digest, SHA224_DIGEST_SIZE); }
+  else if (alg == Q<"sha256">) { sha256_ctx c; run(c, sha256_init, sha256_update, sha256_digest, SHA256_DIGEST_SIZE); }
+  else if (alg == Q<"sha384">) { sha384_ctx c; run(c, sha384_init, sha384_update, sha384_digest, SHA384_DIGEST_SIZE); }
+  else if (alg == Q<"sha512">) { sha512_ctx c; run(c, sha512_init, sha512_update, sha512_digest, SHA512_DIGEST_SIZE); }
+  else if (alg == Q<"sha3-224">) { sha3_224_ctx c; run(c, sha3_224_init, sha3_224_update, sha3_224_digest, SHA3_224_DIGEST_SIZE); }
+  else if (alg == Q<"sha3-256">) { sha3_256_ctx c; run(c, sha3_256_init, sha3_256_update, sha3_256_digest, SHA3_256_DIGEST_SIZE); }
+  else if (alg == Q<"sha3-384">) { sha3_384_ctx c; run(c, sha3_384_init, sha3_384_update, sha3_384_digest, SHA3_384_DIGEST_SIZE); }
+  else if (alg == Q<"sha3-512">) { sha3_512_ctx c; run(c, sha3_512_init, sha3_512_update, sha3_512_digest, SHA3_512_DIGEST_SIZE); }
+  else error("Invalid algorithm arg: %s", std::string(symbolp(alg) ? symbol_name(alg) : "?").c_str());
+  return d;
+}
+
+static Value hex_or_binary(const std::string& d, bool binary) {
+  if (binary) return make_string(d, false);
+  static const char hx[] = "0123456789abcdef";
+  std::string out;
+  for (unsigned char c : d) { out.push_back(hx[c >> 4]); out.push_back(hx[c & 15]); }
+  return make_string(out, false);
+}
+
+static std::string base64_encode(std::string_view in, bool line_breaks, bool url, bool pad) {
+  const char* tab = url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                        : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  int col = 0;
+  for (size_t i = 0; i < in.size(); i += 3) {
+    uint32_t v = uint8_t(in[i]) << 16;
+    if (i + 1 < in.size()) v |= uint8_t(in[i + 1]) << 8;
+    if (i + 2 < in.size()) v |= uint8_t(in[i + 2]);
+    if (line_breaks && col >= 76) { out.push_back('\n'); col = 0; }
+    out.push_back(tab[(v >> 18) & 63]);
+    out.push_back(tab[(v >> 12) & 63]);
+    if (i + 1 < in.size()) out.push_back(tab[(v >> 6) & 63]);
+    else if (pad) out.push_back('=');
+    if (i + 2 < in.size()) out.push_back(tab[v & 63]);
+    else if (pad) out.push_back('=');
+    col += 4;
+  }
+  return out;
+}
+
+static bool base64_decode(std::string_view in, bool url, bool ignore_invalid, std::string* out) {
+  auto val = [&](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == (url ? '-' : '+')) return 62;
+    if (c == (url ? '_' : '/')) return 63;
+    return -1;
+  };
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char c : in) {
+    if (c == '=' ) break;
+    if (c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '\f') continue;
+    int v = val(c);
+    if (v < 0) { if (ignore_invalid) continue; return false; }
+    acc = (acc << 6) | uint32_t(v);
+    bits += 6;
+    if (bits >= 8) { bits -= 8; out->push_back(char((acc >> bits) & 0xFF)); }
+  }
+  return true;
+}
+
+static std::string unibyte_bytes(Value s, const char* what) {
+  if (!xstring(s)->multibyte()) return std::string(xstring(s)->sv());
+  std::string out;
+  for (int64_t c : string_to_chars(s)) {
+    if (c < 0x100) out.push_back(char(c));
+    else if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
+    else error("Multibyte character in data for base64 encoding");
+  }
+  (void)what;
+  return out;
+}
+
+void mark_coding_roots(Tracer& t) {
+  mark_charset_roots(t);
+  for (auto& c : codings) {
+    t.mark(c.charset_list);
+    t.mark(c.name); t.mark(c.base); t.mark(c.plist); t.mark(c.aliases); t.mark(c.spec_type); t.mark(c.subsidiaries);
+  }
+}
+
+static Value coding_root_holder = Qnil;
+
+EL_INIT_PRIO(init_coding, 40) {
+  staticpro(&coding_priority);
+  staticpro(&coding_root_holder);
+  defvar_lisp("coding-system-list", Qnil);
+  defvar_lisp("coding-system-alist", Qnil);
+  defvar_lisp("coding-category-list", Qnil);
+  defvar_lisp("last-coding-system-used", Qnil);
+  defvar_lisp("last-code-conversion-error", Qnil);
+  defvar_lisp("inhibit-eol-conversion", Qnil);
+  defvar_lisp("inherit-process-coding-system", Qnil);
+  defvar_lisp("file-coding-system-alist", Qnil);
+  defvar_lisp("process-coding-system-alist", Qnil);
+  defvar_lisp("network-coding-system-alist", Qnil);
+  defvar_lisp("locale-coding-system", Q<"utf-8-unix">);
+  defvar_lisp("eol-mnemonic-unix", make_string_auto(":"));
+  defvar_lisp("eol-mnemonic-dos", make_string_auto("\\"));
+  defvar_lisp("eol-mnemonic-mac", make_string_auto("/"));
+  defvar_lisp("eol-mnemonic-undecided", make_string_auto(":"));
+  defvar_lisp("enable-character-translation", Qt);
+  defvar_lisp("standard-translation-table-for-decode", Qnil);
+  defvar_lisp("standard-translation-table-for-encode", Qnil);
+  defvar_lisp("translation-table-for-input", Qnil);
+  defvar_lisp("default-process-coding-system", cons(Q<"utf-8-unix">, Q<"utf-8-unix">));
+  defvar_lisp("latin-extra-code-table", make_vector(256, Qnil));
+  defvar_lisp("select-safe-coding-system-function", Qnil);
+  defvar_lisp("coding-system-require-warning", Qnil);
+  defvar_lisp("inhibit-iso-escape-detection", Qnil);
+  defvar_lisp("inhibit-null-byte-detection", Qnil);
+  defvar_lisp("disable-ascii-optimization", Qnil);
+  defvar_lisp("translation-table-vector", make_vector(16, Qnil));
+  defvar_lisp("char-code-property-alist", Qnil);
+  defvar_lisp("unicode-category-table", Qnil);
+  defvar_lisp("char-script-table", Qnil);
+  defvar_lisp("script-representative-chars", Qnil);
+  defvar_lisp("composition-function-table", Qnil);
+  defvar_lisp("auto-composition-mode", Qt);
+
+  // `no-conversion' and `undecided' exist before mule-conf.el.
+  auto mk = [](const char* n, const char* type, Value eol) {
+    Value args[13];
+    for (Value& a : args) a = Qnil;
+    args[0] = intern(n);
+    args[1] = make_fixnum('=');
+    args[2] = intern(type);
+    args[11] = list({Q<":name">, args[0], Q<":coding-type">, args[2]});
+    args[12] = eol;
+    define_coding(Rest{args, 13});
+  };
+  mk("no-conversion", "raw-text", make_fixnum(0));
+  mk("undecided", "undecided", Qnil);
+
+  // coding systems
+  DEFUN("define-coding-system-internal", (Rest a) -> Value { define_coding(a); return Qnil; });
+  DEFUN("define-coding-system-alias", (Sym alias, Value base) -> Value {
+    Coding& c = check_coding(base);
+    size_t idx = size_t(&c - codings.data());
+    codings[idx].aliases = funcall_lisp(Q<"append">, {codings[idx].aliases, list1(alias)});
+    register_coding_name(alias, idx);
+    if (vectorp(c.subsidiaries)) {
+      const char* suffix[] = {"-unix", "-dos", "-mac"};
+      for (int k = 0; k < 3; ++k) {
+        Value sub = intern(std::string(symbol_name(alias)) + suffix[k]);
+        Value target = xvector(codings[idx].subsidiaries)->items()[k];
+        register_coding_name(sub, coding_index[target.bits]);
+      }
+    }
+    return Qnil;
+  });
+  DEFUN("coding-system-p", (Value c) -> bool { return nilp(c) || find_coding(c) != nullptr; });
+  DEFUN("check-coding-system", (Value c) -> Value {
+    if (nilp(c) || find_coding(c)) return c;
+    xsignal1(Q<"coding-system-error">, c);
+  });
+  DEFUN("coding-system-plist", (Value c) -> Value { return check_coding(c).plist; });
+  DEFUN("coding-system-put", (Value c, Value prop, Value val) -> Value {
+    Coding& cs = check_coding(c);
+    Value pl = funcall_lisp(Q<"plist-put">, {cs.plist, prop, val});
+    // The plist is shared by the base and its subsidiaries.
+    for (Coding& o : codings) if (o.base == cs.base) o.plist = pl;
+    return val;
+  });
+  DEFUN("coding-system-base", (Value c) -> Value {
+    if (nilp(c)) return Q<"no-conversion">;
+    return check_coding(c).base;
+  });
+  DEFUN("coding-system-eol-type", (Value c) -> Value {
+    if (nilp(c)) return make_fixnum(0);
+    Coding* cs = find_coding(c);
+    if (!cs) return Qnil;
+    if (cs->eol == EOL_DETECT) return cs->subsidiaries;
+    return make_fixnum(cs->eol);
+  });
+  DEFUN("coding-system-type", (Value c) -> Value { return check_coding(c).spec_type; });
+  DEFUN("coding-system-aliases", (Value c) -> Value {
+    Coding& cs = check_coding(c);
+    return funcall_lisp(Q<"copy-sequence">, {cs.aliases});
+  });
+  DEFUN("coding-system-priority-list", (Opt<Value> highest) -> Value {
+    Value l = nilp(coding_priority) ? list2(Q<"utf-8">, Q<"undecided">) : coding_priority;
+    return highest ? car(l) : funcall_lisp(Q<"copy-sequence">, {l});
+  });
+  DEFUN("set-coding-system-priority", (Rest cs) -> Value {
+    Value l = Qnil;
+    for (int64_t i = cs.n; i-- > 0;) l = cons(check_coding(cs[i]).base, l);
+    coding_priority = l;
+    return Qnil;
+  });
+  DEFUN("set-safe-terminal-coding-system-internal", (Value c) -> Value { return Qnil; });
+  DEFUN("set-terminal-coding-system-internal", (Value c, Opt<Value> term) -> Value { return Qnil; });
+  DEFUN("set-keyboard-coding-system-internal", (Value c, Opt<Value> term) -> Value { return Qnil; });
+  DEFUN("terminal-coding-system", (Opt<Value> term) -> Value { return Q<"utf-8-unix">; });
+  DEFUN("keyboard-coding-system", (Opt<Value> term) -> Value { return Q<"utf-8-unix">; });
+  DEFUN("find-operation-coding-system", (Value op, Rest args) -> Value { return Qnil; });
+  DEFUN("detect-coding-string", (Str s, Opt<Value> highest) -> Value {
+    Value r = valid_utf8(bytes_of(s)) ? (string_to_chars(s).empty() || std::all_of(s->data, s->data + s->nbytes(), [](uint8_t b) { return b < 0x80; }) ? Q<"undecided"> : Q<"utf-8">) : Q<"raw-text">;
+    return highest ? r : list1(r);
+  });
+  DEFUN("detect-coding-region", (Value a, Value b, Opt<Value> highest) -> Value {
+    Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    return funcall_lisp(Q<"detect-coding-string">, {s, highest.value_or(Qnil)});
+  });
+  DEFUN("find-coding-systems-region-internal", (Value a, Value b, Opt<Value> exclude) -> Value { return Qt; });
+  DEFUN("check-coding-systems-region", (Value a, Value b, Value cs) -> Value { return Qnil; });
+  DEFUN("unencodable-char-position", (Value a, Value b, Value cs, Opt<Value> count, Opt<Value> str) -> Value { return Qnil; });
+  DEFUN("decode-coding-string", (Value s, Value coding, Opt<Value> nocopy, Opt<Value> buffer) -> Value {
+    check_string(s);
+    Coding& c = check_coding(coding);
+    Value used;
+    Value r = decode_bytes(bytes_of(s), c, &used);
+    set_internal(Q<"last-coding-system-used">, used);
+    if (buffer && !nilp(*buffer)) {
+      Value saved = current_buffer_value();
+      if (!(*buffer == Qt)) funcall_lisp(Q<"set-buffer">, {*buffer});
+      funcall_lisp(Q<"insert">, {r});
+      funcall_lisp(Q<"set-buffer">, {saved});
+      return make_fixnum(xstring(r)->size);
+    }
+    return r;
+  });
+  DEFUN("encode-coding-string", (Value s, Value coding, Opt<Value> nocopy, Opt<Value> buffer) -> Value {
+    check_string(s);
+    if (nilp(coding)) return s;
+    Coding& c = check_coding(coding);
+    Value used;
+    Value r = encode_chars(s, c, &used);
+    set_internal(Q<"last-coding-system-used">, used);
+    return r;
+  });
+  DEFUN("decode-coding-region", (Value a, Value b, Value coding, Opt<Value> dest) -> Value {
+    Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    Value r = funcall_lisp(Q<"decode-coding-string">, {s, coding});
+    if (dest && !nilp(*dest)) return r;
+    funcall_lisp(Q<"delete-region">, {a, b});
+    funcall_lisp(Q<"goto-char">, {a});
+    funcall_lisp(Q<"insert">, {r});
+    return Qnil;
+  });
+  DEFUN("encode-coding-region", (Value a, Value b, Value coding, Opt<Value> dest) -> Value {
+    Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    Value r = funcall_lisp(Q<"encode-coding-string">, {s, coding});
+    if (dest && !nilp(*dest)) return r;
+    funcall_lisp(Q<"delete-region">, {a, b});
+    funcall_lisp(Q<"goto-char">, {a});
+    funcall_lisp(Q<"insert">, {funcall_lisp(Q<"string-to-multibyte">, {r})});
+    return Qnil;
+  });
+  DEFUN("decode-sjis-char", (Value c) -> Value { return Qnil; });
+  DEFUN("encode-sjis-char", (Value c) -> Value { return Qnil; });
+  DEFUN("decode-big5-char", (Value c) -> Value { return Qnil; });
+  DEFUN("encode-big5-char", (Value c) -> Value { return Qnil; });
+  DEFUN("internal-decode-string-utf-8", (Str s, Rest r) -> Value {
+    bool na;
+    return make_string(bytes_to_multibyte(bytes_of(s), &na), true);
+  });
+  DEFUN("string-to-unibyte-placeholder", () -> Value { return Qnil; });
+
+  // hashing / base64
+  DEFUN("secure-hash-algorithms", () -> Value {
+    return list({Q<"md5">, Q<"sha1">, Q<"sha224">, Q<"sha256">, Q<"sha384">, Q<"sha512">, Q<"sha3-224">,
+                 Q<"sha3-256">, Q<"sha3-384">, Q<"sha3-512">});
+  });
+  DEFUN("secure-hash", (Value alg, Value object, Opt<Value> start, Opt<Value> end, Opt<Value> binary) -> Value {
+    return hex_or_binary(digest(alg, object_bytes(object, start.value_or(Qnil), end.value_or(Qnil))), bool(binary));
+  });
+  DEFUN("md5", (Value object, Opt<Value> start, Opt<Value> end, Opt<Value> coding, Opt<Value> noerror) -> Value {
+    return hex_or_binary(digest(Q<"md5">, object_bytes(object, start.value_or(Qnil), end.value_or(Qnil))), false);
+  });
+  DEFUN("buffer-hash", (Opt<Value> buf) -> Value {
+    return hex_or_binary(digest(Q<"sha1">, object_bytes(buf.value_or(Qnil), Qnil, Qnil)), false);
+  });
+  DEFUN("buffer-line-statistics", (Opt<Value> buf) -> Value {
+    BufferObj* b = buf ? as<BufferObj>(*buf).ptr() : current_buffer();
+    int64_t lines = 0, longest = 0, cur = 0, total = 0;
+    for (char32_t c : b->text) {
+      if (c == U'\n') { ++lines; longest = std::max(longest, cur); total += cur; cur = 0; }
+      else ++cur;
+    }
+    if (cur) { ++lines; longest = std::max(longest, cur); total += cur; }
+    return list3(make_fixnum(lines), make_fixnum(longest), make_float(lines ? double(total) / double(lines) : 0.0));
+  });
+  DEFUN("base64-encode-string", (Str s, Opt<Value> nolb) -> Value {
+    return make_string(base64_encode(unibyte_bytes(s, "encode"), !nolb, false, true), false);
+  });
+  DEFUN("base64url-encode-string", (Str s, Opt<Value> nopad) -> Value {
+    return make_string(base64_encode(unibyte_bytes(s, "encode"), false, true, !nopad), false);
+  });
+  DEFUN("base64-decode-string", (Str s, Opt<Value> url, Opt<Value> ignore) -> Value {
+    std::string out;
+    if (!base64_decode(unibyte_bytes(s, "decode"), bool(url), bool(ignore), &out)) error("Invalid base64 data");
+    return make_string(out, false);
+  });
+  DEFUN("base64-encode-region", (Value a, Value b, Opt<Value> nolb) -> int64_t {
+    Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    std::string enc = base64_encode(unibyte_bytes(s, "encode"), !nolb, false, true);
+    funcall_lisp(Q<"delete-region">, {a, b});
+    funcall_lisp(Q<"goto-char">, {a});
+    funcall_lisp(Q<"insert">, {make_string(enc, false)});
+    return int64_t(enc.size());
+  });
+  DEFUN("base64url-encode-region", (Value a, Value b, Opt<Value> nopad) -> int64_t {
+    Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    std::string enc = base64_encode(unibyte_bytes(s, "encode"), false, true, !nopad);
+    funcall_lisp(Q<"delete-region">, {a, b});
+    funcall_lisp(Q<"goto-char">, {a});
+    funcall_lisp(Q<"insert">, {make_string(enc, false)});
+    return int64_t(enc.size());
+  });
+  DEFUN("base64-decode-region", (Value a, Value b, Opt<Value> url, Opt<Value> ignore) -> int64_t {
+    Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    std::string out;
+    if (!base64_decode(unibyte_bytes(s, "decode"), bool(url), bool(ignore), &out)) error("Invalid base64 data");
+    funcall_lisp(Q<"delete-region">, {a, b});
+    funcall_lisp(Q<"goto-char">, {a});
+    std::string mb;
+    for (unsigned char c : out) {
+      if (c < 0x80) mb.push_back(char(c));
+      else append_char(mb, byte8_to_char(c));
+    }
+    funcall_lisp(Q<"insert">, {make_string(mb, true)});
+    return int64_t(out.size());
+  });
+}
+
+}  // namespace el

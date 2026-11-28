@@ -63,7 +63,7 @@ target_include_directories(elispp_lisp
   PUBLIC ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
 target_compile_options(elispp_lisp PRIVATE ${ELISPP_WARNINGS} ${ELISPP_OPT})
 target_compile_definitions(elispp_lisp PRIVATE ELISPP_LISP_DIR="${PROJECT_SOURCE_DIR}/lisp")
-target_link_libraries(elispp_lisp PUBLIC gmp z)
+target_link_libraries(elispp_lisp PUBLIC gmp z nettle)
 
 # ------------------------------------------------------------ batch CLI
 if(ELISPP_BUILD_CLI)

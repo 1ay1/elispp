@@ -43,9 +43,11 @@ LispThrow::~LispThrow() {
 
 void gc_mark_conservative(Tracer& t, uintptr_t w);   // gc.cpp
 void mark_blv_roots(Tracer& t);                      // editor/buffer.cpp
+void mark_coding_roots(Tracer& t);                   // prims/coding.cpp
 
 void mark_runtime_roots(Tracer& t) {
   mark_blv_roots(t);
+  mark_coding_roots(t);
   // Frame slots may hold stale words from dead frames: scan conservatively.
   for (Value* p = vm_stack_base; p < vm_sp; ++p) gc_mark_conservative(t, p->bits);
   for (auto& b : specpdl) {

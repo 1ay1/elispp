@@ -15,6 +15,7 @@ Value parse_number(std::string_view s, int base, bool lax);   // read.cpp
 std::string buffer_print_name(Value b);                         // buffer.cpp
 std::string marker_print_desc(Value m);
 std::string overlay_print_desc(Value o);
+std::string frame_print_desc(Value f);
 Value char_table_header(Value ct);
 bool bool_vector_p(Value v);
 int64_t bool_vector_size(Value v);
@@ -306,6 +307,7 @@ struct Printer {
       case PVec::Buffer: str(buffer_print_name(v)); return;
       case PVec::Marker: str(marker_print_desc(v)); return;
       case PVec::Overlay: str(overlay_print_desc(v)); return;
+      case PVec::Frame: str(frame_print_desc(v)); return;
       case PVec::Obarray: str("#<obarray>"); return;
       default: str("#<compiled-code>"); return;
     }

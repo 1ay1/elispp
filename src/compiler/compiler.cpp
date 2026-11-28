@@ -65,6 +65,12 @@ struct Ctx {
 struct Compiler {
   std::deque<VarRoot> roots;
   bool lazy_macros = false;   // expand macros at run time (re-entrant compilation)
+  // In code that executes as soon as it is compiled (top level, `eval'),
+  // only the outermost form is expanded eagerly. Nested macro calls are
+  // deferred until execution reaches them, reproducing the interpreter's
+  // expansion order (macros whose expansion has side effects, such as
+  // `eval-and-compile', depend on it).
+  int expand_now = 0;
 
   Arena& A(Ctx* c) { return c->code->arena; }
   Value K(Ctx* c, Value v) {
@@ -557,6 +563,8 @@ struct Compiler {
 
   // ------------------------------------------------------------ dispatcher
   Node* compile(Ctx* c, Value form) {
+    const bool top = expand_now > 0;
+    expand_now = 0;
     for (;;) {
       if (symbolp(form)) return var_ref(c, form);
       if (!consp(form)) return konst(c, form);
@@ -648,7 +656,7 @@ struct Compiler {
           }
         }
         if (consp(fn) && XCAR(fn) == Qmacro) {
-          if (lazy_macros) return deferred(c, form);
+          if (lazy_macros || (!c->ahead && !top)) return deferred(c, form);
           try {
             form = expand_macro(c, XCDR(fn), args);
           } catch (LispSignal&) {
@@ -1062,6 +1070,7 @@ Value compile_deferred(NDeferred* n) {
   GcRoot keep(cv);
   {
     Compiler C;
+    C.expand_now = 1;
     Ctx ctx{nullptr, code, n->lexical, {}, {}, {}};
     for (int32_t i = 0; i < n->nsnap; ++i) {
       VarRoot* r = C.new_root(n->snap[i].sym);
@@ -1098,6 +1107,7 @@ Value compile_and_eval(Value form, Value lexical) {
   GcRoot keep(cv);
   {
     Compiler C;
+    C.expand_now = 1;
     Ctx ctx{nullptr, code, !nilp(lexical), {}, {}, {}};
     if (consp(lexical)) add_env_binds(C, ctx, code, lexical);
     code->body = C.compile(&ctx, form);

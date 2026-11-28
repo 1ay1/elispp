@@ -77,6 +77,11 @@ struct Host {
   virtual Value selected_window();
   virtual Value frame_list();
 
+  // A face's attributes changed (defface, set-face-attribute, ...).
+  // `face' is the face symbol; `frame' is t for the global defaults.
+  // Displays invalidate realized faces here instead of polling.
+  virtual void face_changed(Value face, Value frame) {}
+
   // Called once after the engine's primitives exist and before any Lisp
   // runs: register host primitives here (DEFUN, defvar_lisp, ...).
   virtual void install_primitives() {}

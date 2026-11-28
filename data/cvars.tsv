@@ -1,7 +1,7 @@
 abbrev-mode	nil
 after-change-functions	nil
 after-delete-frame-functions	nil
-after-init-time	(27403 6657 819148 235000)
+after-init-time	(27403 8319 643581 76000)
 after-insert-file-functions	nil
 after-load-alist	<opaque>
 alter-fullscreen-frames	nil
@@ -30,7 +30,7 @@ backtrace-on-error-noninteractive	t
 backtrace-on-redisplay-error	nil
 baud-rate	0
 before-change-functions	nil
-before-init-time	(27403 6657 818006 604000)
+before-init-time	(27403 8319 643121 708000)
 bidi-display-reordering	t
 bidi-inhibit-bpa	nil
 bidi-paragraph-direction	nil
@@ -81,6 +81,7 @@ coding-system-list	<opaque>
 coding-system-require-warning	nil
 combine-after-change-calls	nil
 command-debug-status	nil
+command-error-function	help-command-error-confusable-suggestions
 command-history	nil
 command-line-max-length	626432
 comment-end-can-be-escaped	nil
@@ -240,7 +241,6 @@ function-key-map	<keymap>
 garbage-collection-messages	nil
 gc-cons-percentage	1.0
 gc-cons-threshold	800000
-gen-cvars--skip	(load-path command-line-args command-line-args-left process-environment exec-path invocation-directory invocation-name installation-directory default-directory system-name emacs-build-time emacs-build-number data-directory doc-directory exec-directory source-directory user-full-name user-login-name user-real-login-name load-history features obarray current-load-list load-file-name load-true-file-name load-in-progress values standard-output standard-input noninteractive emacs-version emacs-major-version emacs-minor-version system-configuration system-configuration-options system-configuration-features emacs-pid gcs-done gc-elapsed cons-cells-consed floats-consed vector-cells-consed symbols-consed string-chars-consed intervals-consed strings-consed memory-full purify-flag max-lisp-eval-depth lexical-binding command-error-function shell-file-name temporary-file-directory initial-environment path-separator report-emacs-bug-address)
 global-disable-point-adjustment	nil
 global-mode-string	nil
 glyph-table	nil

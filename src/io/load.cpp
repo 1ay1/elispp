@@ -475,24 +475,6 @@ EL_INIT(init_load) {
     if (stat(expand_file_name(str(b), "").c_str(), &sb) != 0) return true;
     return sa.st_mtime > sb.st_mtime;
   });
-  DEFUN("current-time", () -> Value {
-    using namespace std::chrono;
-    auto ns = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
-    int64_t s = ns / 1000000000, us = (ns / 1000) % 1000000;
-    return list({make_fixnum(s >> 16), make_fixnum(s & 0xFFFF), make_fixnum(us), make_fixnum(0)});
-  });
-  DEFUN("float-time", (Opt<Value> t) -> double {
-    using namespace std::chrono;
-    if (t && consp(*t)) {
-      Value l = *t;
-      double hi = double(xfixnum(car(l))), lo = double(xfixnum(car(cdr(l))));
-      double us = consp(cdr(cdr(l))) ? double(xfixnum(car(cdr(cdr(l))))) : 0;
-      return hi * 65536 + lo + us / 1e6;
-    }
-    if (t && numberp(*t)) return fixnump(*t) ? double(xfixnum(*t)) : xfloat(*t);
-    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() / 1e9;
-  });
-  DEFUN("time-convert", (Value t, Opt<Value> form) -> Value { return t; });
   DEFUN("emacs-pid", () -> int64_t { return getpid(); });
   DEFUN("garbage-collect", () -> Value { garbage_collect(); return Qnil; });
   DEFUN("garbage-collect-maybe", (Value f) -> Value { return Qnil; });

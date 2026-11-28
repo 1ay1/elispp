@@ -34,7 +34,9 @@ struct CharTableObj final : NativeObj {
   void set(int64_t c, Value v) { set_range(c, c, v); }
   void set_range(int64_t from, int64_t to, Value v);
   // Calls f(from, to, value) for maximal runs of `eq' own values (nil included).
-  template <class F> void for_each_run(F&& f) const;
+  template <class F> void for_each_run(F&& f) const { for_each_run_in(0, 0x3FFFFF, f); }
+  // Same, restricted to [lo, hi]: only touches the trie blocks it overlaps.
+  template <class F> void for_each_run_in(int64_t lo, int64_t hi, F&& f) const;
   std::unique_ptr<CharTableObj> clone() const;
   void trace(Tracer& t) override;
 };
@@ -52,30 +54,38 @@ bool char_table_p(Value v);
 Value copy_char_table(Value ct);
 
 template <class F>
-void CharTableObj::for_each_run(F&& f) const {
-  int64_t run_start = 0;
+void CharTableObj::for_each_run_in(int64_t lo, int64_t hi, F&& f) const {
+  lo = lo < 0 ? 0 : lo;
+  hi = hi > 0x3FFFFF ? 0x3FFFFF : hi;
+  if (lo > hi) return;
+  int64_t run_start = lo;
   Value run_val = Value{0};
   bool have = false;
   auto feed = [&](int64_t a, int64_t b, Value v) {
+    a = a < lo ? lo : a;
+    b = b > hi ? hi : b;
+    if (a > b) return;
     if (have && v == run_val) return;
     if (have) f(run_start, a - 1, run_val);
     run_start = a;
     run_val = v;
     have = true;
-    (void)b;
   };
-  for (int i = 0; i < 64; ++i) {
+  for (int i = int(lo >> 16); i <= int(hi >> 16); ++i) {
     int64_t base = int64_t(i) << 16;
     const Top& t = top[i];
     if (!t.mid) { feed(base, base + 0xFFFF, t.uniform); continue; }
-    for (int j = 0; j < 256; ++j) {
+    int j0 = base < lo ? int((lo >> 8) & 255) : 0;
+    int j1 = base + 0xFFFF > hi ? int((hi >> 8) & 255) : 255;
+    for (int j = j0; j <= j1; ++j) {
       int64_t mbase = base + (int64_t(j) << 8);
       const Leaf* l = t.mid->leaf[j].get();
       if (!l) { feed(mbase, mbase + 255, t.mid->uniform[j]); continue; }
-      for (int k = 0; k < 256; ++k) feed(mbase + k, mbase + k, l->v[k]);
+      int k0 = mbase < lo ? int(lo & 255) : 0, k1 = mbase + 255 > hi ? int(hi & 255) : 255;
+      for (int k = k0; k <= k1; ++k) feed(mbase + k, mbase + k, l->v[k]);
     }
   }
-  if (have) f(run_start, 0x3FFFFF, run_val);
+  if (have) f(run_start, hi, run_val);
 }
 
 }  // namespace el

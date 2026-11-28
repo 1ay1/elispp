@@ -307,10 +307,7 @@ EL_INIT_PRIO(init_unidata, 25) {
     std::vector<std::pair<Value, Value>> memo;
     GcVec keep;
     std::vector<std::tuple<int64_t, int64_t, Value>> runs;
-    ct->for_each_run([&](int64_t a, int64_t b, Value v) {
-      int64_t x = std::max(a, from), y = std::min(b, to);
-      if (x <= y) runs.push_back({x, y, v});
-    });
+    ct->for_each_run_in(from, to, [&](int64_t a, int64_t b, Value v) { runs.push_back({a, b, v}); });
     for (auto& [a, b, v] : runs) {
       Value old = nilp(v) ? ct->dflt : v;
       Value nv = Qnil;

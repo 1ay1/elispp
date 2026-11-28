@@ -1,0 +1,152 @@
+// host/frame.cpp — frame objects, parameters, and the batch terminal frame.
+#include "host/frame.hpp"
+#include <cstdio>
+#include "elispp/elispp.hpp"
+#include "prims/defun.hpp"
+
+namespace el {
+
+static Value all_frames = Qnil;     // list of every frame created (live and dead)
+static Value the_batch_frame = Qnil;
+static int64_t frame_counter = 0;
+
+Value make_frame(Value name, Value kind) {
+  auto* f = new FrameObj;
+  ++frame_counter;
+  f->name = nilp(name) ? make_string_auto("F" + std::to_string(frame_counter)) : name;
+  f->kind = kind;
+  f->faces = funcall_lisp(Q<"make-hash-table">, {Qktest, Qeq});
+  Value v = make_native(PVec::Frame, f);
+  all_frames = cons(v, all_frames);
+  return v;
+}
+
+Value batch_frame() {
+  if (nilp(the_batch_frame)) {
+    the_batch_frame = make_frame(make_string_auto("F1"), Qt);
+    FrameObj* f = native_of<FrameObj>(the_batch_frame);
+    // Parameters the C core gives the initial terminal frame. Lisp startup
+    // (frame-set-background-mode, tty-set-up-initial-frame-faces) adds
+    // background-mode, display-type, etc. later, exactly as in Emacs.
+    auto p = [](const char* k, Value v) { return cons(intern(k), v); };
+    f->params = list({p("no-accept-focus", Qnil), p("visibility", Qt), p("tab-bar-lines", make_fixnum(0)),
+                      p("menu-bar-lines", make_fixnum(1)), p("buried-buffer-list", Qnil),
+                      p("unsplittable", Qnil), p("modeline", Qt), p("width", make_fixnum(80)),
+                      p("height", make_fixnum(25)), p("name", make_string_auto("F1")),
+                      p("font", make_string_auto("tty")), p("background-color", make_string_auto("unspecified-bg")),
+                      p("foreground-color", make_string_auto("unspecified-fg")), p("minibuffer", Qt)});
+  }
+  return the_batch_frame;
+}
+
+Value frame_value_or_selected(Value frame) {
+  if (nilp(frame)) {
+    Value f = elispp::host().selected_frame();
+    return nilp(f) ? batch_frame() : f;
+  }
+  return frame;
+}
+
+FrameObj* live_frame(Value frame) {
+  Value f = frame_value_or_selected(frame);
+  if (!pvecp(f, PVec::Frame) || !native_of<FrameObj>(f)->live) wrong_type(Q<"frame-live-p">, frame);
+  return native_of<FrameObj>(f);
+}
+
+std::string frame_print_desc(Value v) {
+  FrameObj* f = native_of<FrameObj>(v);
+  char buf[64];
+  snprintf(buf, sizeof buf, " %p>", static_cast<void*>(f));
+  return std::string(f->live ? "#<frame " : "#<dead frame ") + std::string(xstring(f->name)->sv()) + buf;
+}
+
+static Value frame_param(FrameObj* f, Value key) {
+  Value e = assq_value(key, f->params);
+  return consp(e) ? XCDR(e) : Qnil;
+}
+
+EL_INIT_PRIO(init_frames, 120) {
+  staticpro(&all_frames);
+  staticpro(&the_batch_frame);
+  defvar_lisp("default-frame-alist", Qnil);
+  defvar_lisp("default-minibuffer-frame", Qnil);
+  defvar_lisp("frame-title-format", Qnil);
+  defvar_lisp("icon-title-format", Qnil);
+  defvar_lisp("frame-inhibit-implied-resize", Qnil);
+  defvar_lisp("frame-resize-pixelwise", Qnil);
+  defvar_lisp("focus-follows-mouse", Qnil);
+  defvar_lisp("terminal-frame", Qnil);
+  defvar_lisp("window-system-default-frame-alist", Qnil);
+  defvar_lisp("delete-frame-functions", Qnil);
+  defvar_lisp("after-make-frame-functions", Qnil);
+  defvar_lisp("frame-internal-parameters", Qnil);
+
+  DEFUN("framep", (Value f) -> Value {
+    if (!pvecp(f, PVec::Frame)) return Qnil;
+    return native_of<FrameObj>(f)->kind;
+  });
+  DEFUN("frame-live-p", (Value f) -> Value {
+    if (!pvecp(f, PVec::Frame) || !native_of<FrameObj>(f)->live) return Qnil;
+    return native_of<FrameObj>(f)->kind;
+  });
+  DEFUN("window-system", (Opt<Value> f) -> Value {
+    Value k = live_frame(f.value_or(Qnil))->kind;
+    return k == Qt ? Qnil : k;
+  });
+  DEFUN("selected-frame", () -> Value { return frame_value_or_selected(Qnil); });
+  DEFUN("frame-list", () -> Value {
+    Value h = elispp::host().frame_list();
+    return nilp(h) ? list1(batch_frame()) : h;
+  });
+  DEFUN("visible-frame-list", () -> Value { return funcall_lisp(Q<"frame-list">, {}); });
+  DEFUN("frame-parameters", (Opt<Value> f) -> Value { return funcall_lisp(Q<"copy-alist">, {live_frame(f.value_or(Qnil))->params}); });
+  DEFUN("frame-parameter", (Value f, Value key) -> Value {
+    FrameObj* fr = live_frame(f);
+    if (key == Q<"name">) return fr->name;
+    return frame_param(fr, key);
+  });
+  DEFUN("modify-frame-parameters", (Value f, Value alist) -> Value {
+    FrameObj* fr = live_frame(f);
+    for (Value l = alist; consp(l); l = XCDR(l)) {
+      Value e = XCAR(l);
+      if (!consp(e)) continue;
+      Value cell = assq_value(XCAR(e), fr->params);
+      if (consp(cell)) xcons(cell)->cdr = XCDR(e);
+      else fr->params = funcall_lisp(Q<"nconc">, {fr->params, list1(cons(XCAR(e), XCDR(e)))});
+      if (XCAR(e) == Q<"name"> && stringp(XCDR(e))) fr->name = XCDR(e);
+    }
+    return Qnil;
+  });
+  DEFUN("frame--face-hash-table", (Opt<Value> f) -> Value { return live_frame(f.value_or(Qnil))->faces; });
+  DEFUN("frame-terminal", (Opt<Value> f) -> Value { live_frame(f.value_or(Qnil)); return Q<"initial-terminal">; });
+  DEFUN("terminal-live-p", (Value t) -> Value { return nilp(t) || t == Q<"initial-terminal"> ? Qt : Qnil; });
+  DEFUN("terminal-list", () -> Value { return list1(Q<"initial-terminal">); });
+  DEFUN("terminal-parameter", (Value t, Value p) -> Value { return Qnil; });
+  DEFUN("set-terminal-parameter", (Value t, Value p, Value v) -> Value { return Qnil; });
+  DEFUN("terminal-parameters", (Opt<Value> t) -> Value { return Qnil; });
+  DEFUN("frame-visible-p", (Value f) -> Value { live_frame(f); return Qt; });
+  DEFUN("frame-focus", (Opt<Value> f) -> Value { return Qnil; });
+  DEFUN("redirect-frame-focus", (Value f, Opt<Value> focus) -> Value { return Qnil; });
+  DEFUN("select-frame", (Value f, Opt<Value> norecord) -> Value { live_frame(f); return f; });
+  DEFUN("frame-native-width", (Opt<Value> f) -> Value { return frame_param(live_frame(f.value_or(Qnil)), Q<"width">); });
+  DEFUN("frame-native-height", (Opt<Value> f) -> Value { return frame_param(live_frame(f.value_or(Qnil)), Q<"height">); });
+  DEFUN("frame-text-cols", (Opt<Value> f) -> Value { return frame_param(live_frame(f.value_or(Qnil)), Q<"width">); });
+  DEFUN("frame-text-lines", (Opt<Value> f) -> Value { return frame_param(live_frame(f.value_or(Qnil)), Q<"height">); });
+  DEFUN("frame-char-width", (Opt<Value> f) -> int64_t { return 1; });
+  DEFUN("frame-char-height", (Opt<Value> f) -> int64_t { return 1; });
+  DEFUN("frame-pixel-width-placeholder", () -> Value { return Qnil; });
+  DEFUN("frame-parent", (Opt<Value> f) -> Value { return Qnil; });
+  DEFUN("frame-ancestor-p", (Value a, Value d) -> Value { return Qnil; });
+  DEFUN("tty-type", (Opt<Value> t) -> Value { return Qnil; });
+  DEFUN("tty-top-frame", (Opt<Value> t) -> Value { return frame_value_or_selected(Qnil); });
+  DEFUN("controlling-tty-p", (Opt<Value> t) -> bool { return false; });
+  DEFUN("suspend-tty", (Opt<Value> t) -> Value { return Qnil; });
+  DEFUN("resume-tty", (Opt<Value> t) -> Value { return Qnil; });
+  DEFUN("tty-display-color-p", (Opt<Value> t) -> bool { return false; });
+  DEFUN("tty-display-color-cells", (Opt<Value> t) -> int64_t { return 0; });
+  DEFUN("tty-suppress-bold-inverse-default-colors", (Value v) -> Value { return Qnil; });
+  DEFUN("tty-color-alist-placeholder", () -> Value { return Qnil; });
+  DEFUN("display-color-cells-placeholder", () -> Value { return Qnil; });
+}
+
+}  // namespace el
