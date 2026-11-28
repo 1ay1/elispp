@@ -478,7 +478,52 @@ EL_INIT(init_textprop) {
     return get_char_property(pos, prop, object.value_or(Qnil), nullptr);
   });
   DEFUN("get-pos-property", (Value pos, Value prop, Opt<Value> object) -> Value {
-    return get_char_property(pos, prop, object.value_or(Qnil), nullptr);
+    Value obj = object.value_or(Qnil);
+    if (!(nilp(obj) || pvecp(obj, PVec::Buffer))) return get_char_property(pos, prop, obj, nullptr);
+    BufferObj* b = nilp(obj) ? current_buffer() : as<BufferObj>(obj).ptr();
+    int64_t p = position_arg(pos);
+    // Overlays: those that would contain text inserted at P.
+    Value best = Qunbound;
+    int64_t bestpri = INT64_MIN, beststart = 0;
+    for (Value v : b->overlays) {
+      OverlayObj* o = native_of<OverlayObj>(v);
+      if (o->start > p || o->end < p) continue;
+      if ((o->start == p && o->front_advance) || (o->end == p && !o->rear_advance)) continue;
+      bool found = !nilp(textget(o->plist, prop));
+      if (!found) continue;
+      Value pr = textget(o->plist, Q<"priority">);
+      int64_t pri = fixnump(pr) ? xfixnum(pr) : 0;
+      if (best == Qunbound || pri > bestpri || (pri == bestpri && o->start > beststart)) {
+        best = textget(o->plist, prop); bestpri = pri; beststart = o->start;
+      }
+    }
+    if (!(best == Qunbound)) return best;
+    // Text properties, by stickiness.
+    auto member_or_t = [&](Value list) {
+      if (list == Qt) return true;
+      for (Value l = list; consp(l); l = XCDR(l)) if (XCAR(l) == prop) return true;
+      return false;
+    };
+    if (p > b->begv) {
+      Value pl = b->props.plist_at(p - 2);
+      Value rn = textget(pl, Q<"rear-nonsticky">);
+      bool nonsticky = member_or_t(rn);
+      if (!nonsticky && nilp(rn)) {
+        Value d = find_symbol_value(Q<"text-property-default-nonsticky">);
+        for (Value l = d; consp(l); l = XCDR(l))
+          if (consp(XCAR(l)) && XCAR(XCAR(l)) == prop && !nilp(XCDR(XCAR(l)))) nonsticky = true;
+      }
+      if (!nonsticky) {
+        bool has = false;
+        for (Value l = pl; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) if (XCAR(l) == prop) has = true;
+        if (has) return textget(pl, prop);
+      }
+    }
+    if (p < b->zv) {
+      Value pl = b->props.plist_at(p - 1);
+      if (member_or_t(textget(pl, Q<"front-sticky">))) return textget(pl, prop);
+    }
+    return Qnil;
   });
   DEFUN("get-char-property-and-overlay", (Value pos, Value prop, Opt<Value> object) -> Value {
     Value ov;
