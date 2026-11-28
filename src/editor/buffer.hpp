@@ -12,8 +12,20 @@ struct MarkerObj;
 struct OverlayObj;
 
 struct BufferObj final : NativeObj {
+  BufferObj() : text(own_text), props(own_props) {}
+  // Indirect buffer: shares BASE's text and text properties.
+  explicit BufferObj(BufferObj* base_)
+      : text(base_->text), props(base_->props), base(base_), basev(base_->self) {}
   Value name = Qnil;
-  std::u32string text;
+  std::u32string own_text;
+  PropList own_props;
+  std::u32string& text;
+  PropList& props;                 // text properties, 0-based
+  BufferObj* base = nullptr;       // base buffer if indirect
+  Value basev = Qnil;
+  std::vector<BufferObj*> indirects;   // live indirect buffers of this (base) buffer
+  Value last_name = Qnil;
+  bool inhibit_hooks = false;
   int64_t pt = 1, begv = 1, zv = 1;   // 1-based char positions; zv = end of accessible region
   Value locals = Qnil;                // alist (SYM . VAL)
   Value self = Qnil;
@@ -29,12 +41,13 @@ struct BufferObj final : NativeObj {
   int64_t modiff = 1, chars_modiff = 1, save_modiff = 1, autosave_modiff = 0;
   int64_t visited_modtime_sec = 0, visited_modtime_nsec = 0;   // 0: unknown, -1: nonexistent
   std::vector<MarkerObj*> markers;
-  PropList props;                  // text properties, 0-based
   std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
   int64_t z() const { return int64_t(text.size()) + 1; }
   ~BufferObj() override;
   void trace(Tracer& t) override {
     t.mark(name);
+    t.mark(basev);
+    t.mark(last_name);
     t.mark(locals);
     t.mark(syntax_table);
     t.mark(case_table);

@@ -73,7 +73,13 @@ static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool p
   std::vector<int64_t> cs;
   cs.reserve(size_t(to - from));
   for (int64_t i = from; i < to; ++i) cs.push_back(int64_t(b->text[size_t(i - 1)]));
-  Value s = chars_to_string(cs);
+  Value s;
+  if (!b->multibyte) {
+    std::string bytes;
+    bytes.reserve(cs.size());
+    for (int64_t c : cs) bytes.push_back(char(c < 0x100 ? c : char_byte8_p(c) ? char_to_byte8(c) : c & 0xFF));
+    s = make_string(bytes, false);
+  } else s = chars_to_string(cs);
   if (props && !b->props.empty()) set_string_props(s, b->props.slice(from - 1, to - 1));
   return s;
 }
@@ -82,6 +88,14 @@ static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool p
 static void notify_change(BufferObj* b, int64_t start, int64_t old_end, int64_t new_end) {
   if (!b->watched) [[likely]] return;
   for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, start, old_end, new_end});
+}
+
+// Calls F on every live buffer other than B that shares B's text.
+template <class F> static void for_each_sharer(BufferObj* b, F&& f) {
+  BufferObj* root = b->base ? b->base : b;
+  if (root->indirects.empty()) return;
+  if (root != b) f(root);
+  for (BufferObj* o : root->indirects) if (o != b) f(o);
 }
 
 static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false,
@@ -101,6 +115,15 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   if (!b->overlays.empty()) overlays_adjust_insert(b, at, n, before_markers);
   b->zv += n;
   b->pt += n;
+  for_each_sharer(b, [&](BufferObj* o) {
+    for (MarkerObj* m : o->markers)
+      if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
+    if (!o->overlays.empty()) overlays_adjust_insert(o, at, n, before_markers);
+    if (o->pt > at || (o->pt == at && before_markers)) o->pt += n;
+    if (o->begv > at || (o->begv == at && before_markers)) o->begv += n;
+    if (o->zv >= at) o->zv += n;
+    o->modiff = b->modiff; o->chars_modiff = b->chars_modiff;
+  });
   record_insert(b, at, n);
   if (stringp(props_from)) insert_string_props(b, props_from, at);
   notify_change(b, at, at, at + n);
@@ -133,6 +156,13 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   b->props.delete_range(from - 1, to - 1);
   if (!b->overlays.empty()) overlays_adjust_delete(b, from, to);
   b->zv -= n;
+  for_each_sharer(b, [&](BufferObj* o) {
+    auto map = [&](int64_t p) { return p >= to ? p - n : p > from ? from : p; };
+    for (MarkerObj* m : o->markers) m->pos = map(m->pos);
+    if (!o->overlays.empty()) overlays_adjust_delete(o, from, to);
+    o->pt = map(o->pt); o->begv = map(o->begv); o->zv = map(o->zv);
+    o->modiff = b->modiff; o->chars_modiff = b->chars_modiff;
+  });
   notify_change(b, from, to, from);
   modify_end(b, from, from, n);
 }
@@ -321,6 +351,13 @@ static Value new_buffer(Value name) {
   return v;
 }
 
+static void run_buffer_list_update(BufferObj* b) {
+  if (b->inhibit_hooks) return;
+  Value h = find_symbol_value(Q<"buffer-list-update-hook">);
+  if (nilp(h) || h == Qunbound) return;
+  funcall_lisp(Q<"run-hooks">, {Q<"buffer-list-update-hook">});
+}
+
 Value nconc_append(Value list, Value x) {
   Value cell = cons(x, Qnil);
   if (nilp(list)) return cell;
@@ -439,7 +476,94 @@ EL_INIT_PRIO(init_buffers, 30) {
   DEFUN("get-buffer-create", (Value name, Opt<Value> inhibit) -> Value {
     if (bufferp(name)) return name;
     Value f = find_buffer(as<String>(name));
-    return nilp(f) ? new_buffer(name) : f;
+    if (!nilp(f)) return f;
+    if (xstring(name)->size == 0) error("Empty string for buffer name is not allowed");
+    Value v = new_buffer(name);
+    GcRoot keep(v);
+    native_of<BufferObj>(v)->inhibit_hooks = inhibit && !nilp(*inhibit);
+    run_buffer_list_update(native_of<BufferObj>(v));
+    return v;
+  });
+  DEFUN("buffer-base-buffer", (Opt<Value> b) -> Value {
+    BufferObj* bo = native_of<BufferObj>(buffer_arg(b.value_or(Qnil)));
+    return bo->base ? bo->basev : Qnil;
+  });
+  DEFUN("buffer-last-name", (Opt<Value> b) -> Value {
+    return native_of<BufferObj>(buffer_arg(b.value_or(Qnil)))->last_name;
+  });
+  DEFUN("make-indirect-buffer", (Value base, Str name, Opt<Value> clone, Opt<Value> inhibit) -> Value {
+    Value bv = buffer_arg(base);
+    BufferObj* bb = native_of<BufferObj>(bv);
+    if (!bb->live) error("Base buffer has been killed");
+    if (xstring(name.value())->size == 0) error("Empty string for buffer name is not allowed");
+    if (!nilp(find_buffer(name.value()))) error("Buffer name `%s' is in use", std::string(xstring(name.value())->sv()).c_str());
+    if (bb->base) { bb = bb->base; bv = bb->self; }
+    auto* b = new BufferObj(bb);
+    b->name = name.value();
+    Value v = make_native(PVec::Buffer, b);
+    GcRoot keep(v);
+    b->self = v;
+    b->inhibit_hooks = inhibit && !nilp(*inhibit);
+    b->multibyte = bb->multibyte;
+    BufferObj* src = native_of<BufferObj>(buffer_arg(base));
+    b->pt = src->pt; b->begv = src->begv; b->zv = src->zv;
+    b->modiff = bb->modiff; b->chars_modiff = bb->chars_modiff; b->save_modiff = bb->save_modiff;
+    bb->indirects.push_back(b);
+    buffer_list = nconc_append(buffer_list, v);
+    bool cl = clone && !nilp(*clone);
+    if (cl) {
+      b->locals = funcall_lisp(Q<"copy-alist">, {src->locals});
+      b->syntax_table = src->syntax_table;
+      b->case_table = src->case_table;
+      b->category_table = src->category_table;
+    } else {
+      Value dir = Qnil;
+      for (Value l = src->locals; consp(l); l = XCDR(l))
+        if (XCAR(XCAR(l)) == Q<"default-directory">) { dir = XCDR(XCAR(l)); break; }
+      if (!nilp(dir)) b->locals = list1(cons(Q<"default-directory">, dir));
+    }
+    run_buffer_list_update(b);
+    if (cl) {
+      // Copy overlays, and run clone-indirect-buffer-hook in the new buffer.
+      for (Value ov : src->overlays) {
+        OverlayObj* o = native_of<OverlayObj>(ov);
+        auto* n = new OverlayObj;
+        n->buf = b; n->bufv = v; n->start = o->start; n->end = o->end;
+        n->plist = funcall_lisp(Q<"copy-sequence">, {o->plist});
+        n->front_advance = o->front_advance; n->rear_advance = o->rear_advance;
+        b->overlays.push_back(make_native(PVec::Overlay, n));
+      }
+      Value saved = current_buffer_v;
+      current_buffer_v = v;
+      funcall_lisp(Q<"run-hooks">, {Q<"clone-indirect-buffer-hook">});
+      if (native_of<BufferObj>(saved)->live) current_buffer_v = saved;
+    }
+    return v;
+  });
+  DEFUN("buffer-swap-text", (Value other) -> Value {
+    BufferObj* a = cur();
+    BufferObj* o = as<BufferObj>(other).ptr();
+    if (!o->live) error("Cannot swap a dead buffer's text");
+    if (a->base || o->base || !a->indirects.empty() || !o->indirects.empty())
+      error("Cannot swap indirect buffers's text");
+    std::swap(a->text, o->text);
+    std::swap(a->props, o->props);
+    std::swap(a->pt, o->pt); std::swap(a->begv, o->begv); std::swap(a->zv, o->zv);
+    std::swap(a->multibyte, o->multibyte);
+    std::swap(a->modiff, o->modiff); std::swap(a->chars_modiff, o->chars_modiff);
+    std::swap(a->save_modiff, o->save_modiff); std::swap(a->modified, o->modified);
+    std::swap(a->markers, o->markers);
+    for (MarkerObj* m : a->markers) { m->buf = a; m->bufv = a->self; }
+    for (MarkerObj* m : o->markers) { m->buf = o; m->bufv = o->self; }
+    std::swap(a->overlays, o->overlays);
+    for (Value v : a->overlays) { native_of<OverlayObj>(v)->buf = a; native_of<OverlayObj>(v)->bufv = a->self; }
+    for (Value v : o->overlays) { native_of<OverlayObj>(v)->buf = o; native_of<OverlayObj>(v)->bufv = o->self; }
+    // buffer-undo-list, mark etc. are swapped too in Emacs.
+    Value ua = Qunbound, uo = Qunbound;
+    for (Value l = a->locals; consp(l); l = XCDR(l)) if (XCAR(XCAR(l)) == Q<"buffer-undo-list">) ua = XCAR(l);
+    for (Value l = o->locals; consp(l); l = XCDR(l)) if (XCAR(XCAR(l)) == Q<"buffer-undo-list">) uo = XCAR(l);
+    if (consp(ua) && consp(uo)) { Value t = XCDR(ua); xcons(ua)->cdr = XCDR(uo); xcons(uo)->cdr = t; }
+    return Qnil;
   });
   DEFUN("generate-new-buffer-name", (Str base, Opt<Value> ignore) -> Value {
     return generate_name(base, ignore.value_or(Qnil));
@@ -449,8 +573,16 @@ EL_INIT_PRIO(init_buffers, 30) {
     return bo->live ? bo->name : Qnil;
   });
   DEFUN("rename-buffer", (Str name, Opt<Value> uniq) -> Value {
-    Value n = uniq ? generate_name(name, Qnil) : name.value();
+    if (xstring(name.value())->size == 0) error("Empty string is invalid as a buffer name");
+    Value n = name.value();
+    Value f = find_buffer(n);
+    if (!nilp(f) && !(f == current_buffer_v)) {
+      if (uniq && !nilp(*uniq)) n = generate_name(name, cur()->name);
+      else error("Buffer name `%s' is in use", std::string(xstring(n)->sv()).c_str());
+    }
+    cur()->last_name = cur()->name;
     cur()->name = n;
+    run_buffer_list_update(cur());
     return n;
   });
   DEFUN("buffer-list", (Opt<Value> frame) -> Value {
@@ -463,7 +595,27 @@ EL_INIT_PRIO(init_buffers, 30) {
     Value buf = buffer_arg(b.value_or(Qnil));
     BufferObj* bo = native_of<BufferObj>(buf);
     if (!bo->live) return Qnil;
+    GcRoot keepb(buf);
+    if (!bo->inhibit_hooks) {
+      Value saved = current_buffer_v;
+      GcRoot keeps(saved);
+      current_buffer_v = buf;
+      Value ok = funcall_lisp(Q<"run-hook-with-args-until-failure">, {Q<"kill-buffer-query-functions">});
+      if (nilp(ok)) { if (native_of<BufferObj>(saved)->live) current_buffer_v = saved; return Qnil; }
+      funcall_lisp(Q<"run-hooks">, {Q<"kill-buffer-hook">});
+      if (native_of<BufferObj>(saved)->live) current_buffer_v = saved;
+      if (!bo->live) return Qnil;
+    }
+    // Killing a base buffer kills its indirect buffers.
+    while (!bo->indirects.empty()) {
+      BufferObj* ib = bo->indirects.back();
+      funcall_lisp(Q<"kill-buffer">, {ib->self});
+      std::erase(bo->indirects, ib);
+    }
+    if (!bo->live) return Qnil;
     bo->live = false;
+    bo->last_name = bo->name;
+    if (bo->base) std::erase(bo->base->indirects, bo);
     for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_buffer_killed(bo);
     Value out = Qnil;
     for (Value l = buffer_list; consp(l); l = XCDR(l)) if (!(XCAR(l) == buf)) out = cons(XCAR(l), out);
@@ -475,9 +627,72 @@ EL_INIT_PRIO(init_buffers, 30) {
       if (nilp(buffer_list)) buffer_list = list1(new_buffer(make_string_auto("*scratch*")));
       current_buffer_v = XCAR(buffer_list);
     }
+    run_buffer_list_update(bo);
     return Qt;
   });
-  DEFUN("set-buffer-multibyte", (Value flag) -> Value { cur()->multibyte = !nilp(flag); return flag; });
+  DEFUN("set-buffer-multibyte", (Value flag) -> Value {
+    BufferObj* b = cur();
+    bool to = !nilp(flag);
+    if (b->base) error("Cannot do `set-buffer-multibyte' on an indirect buffer");
+    if (b->multibyte == to) return flag;
+    const std::u32string& old = b->text;
+    std::vector<int64_t> map(old.size() + 1);
+    std::u32string nt;
+    if (!to) {
+      for (size_t i = 0; i < old.size(); ++i) {
+        map[i] = int64_t(nt.size());
+        char32_t c = old[i];
+        if (c < 0x80) nt.push_back(c);
+        else if (char_byte8_p(c)) nt.push_back(char32_t(char_to_byte8(c)));
+        else { uint8_t buf[5]; int n = char_string(c, buf); for (int k = 0; k < n; ++k) nt.push_back(buf[k]); }
+      }
+      map[old.size()] = int64_t(nt.size());
+    } else {
+      std::string bytes;
+      bytes.reserve(old.size());
+      for (char32_t c : old) bytes.push_back(char(c & 0xFF));
+      bool na;
+      std::string mb = bytes_to_multibyte(bytes, &na);
+      // Walk the multibyte result in parallel with the original bytes.
+      size_t bi = 0;
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(mb.data());
+      size_t mi = 0;
+      while (mi < mb.size()) {
+        int len;
+        int64_t c = string_char(p + mi, &len);
+        if (char_bytes(c) != len) {
+          // Overlong form: each byte is a raw byte.
+          for (int k = 0; k < len && bi < old.size(); ++k) {
+            map[bi++] = int64_t(nt.size());
+            nt.push_back(char32_t(p[mi + size_t(k)] < 0x80 ? p[mi + size_t(k)] : byte8_to_char(p[mi + size_t(k)])));
+          }
+          mi += size_t(len);
+          continue;
+        }
+        mi += size_t(len);
+        int nb = char_byte8_p(c) ? 1 : char_bytes(c);
+        for (int k = 0; k < nb && bi < old.size(); ++k) map[bi++] = int64_t(nt.size());
+        nt.push_back(char32_t(c));
+      }
+      while (bi <= old.size()) map[bi++] = int64_t(nt.size());
+    }
+    auto m1 = [&](int64_t p) { return map[size_t(std::clamp<int64_t>(p - 1, 0, int64_t(old.size())))] + 1; };
+    for (MarkerObj* m : b->markers) m->pos = m1(m->pos);
+    b->pt = m1(b->pt); b->begv = m1(b->begv); b->zv = m1(b->zv);
+    for (Value v : b->overlays) {
+      OverlayObj* o = native_of<OverlayObj>(v);
+      o->start = m1(o->start); o->end = m1(o->end);
+    }
+    for (PropRun& r : b->props.runs) { r.start = map[size_t(r.start)]; r.end = map[size_t(r.end)]; }
+    std::erase_if(b->props.runs, [](const PropRun& r) { return r.start >= r.end; });
+    b->text = std::move(nt);
+    b->multibyte = to;
+    Value ul = find_symbol_value(Q<"buffer-undo-list">);
+    if (!(ul == Qt))
+      funcall_lisp(Q<"set">, {Q<"buffer-undo-list">,
+                              cons(list3(Q<"apply">, Q<"set-buffer-multibyte">, to ? Qnil : Qt), ul)});
+    return flag;
+  });
   DEFUN("bury-buffer-internal", (Value b) -> Value { return Qnil; });
 
   // text

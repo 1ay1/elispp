@@ -26,9 +26,10 @@ void overlays_adjust_insert(BufferObj* b, int64_t pos, int64_t n, bool before_ma
   for (Value v : b->overlays) {
     OverlayObj* o = native_of<OverlayObj>(v);
     bool empty = o->start == o->end;
-    if (o->start > pos || (o->start == pos && (o->front_advance || (before_markers && !empty)))) o->start += n;
-    if (o->end > pos || (o->end == pos && (o->rear_advance || (before_markers && !empty)))) o->end += n;
-    if (o->end < o->start) o->end = o->start;
+    (void)empty;
+    if (o->start > pos || (o->start == pos && (o->front_advance || before_markers))) o->start += n;
+    if (o->end > pos || (o->end == pos && (o->rear_advance || before_markers))) o->end += n;
+    if (o->end < o->start) o->start = o->end;
   }
 }
 
@@ -138,8 +139,9 @@ static Value list_of(const std::vector<Value>& v) {
 EL_INIT(init_overlay) {
   DEFUN("overlayp", (Value o) -> bool { return is<OverlayObj>(o); });
   DEFUN("make-overlay", (Value beg, Value end, Opt<Value> buffer, Opt<Value> fa, Opt<Value> ra) -> Value {
-    Value bv = buffer ? as<BufferObj>(*buffer).value() : current_buffer_value();
+    Value bv = buffer && !nilp(*buffer) ? as<BufferObj>(*buffer).value() : current_buffer_value();
     BufferObj* b = native_of<BufferObj>(bv);
+    if (!b->live) error("Attempt to create an overlay in a dead buffer");
     int64_t s = position_arg(beg), e = position_arg(end);
     if (s > e) std::swap(s, e);
     s = std::clamp<int64_t>(s, 1, b->z());
@@ -149,8 +151,8 @@ EL_INIT(init_overlay) {
     o->bufv = bv;
     o->start = s;
     o->end = e;
-    o->front_advance = bool(fa);
-    o->rear_advance = bool(ra);
+    o->front_advance = fa && !nilp(*fa);
+    o->rear_advance = ra && !nilp(*ra);
     Value v = make_native(PVec::Overlay, o);
     b->overlays.push_back(v);
     return v;
@@ -218,7 +220,10 @@ EL_INIT(init_overlay) {
   DEFUN("previous-overlay-change", (Value pos) -> int64_t {
     return previous_overlay_change(current_buffer(), position_arg(pos));
   });
-  DEFUN("overlay-lists", () -> Value { return list_of(current_buffer()->overlays); });
+  DEFUN("overlay-lists", () -> Value {
+    Value l = list_of(current_buffer()->overlays);
+    return nilp(l) ? cons(Qnil, Qnil) : cons(l, Qnil);
+  });
   DEFUN("overlay-recenter", (Value pos) -> Value { return Qnil; });
   DEFUN("delete-all-overlays", (Opt<Value> buffer) -> Value {
     overlays_detach_all(buf_arg(buffer.value_or(Qnil)));

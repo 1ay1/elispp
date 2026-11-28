@@ -5,6 +5,7 @@
 #include "core/bignum.hpp"
 #include "core/chars.hpp"
 #include "compiler/compiler.hpp"
+#include "editor/buffer.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
 #include "prims/tail.hpp"
@@ -117,8 +118,16 @@ static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
             return true;
           }
           case PVec::Marker: {
-            return equal_rec(marker_position_value(a), marker_position_value(b), depth + 1, memo) &&
-                   markerp(a) && markerp(b);
+            MarkerObj* x = native_of<MarkerObj>(a);
+            MarkerObj* y = native_of<MarkerObj>(b);
+            return x->buf == y->buf && (!x->buf || x->pos == y->pos);
+          }
+          case PVec::Overlay: {
+            OverlayObj* x = native_of<OverlayObj>(a);
+            OverlayObj* y = native_of<OverlayObj>(b);
+            if (x->buf != y->buf) return false;
+            if (x->buf && (x->start != y->start || x->end != y->end)) return false;
+            return equal_rec(x->plist, y->plist, depth + 1, memo);
           }
           default: return false;
         }

@@ -138,8 +138,6 @@ EL_INIT(init_fns_extra) {
   DEFUN("buffer-file-name", (Opt<Value> buf) -> Value {
     return funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, buf ? *buf : current_buffer_value()});
   });
-  DEFUN("buffer-base-buffer", (Opt<Value> buf) -> Value { return Qnil; });
-  DEFUN("buffer-last-name", (Opt<Value> buf) -> Value { return Qnil; });
   DEFUN("buffer-local-toplevel-value", (Sym s, Opt<Value> buf) -> Value {
     return funcall_lisp(Q<"buffer-local-value">, {s, buf ? *buf : current_buffer_value()});
   });
