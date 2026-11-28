@@ -6,6 +6,7 @@
 // when ^ $ * + ? are special. Matching is leftmost-first like Emacs, with
 // Emacs's empty-loop rule (one empty iteration is allowed, then exit).
 #include "editor/regex.hpp"
+#include <algorithm>
 #include <unordered_map>
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
@@ -123,6 +124,7 @@ struct RegexCompiler {
   const std::vector<int64_t>& p;
   size_t i = 0;
   int next_group = 1;
+  std::vector<int> open_groups;   // compile_stack: groups whose \) hasn't been seen
 
   using Prog = std::vector<Regex::Inst>;
 
@@ -159,13 +161,21 @@ struct RegexCompiler {
 
   Prog seq() {
     Prog out;
-    bool start = true;   // context for ^ and * being special
+    bool start = true;    // laststart unset: postfix operators are literal
+    bool begline = true;  // at_begline_loc_p: ^ is an anchor here
     while (i < p.size()) {
       if (at2('\\', '|') || at2('\\', ')')) break;
       size_t atom_start = out.size();
       Prog atom;
       int64_t c = p[i];
-      if (c == '^' && start) { ++i; atom.push_back({BOL}); out.insert(out.end(), atom.begin(), atom.end()); continue; }
+      if (c == '^' && begline) {
+        ++i;
+        atom.push_back({BOL});
+        out.insert(out.end(), atom.begin(), atom.end());
+        begline = false;
+        continue;
+      }
+      begline = false;
       if (c == '$' && dollar_special()) { ++i; atom.push_back({EOL}); out.insert(out.end(), atom.begin(), atom.end()); start = false; continue; }
       if ((c == '*' || c == '+' || c == '?') && start) { ++i; atom.push_back({CHAR, int32_t(c)}); }
       else if (at2('\\', '`')) {
@@ -262,13 +272,18 @@ struct RegexCompiler {
             while (i < p.size() && p[i] >= '0' && p[i] <= '9') n = n * 10 + int(p[i++] - '0');
             if (!at(':') || n == 0) bad("Invalid \\(? construct");
             ++i;
+            // regex-emacs.c: an explicitly numbered group still open is invalid.
+            if (std::find(open_groups.begin(), open_groups.end(), n) != open_groups.end())
+              bad("Invalid regular expression");
             group = n;
             if (n >= next_group) next_group = n + 1;
           }
         }
         if (!shy && group == 0) group = next_group++;
         if (group >= re.ngroups_) re.ngroups_ = group + 1;
+        if (!shy) open_groups.push_back(group);
         Prog inner = alt(false);
+        if (!shy) open_groups.pop_back();
         i += 2;   // skip \)
         if (!shy) out.push_back({SAVE, 2 * group});
         out.insert(out.end(), inner.begin(), inner.end());
@@ -306,7 +321,9 @@ struct RegexCompiler {
       default:
         if (d >= '1' && d <= '9') {
           int g = int(d - '0');
-          if (g >= next_group && g >= re.ngroups_) bad("Invalid back reference");
+          // regex-emacs.c: no such group yet, or one that is still open.
+          if (g >= next_group || std::find(open_groups.begin(), open_groups.end(), g) != open_groups.end())
+            bad("Invalid back reference");
           out.push_back({BACKREF, g});
           return true;
         }

@@ -187,9 +187,26 @@ static void define_coding(Rest a) {
 // ------------------------------------------------------------ conversion
 static std::string decode_eol(std::string_view in, int8_t eol, int8_t* detected) {
   if (eol == EOL_DETECT) {
-    eol = EOL_UNIX;
-    size_t cr = in.find('\r');
-    if (cr != std::string_view::npos) eol = cr + 1 < in.size() && in[cr + 1] == '\n' ? EOL_DOS : EOL_MAC;
+    // coding.c detect_eol: look at up to 3 line ends; mixed kinds mean LF
+    // (stray ^M chars in DOS files still count as CRLF).
+    enum { NONE, LF, CR, CRLF } seen = NONE;
+    int total = 0;
+    for (size_t i = 0; i < in.size(); ++i) {
+      char ch = in[i];
+      if (ch != '\n' && ch != '\r') continue;
+      decltype(seen) this_eol;
+      if (ch == '\n') this_eol = LF;
+      else if (i + 1 >= in.size() || in[i + 1] != '\n') this_eol = CR;
+      else { this_eol = CRLF; ++i; }
+      if (seen == NONE) seen = this_eol;
+      else if (seen != this_eol) {
+        if ((seen == CR && this_eol == CRLF) || (seen == CRLF && this_eol == CR)) seen = CRLF;
+        else { seen = LF; break; }
+      }
+      if (++total == 3) break;
+    }
+    eol = seen == CRLF ? EOL_DOS : seen == CR ? EOL_MAC : EOL_UNIX;
+    if (seen == NONE) { if (detected) *detected = EOL_DETECT; return std::string(in); }
   }
   if (detected) *detected = eol;
   if (eol == EOL_UNIX) return std::string(in);
@@ -283,8 +300,16 @@ static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
       break;
   }
   Value base = c->base;
+  // coding.c: an undecided coding becomes the detected one (utf-8 for
+  // valid UTF-8 with non-ASCII bytes, raw-text for invalid bytes).
+  if (cs.type == CodingType::Undecided) {
+    bool nonascii = std::any_of(raw.begin(), raw.end(), [](char ch) { return uint8_t(ch) >= 0x80; });
+    if (nonascii) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
+  }
   Coding* bc = find_coding(base);
-  *used = bc && vectorp(bc->subsidiaries) && cs.eol == EOL_DETECT ? xvector(bc->subsidiaries)->items()[eol_used] : c->name;
+  *used = bc && vectorp(bc->subsidiaries) && cs.eol == EOL_DETECT && eol_used >= 0 && eol_used <= 2
+              ? xvector(bc->subsidiaries)->items()[eol_used]
+              : (base == c->base ? c->name : base);
   Value r = make_string(out, true);
   if (latin_props) {
     // Like Emacs: decoded non-ASCII runs carry (charset iso-8859-1).
