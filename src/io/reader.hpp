@@ -21,6 +21,7 @@ class Reader {
   std::string_view s_;
   size_t pos_;
   bool multibyte_;
+  bool skip_shorthand_ = false;   // next symbol was read with #_
   struct Label { int64_t n; Value placeholder; Value obj; bool done; };
   std::vector<Label>* labels_ = nullptr;
 

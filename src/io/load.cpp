@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <zlib.h>
 #include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -233,6 +234,25 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
   // element, which is how `macroexp-file-name' finds it.
   specbind(Qcurrent_load_list, list1(histv));
   specbind(Q<"standard-input">, Qt);
+  // load-with-code-conversion: hack-read-symbol-shorthands-function computes
+  // read-symbol-shorthands from the file's Local Variables; .elc files have
+  // them expanded already (lread.c binds the variable to nil).
+  {
+    Value sh = Qnil;
+    bool elc = path.ends_with(".elc");
+    size_t lv = elc ? std::string::npos : text.rfind("Local Variables:");
+    if (lv != std::string::npos && text.size() - lv < 3000 &&
+        !nilp(find_symbol_value(Q<"hack-read-symbol-shorthands-function">))) {
+      size_t k = text.find("read-symbol-shorthands:", lv);
+      if (k != std::string::npos) {
+        size_t start = k + std::strlen("read-symbol-shorthands:");
+        Value src = make_string_auto(text.substr(start, std::min<size_t>(2000, text.size() - start)));
+        GcRoot ks(src);
+        try { sh = car(funcall_lisp(Q<"read-from-string">, {src})); } catch (LispSignal&) { sh = Qnil; }
+      }
+    }
+    specbind(Q<"read-symbol-shorthands">, sh);
+  }
   try {
     eval_text(text, pathv, false);
   } catch (...) {

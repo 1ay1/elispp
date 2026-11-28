@@ -1,5 +1,6 @@
 // io/reader.cpp — the Lisp reader.
 #include <cmath>
+#include <cstring>
 #include <vector>
 #include "compiler/compiler.hpp"
 #include "core/bignum.hpp"
@@ -477,9 +478,31 @@ Value Reader::read_atom(int first) {
   }
   if (!multibyte_) {
     bool na;
-    std::string m = bytes_to_multibyte(tok, &na);
-    return intern(m);
+    tok = bytes_to_multibyte(tok, &na);
   }
+  // lread.c oblookup_considering_shorthand: the first matching
+  // (SHORTHAND . LONGHAND) prefix pair of read-symbol-shorthands renames the
+  // symbol. Names made only of ^*+-/<=>_| (core operators) are exempt.
+  if (!skip_shorthand_) {
+    Value sh = find_symbol_value(Q<"read-symbol-shorthands">);
+    if (consp(sh)) {
+      size_t span = 0;
+      while (span < tok.size() && std::strchr("^*+-/<=>_|", tok[span]) && tok[span]) ++span;
+      if (span < tok.size()) {
+        int guard = 0;
+        for (Value l = sh; consp(l) && guard < 100000; l = XCDR(l), ++guard) {
+          Value pair = XCAR(l);
+          if (!consp(pair) || !stringp(XCAR(pair)) || !stringp(XCDR(pair))) continue;
+          std::string_view pre = xstring(XCAR(pair))->sv();
+          if (pre.size() <= tok.size() && tok.compare(0, pre.size(), pre) == 0) {
+            tok = std::string(xstring(XCDR(pair))->sv()) + tok.substr(pre.size());
+            break;
+          }
+        }
+      }
+    }
+  }
+  skip_shorthand_ = false;
   return intern(tok);
 }
 
@@ -587,6 +610,7 @@ Value Reader::read_hash() {
     }
     case '_': {
       int ch = get();
+      skip_shorthand_ = true;   // #_SYM: symbol without shorthand
       return read_atom(ch);
     }
     case '#': return intern("");
