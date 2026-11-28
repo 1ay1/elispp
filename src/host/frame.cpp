@@ -135,6 +135,11 @@ EL_INIT_PRIO(init_frames, 120) {
   DEFUN("frame-char-width", (Opt<Value> f) -> int64_t { return 1; });
   DEFUN("frame-char-height", (Opt<Value> f) -> int64_t { return 1; });
   DEFUN("frame-pixel-width-placeholder", () -> Value { return Qnil; });
+  DEFUN("frame-initial-p", (Opt<Value> f) -> bool {
+    // The batch / initial terminal frame, before the host creates real frames.
+    Value fr = frame_value_or_selected(f.value_or(Qnil));
+    return fr == batch_frame();
+  });
   DEFUN("frame-parent", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("frame-ancestor-p", (Value a, Value d) -> Value { return Qnil; });
   DEFUN("tty-type", (Opt<Value> t) -> Value { return Qnil; });

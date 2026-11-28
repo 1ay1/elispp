@@ -89,6 +89,18 @@ static Value casify_word(Value n, int mode) {
 EL_INIT(init_fns_extra) {
   defvar_lisp("words-include-escapes", Qnil);
 
+  DEFUN("backward-prefix-chars", () -> Value {
+    // Move back over chars with expression-prefix syntax (class quote or flag p).
+    extern Value syntax_entry_of(int64_t);
+    BufferObj* b = current_buffer();
+    while (b->pt > b->begv) {
+      Value e = syntax_entry_of(int64_t(b->text[size_t(b->pt - 2)]));
+      int64_t code = consp(e) && fixnump(XCAR(e)) ? xfixnum(XCAR(e)) : 2;
+      if ((code & 0xFFFF) == 6 || (code & (1 << 20))) --b->pt;
+      else break;
+    }
+    return Qnil;
+  });
   DEFUN("car-less-than-car", (Value a, Value b) -> bool { return arith_cmp(car(a), car(b)) == -1; });
   DEFUN("bufferp", (Value b) -> bool { return pvecp(b, PVec::Buffer); });
   DEFUN("buffer-file-name", (Opt<Value> buf) -> Value {

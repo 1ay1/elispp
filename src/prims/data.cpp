@@ -1,5 +1,7 @@
 // data.cpp — type predicates, conses, symbols, arrays, equality, hashing.
 #include <cmath>
+#include <unordered_map>
+#include <vector>
 #include "core/bignum.hpp"
 #include "core/chars.hpp"
 #include "compiler/compiler.hpp"
@@ -35,18 +37,47 @@ bool eql(Value a, Value b) {
   return false;
 }
 
-static bool equal_rec(Value a, Value b, int depth) {
+// A port of Emacs's internal_equal. Beyond depth 10 every (o1, o2) pair of
+// conses/vectors is memoized; meeting a pair again means it is already being
+// compared, so it is treated as equal (coinduction). That is what makes
+// `equal' terminate on self-referential closures (letrec). Beyond depth 200
+// it signals, as Emacs does.
+using EqualMemo = std::unordered_map<uint64_t, std::vector<uint64_t>>;
+
+static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo);
+
+static bool equal_seen(Value a, Value b, int depth, EqualMemo*& memo) {
+  if (depth <= 10) return false;
+  if (depth > 200) error("Stack overflow in equal");
+  if (!consp(a) && !veclikep(a)) return false;
+  if (!memo) memo = new EqualMemo;
+  auto& seen = (*memo)[a.bits];
+  for (uint64_t o : seen) if (o == b.bits) return true;
+  seen.push_back(b.bits);
+  return false;
+}
+
+static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
   for (;;) {
     if (a == b) return true;
-    if (depth > 10000) xsignal0(Qcircular_list);
     if ((a.bits & TAG_MASK) != (b.bits & TAG_MASK)) return false;
+    if (equal_seen(a, b, depth, memo)) return true;
     switch (a.bits & TAG_MASK) {
-      case T_CONS:
-        if (!equal_rec(XCAR(a), XCAR(b), depth + 1)) return false;
-        a = XCDR(a);
-        b = XCDR(b);
+      case T_CONS: {
+        // FOR_EACH_TAIL: walk the spine, signalling on cdr-cycles.
+        Value tortoise = a;
+        int64_t steps = 0, power = 1;
+        for (; consp(a); a = XCDR(a)) {
+          if (!consp(b)) return false;
+          if (!equal_rec(XCAR(a), XCAR(b), depth + 1, memo)) return false;
+          b = XCDR(b);
+          if (XCDR(a) == b) return true;
+          if (++steps == power) { tortoise = XCDR(a); power <<= 1; steps = 0; }
+          else if (XCDR(a) == tortoise) xsignal1(Qcircular_list, tortoise);
+        }
         ++depth;
-        continue;
+        continue;   // compare the non-list tails
+      }
       case T_STRING: {
         String *x = xstring(a), *y = xstring(b);
         if (x->size != y->size) return false;
@@ -65,7 +96,7 @@ static bool equal_rec(Value a, Value b, int depth) {
             if (x->size != y->size) return false;
             Value *p = static_cast<Vector*>(x)->items(), *q = static_cast<Vector*>(y)->items();
             for (uint64_t i = 0; i < x->size; ++i)
-              if (!equal_rec(p[i], q[i], depth + 1)) return false;
+              if (!equal_rec(p[i], q[i], depth + 1, memo)) return false;
             return true;
           }
           case PVec::Closure: {
@@ -73,7 +104,7 @@ static bool equal_rec(Value a, Value b, int depth) {
             for (uint64_t i = 0; i < x->size; ++i) {
               Value u = i == 2 ? (closurep(a) ? closure_env(a) : Qnil) : static_cast<Closure*>(x)->slots()[i];
               Value w = i == 2 ? (closurep(b) ? closure_env(b) : Qnil) : static_cast<Closure*>(y)->slots()[i];
-              if (!equal_rec(u, w, depth + 1)) return false;
+              if (!equal_rec(u, w, depth + 1, memo)) return false;
             }
             return true;
           }
@@ -84,7 +115,7 @@ static bool equal_rec(Value a, Value b, int depth) {
             return true;
           }
           case PVec::Marker: {
-            return equal_rec(marker_position_value(a), marker_position_value(b), depth + 1) &&
+            return equal_rec(marker_position_value(a), marker_position_value(b), depth + 1, memo) &&
                    markerp(a) && markerp(b);
           }
           default: return false;
@@ -94,7 +125,11 @@ static bool equal_rec(Value a, Value b, int depth) {
     }
   }
 }
-bool equal(Value a, Value b) { return equal_rec(a, b, 0); }
+bool equal(Value a, Value b) {
+  EqualMemo* memo = nullptr;
+  struct Free { EqualMemo*& m; ~Free() { delete m; } } f{memo};
+  return equal_rec(a, b, 0, memo);
+}
 
 uint64_t sxhash_eq(Value v) {
   uint64_t x = v.bits;

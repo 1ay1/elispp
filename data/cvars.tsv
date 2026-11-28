@@ -1,18 +1,18 @@
 abbrev-mode	nil
 after-change-functions	nil
 after-delete-frame-functions	nil
-after-init-time	(27403 8319 643581 76000)
+after-init-time	(27403 9390 120565 296000)
 after-insert-file-functions	nil
 after-load-alist	<opaque>
 alter-fullscreen-frames	nil
 alternate-fontname-alist	nil
-ambiguous-width-chars	<char-table nil>
+ambiguous-width-chars	<char-table nil 0>
 attempt-orderly-shutdown-on-fatal-signal	t
 attempt-stack-overflow-recovery	t
 auto-composition-emoji-eligible-codepoints	(9757 9977 9996 9997 10084 127947 127948 127987 127988 128065 128372 128373 128400 8419)
 auto-composition-function	auto-compose-chars
 auto-composition-mode	t
-auto-fill-chars	<char-table auto-fill-chars>
+auto-fill-chars	<char-table auto-fill-chars 0>
 auto-fill-function	nil
 auto-hscroll-mode	t
 auto-raise-tab-bar-buttons	t
@@ -30,7 +30,7 @@ backtrace-on-error-noninteractive	t
 backtrace-on-redisplay-error	nil
 baud-rate	0
 before-change-functions	nil
-before-init-time	(27403 8319 643121 708000)
+before-init-time	(27403 9390 120255 17000)
 bidi-display-reordering	t
 bidi-inhibit-bpa	nil
 bidi-paragraph-direction	nil
@@ -65,8 +65,8 @@ case-symbols-as-words	nil
 change-major-mode-hook	nil
 char-code-property-alist	<opaque>
 char-property-alias-alist	nil
-char-script-table	<char-table char-script-table>
-char-width-table	<char-table nil>
+char-script-table	<char-table char-script-table 1>
+char-width-table	<char-table nil 0>
 charset-list	<opaque>
 charset-map-path	("/usr/share/emacs/31.1/etc/charsets")
 charset-revision-table	nil
@@ -105,7 +105,7 @@ completion-ignored-extensions	(".o" "~" ".bin" ".lbin" ".so" ".a" ".ln" ".blg" "
 completion-regexp-list	nil
 compose-chars-after-function	compose-chars-after
 composition-break-at-point	nil
-composition-function-table	<char-table nil>
+composition-function-table	<char-table nil 0>
 configure-info-directory	"/usr/share/info"
 create-lockfiles	t
 cross-disabled-images	nil
@@ -212,7 +212,7 @@ file-coding-system-alist	<opaque>
 file-name-coding-system	nil
 file-name-handler-alist	<opaque>
 fill-column	70
-find-word-boundary-function-table	<char-table nil>
+find-word-boundary-function-table	<char-table nil 0>
 first-change-hook	nil
 float-output-format	nil
 focus-follows-mouse	nil
@@ -244,7 +244,7 @@ gc-cons-threshold	800000
 global-disable-point-adjustment	nil
 global-mode-string	nil
 glyph-table	nil
-glyphless-char-display	<char-table glyphless-char-display>
+glyphless-char-display	<char-table glyphless-char-display 1>
 gnutls-log-level	0
 gtk-version-string	"3.24.52"
 header-line-format	nil
@@ -262,7 +262,7 @@ hscroll-margin	5
 hscroll-step	0
 icon-title-format	(multiple-frames "%b" ("" "%b - GNU Emacs at " system-name))
 iconify-child-frame	iconify-top-level
-ignore-relative-composition	<char-table ignore-relative-composition>
+ignore-relative-composition	<char-table ignore-relative-composition 0>
 image-cache-eviction-delay	300
 image-scaling-factor	auto
 image-types	(svg webp png gif tiff jpeg xpm xbm pbm)
@@ -310,7 +310,7 @@ interrupt-process-functions	(internal-default-interrupt-process)
 inverse-video	nil
 kbd-macro-termination-hook	nil
 key-translation-map	<keymap>
-keyboard-translate-table	<char-table keyboard-translate-table>
+keyboard-translate-table	<char-table keyboard-translate-table 0>
 kill-buffer-delete-auto-save-files	nil
 kill-buffer-query-functions	(process-kill-buffer-query-function)
 kill-emacs-hook	nil
@@ -472,7 +472,7 @@ print-number-table	nil
 print-quoted	t
 print-symbols-bare	nil
 print-unreadable-function	nil
-printable-chars	<char-table nil>
+printable-chars	<char-table nil 0>
 process-adaptive-read-buffering	nil
 process-coding-system-alist	nil
 process-connection-type	t
@@ -537,7 +537,7 @@ show-trailing-whitespace	nil
 signal-hook-function	nil
 signal-process-functions	(internal-default-signal-process)
 special-event-map	<keymap>
-special-mirror-table	<char-table nil>
+special-mirror-table	<char-table nil 0>
 standard-display-table	nil
 standard-translation-table-for-decode	nil
 standard-translation-table-for-encode	nil
@@ -607,11 +607,11 @@ undo-outer-limit	nil
 undo-outer-limit-function	undo-outer-limit-truncate
 undo-strong-limit	240000
 unibyte-display-via-language-environment	nil
-unicode-category-table	<char-table char-code-property-table>
+unicode-category-table	<char-table char-code-property-table 5>
 unread-command-events	nil
 unread-input-method-events	nil
 unread-post-input-method-events	nil
-use-default-ascent	<char-table use-default-ascent>
+use-default-ascent	<char-table use-default-ascent 0>
 use-default-font-for-symbols	t
 use-dialog-box	t
 use-file-dialog	t

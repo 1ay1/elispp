@@ -374,12 +374,35 @@ EL_INIT_PRIO(init_buffers, 30) {
   set_default(Q<"tab-width">, make_fixnum(8));
   set_default(Q<"indent-tabs-mode">, Qt);
   set_default(Q<"major-mode">, Q<"fundamental-mode">);
-  set_default(Q<"mode-name">, make_string_auto("Fundamental"));
+  set_default(Q<"mode-name">, Qnil);
   set_default(Q<"enable-multibyte-characters">, Qt);
   set_default(Q<"ctl-arrow">, Qt);
   set_default(Q<"cursor-type">, Qt);
   set_default(Q<"buffer-invisibility-spec">, Qt);
   set_default(Q<"bidi-display-reordering">, Qt);
+  // Defaults as GNU Emacs initializes them in buffer.c.
+  set_default(Q<"left-margin">, make_fixnum(0));
+  set_default(Q<"buffer-saved-size">, make_fixnum(0));
+  set_default(Q<"buffer-display-count">, make_fixnum(0));
+  set_default(Q<"left-margin-width">, make_fixnum(0));
+  set_default(Q<"right-margin-width">, make_fixnum(0));
+  set_default(Q<"cache-long-scans">, Qt);
+  set_default(Q<"buffer-file-coding-system">, Q<"utf-8-unix">);
+  for (const char* v : {"selective-display-ellipses", "cursor-in-non-selected-windows", "vertical-scroll-bar"}) {
+    defvar_lisp(v, Qt);
+    make_localized(intern(v), true);
+  }
+  for (const char* v : {"bidi-paragraph-direction", "fringes-outside-margins", "scroll-up-aggressively",
+                        "scroll-down-aggressively", "left-fringe-width", "right-fringe-width",
+                        "tab-line-format", "text-conversion-style", "buffer-file-format",
+                        "auto-fill-function", "overwrite-mode", "abbrev-mode", "buffer-file-number",
+                        "scroll-bar-width", "scroll-bar-height", "horizontal-scroll-bar",
+                        "fringe-indicator-alist", "fringe-cursor-alist", "indicate-empty-lines",
+                        "indicate-buffer-boundaries", "bidi-paragraph-start-re", "bidi-paragraph-separate-re",
+                        "cursor-face-highlight-nonselected-window", "buffer-local-minor-modes"}) {
+    defvar_lisp(v, Qnil);
+    make_localized(intern(v), true);
+  }
 
   DEFUN("current-buffer", () -> Value { return current_buffer_v; });
   DEFUN("set-buffer", (Value b) -> Value {

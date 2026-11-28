@@ -82,6 +82,22 @@ void xsignal(Value sym, Value data) {
   Value conditions = get(sym, Qerror_conditions);
   if (nilp(conditions) && !(sym == Qquit))
     xsignal2(Qerror, make_string_auto("Invalid error symbol"), sym);
+  static const char* trace_sym = std::getenv("ELISPP_TRACE_SIGNAL");
+  if (trace_sym && symbolp(sym) && symbol_name(sym) == trace_sym) {
+    extern Value function_owner(Value);
+    extern Value prin1_to_string(Value, bool);
+    fprintf(stderr, "[signal %s]\n", trace_sym);
+    size_t n = backtrace_depth();
+    for (size_t i = n > 25 ? n - 25 : 0; i < n; ++i) {
+      Value o = function_owner(bt_base[i].fn);
+      std::string args;
+      for (int64_t k = 0; k < bt_base[i].nargs && k < 3; ++k) {
+        Value s = prin1_to_string(bt_base[i].args[k], false);
+        args += " " + std::string(xstring(s)->sv()).substr(0, 50);
+      }
+      fprintf(stderr, "  %s%s\n", nilp(o) ? "<lambda>" : std::string(symbol_name(o)).c_str(), args.c_str());
+    }
+  }
   // Run handler-bind handlers that are reached before any condition-case.
   for (size_t i = handlers.size(); i-- > 0;) {
     Handler& h = handlers[i];

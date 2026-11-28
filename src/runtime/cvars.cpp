@@ -5,6 +5,7 @@
 // not already defined itself gets Emacs's documented default, so Lisp that
 // reads e.g. `help-char' or `minibuffer-prompt-properties' sees the same
 // value it would under GNU Emacs. Engine definitions always win.
+#include <string>
 #include <string_view>
 #include "editor/buffer.hpp"
 #include "io/reader.hpp"
@@ -19,8 +20,14 @@ static constexpr char kCvars[] = {
 static Value marker_value(std::string_view lit) {
   if (lit == "<keymap>") return list1(Q<"keymap">);
   if (lit.starts_with("<char-table ")) {
-    std::string_view purpose = lit.substr(12, lit.size() - 13);
-    return funcall_lisp(Q<"make-char-table">, {purpose == "nil" ? Qnil : intern(purpose), Qnil});
+    std::string_view body = lit.substr(12, lit.size() - 13);
+    size_t sp = body.rfind(' ');
+    std::string_view purpose = sp == std::string_view::npos ? body : body.substr(0, sp);
+    int64_t slots = sp == std::string_view::npos ? 0 : std::stoll(std::string(body.substr(sp + 1)));
+    Value p = purpose == "nil" ? Qnil : intern(purpose);
+    if (!nilp(p) && slots && nilp(get(p, Q<"char-table-extra-slots">)))
+      put(p, Q<"char-table-extra-slots">, make_fixnum(slots));
+    return funcall_lisp(Q<"make-char-table">, {p, Qnil});
   }
   if (lit.starts_with("<hash-table ")) {
     std::string_view test = lit.substr(12, lit.size() - 13);

@@ -20,7 +20,8 @@
 
 (defun gen-cvars--literal (v)
   (cond ((keymapp v) "<keymap>")
-        ((char-table-p v) (format "<char-table %s>" (char-table-subtype v)))
+        ((char-table-p v) (format "<char-table %s %s>" (char-table-subtype v)
+                                  (or (get (char-table-subtype v) 'char-table-extra-slots) 0)))
         ((hash-table-p v) (format "<hash-table %s>" (hash-table-test v)))
         ((stringp v) (prin1-to-string (substring-no-properties v)))
         ((gen-cvars--readable-p v 0)

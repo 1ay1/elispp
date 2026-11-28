@@ -445,11 +445,6 @@ EL_INIT_PRIO(init_coding, 40) {
   defvar_lisp("inhibit-null-byte-detection", Qnil);
   defvar_lisp("disable-ascii-optimization", Qnil);
   defvar_lisp("translation-table-vector", make_vector(16, Qnil));
-  defvar_lisp("char-code-property-alist", Qnil);
-  defvar_lisp("unicode-category-table", Qnil);
-  defvar_lisp("char-script-table", Qnil);
-  defvar_lisp("script-representative-chars", Qnil);
-  defvar_lisp("composition-function-table", Qnil);
   defvar_lisp("auto-composition-mode", Qt);
 
   // `no-conversion' and `undecided' exist before mule-conf.el.
