@@ -40,14 +40,35 @@ run_one() {   # $1 = test file (absolute)
   # ert-x/resources resolve relative to the test file; test/lisp holds helpers.
   ( cd "$d" && timeout --foreground -k 5 "$secs" emacs -Q --batch -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
       -f ert-run-tests-batch-and-exit >"$out/$name.emacs" 2>&1 ) </dev/null
-  ( cd "$d" && timeout --foreground -k 5 "$secs" "$ELISPP" --bootstrap -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
-      -f ert-run-tests-batch-and-exit >"$out/$name.elispp" 2>&1 ); rc=$?
-  # "   passed  3/61  some-test (0.0001 sec)" -> some-test
+  # Emacs's run order: "   passed  3/61  some-test (...)" -> some-test
+  grep -aE '^ +(passed|FAILED|skipped) +[0-9]+/[0-9]+ ' "$out/$name.emacs" | awk '{print $3}' >"$out/$name.order"
+  # A test that hangs (or kills elispp) would hide every later result: on a
+  # timeout, skip the test after the last reported one and run the rest again.
+  : >"$out/$name.elispp"; : >"$out/$name.hung"
+  skip=""; tries=0
+  while :; do
+    sel=t
+    [ -n "$skip" ] && sel="(not (member $skip))"
+    ( cd "$d" && timeout --foreground -k 5 "$secs" "$ELISPP" --bootstrap -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
+        --eval "(ert-run-tests-batch-and-exit '$sel)" >"$out/$name.part" 2>&1 ) </dev/null; rc=$?
+    cat "$out/$name.part" >>"$out/$name.elispp"
+    grep -aq '^Ran [0-9]* test' "$out/$name.part" && break
+    tries=$((tries + 1)); [ $tries -ge 6 ] && break
+    done_list=$(grep -aE '^ +(passed|FAILED|skipped) +[0-9]+/[0-9]+ ' "$out/$name.elispp" | awk '{print $3}' | tr '\n' ' ')
+    # First test in Emacs order that elispp has not reported yet.
+    hung=$(for t in $(cat "$out/$name.order"); do
+             case " $skip $done_list " in *" $t "*) ;; *) echo "$t"; break ;; esac
+           done)
+    [ -z "$hung" ] && break
+    echo "$hung (rc=$rc)" >>"$out/$name.hung"
+    skip="$skip $hung $done_list"
+  done
   grep -aE '^ +passed +[0-9]+/[0-9]+ ' "$out/$name.emacs" | awk '{print $3}' | sort -u >"$out/$name.ep"
   grep -aE '^ +passed +[0-9]+/[0-9]+ ' "$out/$name.elispp" | awk '{print $3}' | sort -u >"$out/$name.lp"
   comm -23 "$out/$name.ep" "$out/$name.lp" >"$out/$name.missing"
   ran=$(grep -acE '^ +(passed|FAILED|skipped) +[0-9]+/' "$out/$name.elispp")
   note=""
+  [ -s "$out/$name.hung" ] && note="  hung: $(awk '{print $1}' "$out/$name.hung" | tr '\n' ' ')"
   [ "$ran" -eq 0 ] && note="  crash(rc=$rc): $(grep -avE '^(Running|Loading|$)' "$out/$name.elispp" | tail -1 | cut -c1-100)"
   printf '%-28s %4d %4d%s\n' "$name" "$(wc -l <"$out/$name.ep")" "$(wc -l <"$out/$name.lp")" "$note" >"$out/$name.line"
 }

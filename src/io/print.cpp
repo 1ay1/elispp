@@ -8,6 +8,7 @@
 #include "editor/buffer.hpp"
 #include "io/print.hpp"
 #include "prims/strings.hpp"
+#include "prims/tail.hpp"
 #include "prims/defun.hpp"
 #include "libs/libobj.hpp"
 
@@ -582,7 +583,7 @@ Value error_message_string(Value err) {
   if (!stringp(errmsg)) out += "peculiar error";
   else if (xstring(errmsg)->size) print_object(out, errmsg, false);
   else sep = nullptr;
-  for (; consp(tail); tail = XCDR(tail)) {
+  for (TailCheck tc(tail); consp(tail); tail = XCDR(tail), tc.step(tail)) {
     if (sep) out += sep;
     sep = ", ";
     bool princ = file_err || errname == Qend_of_file || errname == Quser_error;
