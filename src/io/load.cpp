@@ -297,7 +297,22 @@ EL_INIT(init_load) {
   defvar_lisp("system-type", Q<"gnu/linux">);
   defvar_lisp("system-configuration", make_string_auto("x86_64-pc-linux-gnu"));
   defvar_lisp("system-configuration-options", make_string_auto(""));
-  defvar_lisp("system-configuration-features", make_string_auto("GMP SECCOMP ZLIB"));
+  defvar_lisp("system-configuration-features",
+              make_string_auto(std::string("GMP")
+#ifdef __linux__
+                               + " INOTIFY"
+#endif
+#if ELISPP_HAVE_LCMS2
+                               + " LCMS2"
+#endif
+#if ELISPP_HAVE_LIBXML2
+                               + " LIBXML2"
+#endif
+                               + " SECCOMP"
+#if ELISPP_HAVE_SQLITE3
+                               + " SQLITE3"
+#endif
+                               + " ZLIB"));
   defvar_lisp("system-name", make_string_auto(host_name()));
   defvar_lisp("window-system", Qnil);
   defvar_lisp("initial-window-system", Qnil);

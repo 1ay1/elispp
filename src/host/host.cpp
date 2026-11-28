@@ -177,6 +177,27 @@ EL_INIT(init_host) {
       return XCAR(unread);
     }
     if (prompt && stringp(*prompt)) host().message(xstring(*prompt)->sv());
+    extern bool special_events_possible();
+    extern bool handle_special_events();
+    if (special_events_possible()) {
+      // read_char: special events are run via special-event-map and do not
+      // terminate the read.
+      extern bool wait_events_for_sleep(double);
+      using clock = std::chrono::steady_clock;
+      double tmo = timeout ? seconds_arg(*timeout) : -1.0;
+      auto end = clock::now() + std::chrono::duration<double>(tmo < 0 ? 1e9 : tmo);
+      for (;;) {
+        handle_special_events();
+        if (std::optional<Value> ev = host().read_event(0)) {
+          set_internal(Q<"last-input-event">, *ev);
+          return *ev;
+        }
+        double rem = std::chrono::duration<double>(end - clock::now()).count();
+        if (rem <= 0) return Qnil;
+        wait_events_for_sleep(std::min(rem, 0.05));
+        if (!special_events_possible()) break;
+      }
+    }
     std::optional<Value> ev = host().read_event(timeout ? seconds_arg(*timeout) : -1.0);
     if (!ev) return Qnil;
     set_internal(Q<"last-input-event">, *ev);
