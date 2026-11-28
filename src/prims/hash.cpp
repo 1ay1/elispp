@@ -3,6 +3,7 @@
 #include "gc/heap.hpp"
 #include "io/print.hpp"
 #include "prims/defun.hpp"
+#include "prims/tail.hpp"
 
 namespace el {
 
@@ -190,6 +191,13 @@ Value make_hash_table_from_read(Value plist) {
   }
   Value h = new_hash_table(resolve_test(test), weak);
   HashTable* ht = native_of<HashTable>(h);
+  GcRoot keep(h);
+  {
+    // lread.c hash_table_from_plist: DATA must be a proper list.
+    Value l = data;
+    for (TailCheck tc(data); consp(l); l = XCDR(l), tc.step(l)) {}
+    if (!nilp(l)) wrong_type(Qlistp, data);
+  }
   for (Value l = data; consp(l); l = cdr(XCDR(l))) ht->put(XCAR(l), car(XCDR(l)));
   return h;
 }

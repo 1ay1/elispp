@@ -423,11 +423,30 @@ EL_INIT(init_fileio) {
     struct stat st;
     bool exists = stat(p.c_str(), &st) == 0;
     if (exists && S_ISDIR(st.st_mode)) xsignal2(Qfile_error, make_string_auto("Read error"), make_string_auto("Is a directory"));
-    if (!exists || !read_file(p, &text)) {
+    bool regular = exists && S_ISREG(st.st_mode);
+    bool ranged = beg || end;
+    if (exists && !regular) {
+      // fileio.c: non-regular files can't seek; BEG must be nil and END bounds
+      // the read (otherwise read until EOF, which may never come).
+      if (beg && !nilp(*beg)) xsignal2(Qfile_error, make_string_auto("Read error"), make_string_auto("Illegal seek"));
+      int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0) xsignal3(Qfile_missing, make_string_auto("Opening input file"), make_string_auto(strerror(errno)), f);
+      int64_t limit = end && fixnump(*end) ? xfixnum(*end) : INT64_MAX;
+      char buf[65536];
+      while (int64_t(text.size()) < limit) {
+        ssize_t want = ssize_t(std::min<int64_t>(int64_t(sizeof buf), limit - int64_t(text.size())));
+        ssize_t r = read(fd, buf, size_t(want));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        text.append(buf, size_t(r));
+      }
+      close(fd);
+      ranged = false;
+    } else if (!exists || !read_file(p, &text)) {
       if (visit) funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
       xsignal3(Qfile_missing, make_string_auto("Opening input file"), make_string_auto("No such file or directory"), f);
     }
-    if (beg || end) {
+    if (ranged) {
       int64_t b = beg && fixnump(*beg) ? xfixnum(*beg) : 0;
       int64_t e = end && fixnump(*end) ? xfixnum(*end) : int64_t(text.size());
       b = std::clamp<int64_t>(b, 0, int64_t(text.size()));
