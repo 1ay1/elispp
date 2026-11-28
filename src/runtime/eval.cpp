@@ -38,6 +38,8 @@ LispSignal::~LispSignal() {
   if (*pp) *pp = prev;
 }
 LispThrow::LispThrow(Value t, Value v) : tag(t), value(v), prev(throw_head) { throw_head = this; }
+LispSignal*& signal_chain_head() { return sig_head; }   // swapped per Lisp thread
+LispThrow*& throw_chain_head() { return throw_head; }
 LispThrow::LispThrow(const LispThrow& o) : tag(o.tag), value(o.value), prev(throw_head) { throw_head = this; }
 LispThrow::~LispThrow() {
   LispThrow** pp = &throw_head;
@@ -51,6 +53,8 @@ void mark_coding_roots(Tracer& t);                   // prims/coding.cpp
 void mark_process_roots(Tracer& t);                  // host/process.cpp
 
 void mark_runtime_roots(Tracer& t) {
+  extern void mark_thread_roots(Tracer& t);   // runtime/thread.cpp
+  mark_thread_roots(t);
   mark_blv_roots(t);
   mark_coding_roots(t);
   mark_process_roots(t);

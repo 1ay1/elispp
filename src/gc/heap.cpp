@@ -18,6 +18,11 @@ void mark_runtime_roots(Tracer&);   // eval.cpp
 void mark_obarray_roots(Tracer&);   // obarray.cpp
 void finalize_vec(VecLike* v);      // alloc.cpp
 
+// Per-thread GC state (swapped by runtime/thread.cpp on a thread switch).
+void* stack_bottom = nullptr;
+GcVec* gcvec_head = nullptr;
+GcRoot* gcroot_head = nullptr;
+
 namespace {
 
 constexpr uintptr_t BLOCK = 64 * 1024;
@@ -62,10 +67,7 @@ uint8_t vec_class_for16[2048 / 16 + 1];  // (bytes+15)/16 -> pool
 std::unordered_set<uintptr_t> all_blocks;
 std::vector<BlockHdr*> large_objects;
 uintptr_t heap_lo = UINTPTR_MAX, heap_hi = 0;
-void* stack_bottom = nullptr;
 std::vector<Value*> static_roots;
-GcVec* gcvec_head = nullptr;
-GcRoot* gcroot_head = nullptr;
 bool pools_ready = false;
 uint64_t live_bytes = 0;
 
@@ -197,6 +199,17 @@ __attribute__((noinline)) void scan_stack(Tracer& t) {
   uintptr_t* hi = static_cast<uintptr_t*>(stack_bottom);
   for (uintptr_t* p = lo; p < hi; ++p) mark_conservative(t, *p);
 }
+
+}  // namespace
+
+// Conservatively scan [lo, hi) (a suspended thread's stack or saved registers).
+void gc_scan_range(Tracer& t, const void* lo, const void* hi) {
+  auto a = reinterpret_cast<uintptr_t>(lo) & ~uintptr_t(7);
+  for (auto p = reinterpret_cast<const uintptr_t*>(a); p < static_cast<const uintptr_t*>(hi); ++p)
+    mark_conservative(t, *p);
+}
+
+namespace {
 
 void trace_symbol(Tracer& t, Symbol* s) {
   if (s->redirect == Redirect::Plain || s->redirect == Redirect::Varalias) t.mark(s->val);

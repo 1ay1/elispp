@@ -20,6 +20,8 @@ Value nconc_append(Value list, Value x);
 static BufferObj* cur() { return native_of<BufferObj>(current_buffer_v); }
 BufferObj* current_buffer() { return cur(); }
 Value current_buffer_value() { return current_buffer_v; }
+// Thread switch: make B current without observer noise.
+void set_current_buffer_internal(Value b) { current_buffer_v = b; }
 Value buffer_value_of(BufferObj* b) { return b->self; }
 Value marker_value_of(MarkerObj* m) { return m->self; }
 Value marker_object(MarkerObj* m) {
@@ -595,6 +597,9 @@ EL_INIT_PRIO(init_buffers, 30) {
     Value buf = buffer_arg(b.value_or(Qnil));
     BufferObj* bo = native_of<BufferObj>(buf);
     if (!bo->live) return Qnil;
+    extern bool buffer_current_in_thread(Value buffer, bool protected_only);
+    extern void threads_buffer_killed(Value buffer);
+    if (buffer_current_in_thread(buf, true)) return Qnil;
     GcRoot keepb(buf);
     if (!bo->inhibit_hooks) {
       Value saved = current_buffer_v;
@@ -613,6 +618,8 @@ EL_INIT_PRIO(init_buffers, 30) {
       std::erase(bo->indirects, ib);
     }
     if (!bo->live) return Qnil;
+    if (buffer_current_in_thread(buf, true)) return Qnil;
+    threads_buffer_killed(buf);
     bo->live = false;
     bo->last_name = bo->name;
     if (bo->base) std::erase(bo->base->indirects, bo);

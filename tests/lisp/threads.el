@@ -1,0 +1,12 @@
+;; Lisp threads: scheduling, thread-local dynamic bindings, mutexes, condvars.
+(let ((log nil) (th (make-thread (lambda () (push 'a log) (thread-yield) (push 'b log) 7) "w"))) (push 'main log) (list (thread-join th) (nreverse log) (thread-live-p th) (thread-name th)))
+(progn (defvar thr-x 'global) (let ((seen nil)) (let ((thr-x 'let)) (thread-join (make-thread (lambda () (setq seen thr-x)))) (list seen thr-x))))
+(let ((m (make-mutex "m"))) (mutex-lock m) (mutex-lock m) (mutex-unlock m) (mutex-unlock m) (list (mutexp m) (mutex-name m) (type-of m)))
+(let* ((m (make-mutex)) (c (make-condition-variable m "cv")) (got nil) (th (make-thread (lambda () (with-mutex m (while (not got) (condition-wait c))) 'done)))) (thread-yield) (with-mutex m (setq got t) (condition-notify c)) (list (thread-join th) (condition-name c) (eq (condition-mutex c) m) (condition-variable-p c)))
+(condition-case e (thread-join (current-thread)) (error e))
+(let ((th (make-thread (lambda () (error "boom"))))) (condition-case e (thread-join th) (error (list 'joined e (thread-last-error t)))))
+(let ((th (make-thread (lambda () (while t (thread-yield)))))) (thread-signal th 'error '(stop)) (condition-case e (thread-join th) (error e)))
+(list (threadp main-thread) (eq main-thread (current-thread)) (featurep 'threads) (length (all-threads)))
+(let ((acc 0) (ths nil)) (dotimes (i 20) (push (make-thread (lambda () (dotimes (_ 200) (setq acc (1+ acc)) (when (zerop (% acc 37)) (garbage-collect)) (thread-yield)) (make-string 100 ?x))) ths)) (list (length (delete-dups (mapcar #'thread-join ths))) acc))
+(with-temp-buffer (insert "abc") (let ((b (current-buffer))) (thread-join (make-thread (lambda () (with-current-buffer b (goto-char 2) (insert "Z"))))) (list (buffer-string) (eq (current-buffer) b))))
+(let ((th (make-thread (lambda () (string-match "b\\(c\\)" "abc") (thread-yield) (match-beginning 1))))) (string-match "x" "yx") (thread-yield) (list (match-beginning 0) (thread-join th)))

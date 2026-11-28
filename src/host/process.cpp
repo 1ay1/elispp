@@ -379,6 +379,15 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     double remaining = deadline - now_seconds();
     if (remaining < 0) remaining = 0;
     double wait = std::min(remaining, next_timer);
+    // Other Lisp threads run while this one waits (thread.c releases the
+    // global lock around the select in wait_reading_process_output).
+    extern bool other_threads_runnable();
+    extern bool thread_yield_point();
+    if (other_threads_runnable()) {
+      thread_yield_point();
+      if (now_seconds() >= deadline) return got;
+      wait = 0;
+    }
     // Poll children periodically for exit even without output.
     bool live_children = std::any_of(processes.begin(), processes.end(),
                                      [](Value v) { return native_of<ProcObj>(v)->pid > 0 && !native_of<ProcObj>(v)->reaped; });

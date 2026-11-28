@@ -22,6 +22,20 @@ void mark_search_roots(Tracer& t) {
   t.mark(match_buffer);
 }
 
+// Match data is per Lisp thread (runtime/thread.cpp swaps it).
+struct MatchState { std::vector<int64_t> regs; Value object = Qnil, buffer = Qnil; };
+void save_match_state(MatchState& m) {
+  m.regs.swap(match_regs);
+  match_regs.clear();
+  m.object = match_object;
+  m.buffer = match_buffer;
+}
+void restore_match_state(const MatchState& m) {
+  match_regs = m.regs;
+  match_object = m.object;
+  match_buffer = m.buffer;
+}
+
 static bool case_fold() {
   Value v = find_symbol_value(Q<"case-fold-search">);
   return !nilp(v) && !(v == Qunbound);
