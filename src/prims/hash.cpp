@@ -130,7 +130,7 @@ static HashTest resolve_test(Value name) {
 static Value new_hash_table(HashTest t, Value weak) {
   HashTable* h = new HashTable;
   h->test = t;
-  h->weakness = weak;
+  h->weakness = weak == Qt ? Q<"key-and-value"> : weak;
   return make_native(PVec::HashTable, h);
 }
 

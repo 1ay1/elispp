@@ -432,6 +432,11 @@ EL_INIT(init_arith) {
   DEFUN("random", (Opt<Value> lim) -> Value {
     static uint64_t s = 0x9E3779B97F4A7C15ull;
     if (lim && *lim == Qt) s ^= uint64_t(time(nullptr));
+    if (lim && stringp(*lim)) {
+      uint64_t h = 1469598103934665603ull;
+      for (unsigned char c : xstring(*lim)->sv()) h = (h ^ c) * 1099511628211ull;
+      s = h | 1;
+    }
     if (lim && fixnump(*lim) && xfixnum(*lim) <= 0) args_out_of_range(*lim, Qnil);
     s ^= s << 13; s ^= s >> 7; s ^= s << 17;
     if (lim && fixnump(*lim) && xfixnum(*lim) > 0) return make_fixnum(int64_t(s % uint64_t(xfixnum(*lim))));
