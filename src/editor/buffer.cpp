@@ -404,10 +404,35 @@ Value read_from_buffer(Value stream) {
   std::string text;
   for (int64_t i = start; i < b->zv; ++i) append_char(text, int64_t(b->text[size_t(i - 1)]));
   Reader r(text, true);
-  Value v = r.read_one();
-  int64_t consumed = count_chars(reinterpret_cast<const uint8_t*>(text.data()), int64_t(r.pos()));
-  if (m) m->pos = start + consumed;
-  else b->pt = start + consumed;
+  auto advance = [&] {
+    int64_t consumed = count_chars(reinterpret_cast<const uint8_t*>(text.data()), int64_t(std::min(r.pos(), text.size())));
+    if (m) m->pos = start + consumed;
+    else b->pt = start + consumed;
+  };
+  Value v;
+  try {
+    v = r.read_one();
+  } catch (LispSignal& e) {
+    // Like readchar on a buffer: point stays after what was consumed, and
+    // invalid-read-syntax reports the LINE and COLUMN of that position.
+    advance();
+    if (e.sym == Qinvalid_read_syntax && consp(e.data) && nilp(XCDR(e.data))) {
+      Value saved = current_buffer_value();
+      extern void set_current_buffer_internal(Value);
+      set_current_buffer_internal(b->self);
+      int64_t pt = m ? m->pos : b->pt;
+      int64_t line = 1;
+      for (int64_t i = b->begv; i < pt; ++i) if (b->text[size_t(i - 1)] == '\n') ++line;
+      int64_t saved_pt = b->pt;
+      b->pt = pt;
+      Value col = funcall_lisp(Q<"current-column">, {});
+      b->pt = saved_pt;
+      set_current_buffer_internal(saved);
+      xsignal(Qinvalid_read_syntax, list3(XCAR(e.data), make_fixnum(line), col));
+    }
+    throw;
+  }
+  advance();
   return v;
 }
 

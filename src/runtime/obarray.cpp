@@ -69,6 +69,31 @@ void mark_obarray_roots(Tracer& t) {
   t.mark(Qunbound);
 }
 
+// lread.c oblookup_considering_shorthand: if NAME starts with the SHORTHAND
+// of a (SHORTHAND . LONGHAND) pair in read-symbol-shorthands, replace that
+// prefix. Names made only of ^*+-/<=>_| (core operators) are exempt.
+// Returns true and sets OUT if a rewrite happened.
+bool expand_shorthand(std::string_view name, std::string* out) {
+  static Value sym = intern("read-symbol-shorthands");
+  Value sh = find_symbol_value(sym);
+  if (!consp(sh)) return false;
+  size_t span = 0;
+  while (span < name.size() && std::string_view("^*+-/<=>_|").find(name[span]) != std::string_view::npos) ++span;
+  if (span >= name.size()) return false;
+  int guard = 0;
+  for (Value l = sh; consp(l) && guard < 100000; l = XCDR(l), ++guard) {
+    Value pair = XCAR(l);
+    if (!consp(pair) || !stringp(XCAR(pair)) || !stringp(XCDR(pair))) continue;
+    std::string_view pre = xstring(XCAR(pair))->sv();
+    if (pre.size() <= name.size() && name.substr(0, pre.size()) == pre) {
+      *out = std::string(xstring(XCDR(pair))->sv());
+      out->append(name.substr(pre.size()));
+      return true;
+    }
+  }
+  return false;
+}
+
 // Debugging aid: the symbol whose function cell holds FN (directly or as a macro).
 Value function_owner(Value fn) {
   if (nilp(fn)) return Qnil;
@@ -131,14 +156,18 @@ EL_INIT_PRIO(init_obarray_subrs, 10) {
   defvar_lisp("obarray", Vobarray);
   DEFUN("intern", (Str name, Opt<Value> ob) -> Value {
     Obarray* o = obarray_arg(ob.value_or(Qnil));
+    std::string longhand;
+    if (expand_shorthand(name->sv(), &longhand)) return intern_in(o, longhand, Qnil, o == initial_obarray);
     return intern_in(o, name->sv(), name.value(), o == initial_obarray);
   });
   DEFUN("intern-soft", (Value name, Opt<Value> ob) -> Value {
     Obarray* o = obarray_arg(ob.value_or(Qnil));
     std::string_view n;
+    std::string longhand;
     if (symbolp(name)) n = symbol_name(name);
     else if (stringp(name)) n = xstring(name)->sv();
     else wrong_type(Qstringp, name);
+    if (stringp(name) && expand_shorthand(n, &longhand)) n = longhand;
     auto it = o->map.find(n);
     if (it == o->map.end()) return Qnil;
     if (symbolp(name) && !(it->second == name)) return Qnil;
@@ -147,9 +176,11 @@ EL_INIT_PRIO(init_obarray_subrs, 10) {
   DEFUN("unintern", (Value name, Opt<Value> ob) -> Value {
     Obarray* o = obarray_arg(ob.value_or(Qnil));
     std::string_view n;
+    std::string longhand;
     if (symbolp(name)) n = symbol_name(name);
     else if (stringp(name)) n = xstring(name)->sv();
     else wrong_type(Qstringp, name);
+    if (stringp(name) && expand_shorthand(n, &longhand)) n = longhand;
     auto it = o->map.find(n);
     if (it == o->map.end()) return Qnil;
     if (symbolp(name) && !(it->second == name)) return Qnil;

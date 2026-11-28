@@ -253,12 +253,23 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
     }
     specbind(Q<"read-symbol-shorthands">, sh);
   }
+  // lread.c: collect deprecated unescaped character literals while reading
+  // and warn once the file is loaded (load_warn_unescaped_character_literals).
+  specbind(Q<"lread--unescaped-character-literals">, Qnil);
+  auto warn_unescaped = [&] {
+    Value fn = xsymbol(Q<"byte-run--unescaped-character-literals-warning">)->function;
+    if (nilp(fn)) return;
+    Value w = funcall_lisp(Q<"byte-run--unescaped-character-literals-warning">, {});
+    if (!nilp(w)) funcall_lisp(Q<"message">, {make_string_auto("Loading `%s': %s"), file, w});
+  };
   try {
     eval_text(text, pathv, false);
   } catch (...) {
+    try { warn_unescaped(); } catch (...) {}
     unbind_to(depth);
     throw;
   }
+  warn_unescaped();
   Value cll = find_symbol_value(Qcurrent_load_list);
   unbind_to(depth);
   // load-history: (FILE . ENTRIES)

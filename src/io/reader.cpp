@@ -124,7 +124,7 @@ int64_t Reader::char_pos() const {
 void Reader::skip_ws() {
   for (;;) {
     int c = peek();
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') { ++pos_; continue; }
+    if (c >= 0 && c <= 32) { ++pos_; continue; }   // lread.c: every char <= 32 is whitespace
     if (c == 0xC2 && pos_ + 1 < s_.size() && (unsigned char)s_[pos_ + 1] == 0xA0) { pos_ += 2; continue; }
     if (c == ';') {
       while (pos_ < s_.size() && s_[pos_] != '\n') ++pos_;
@@ -135,8 +135,12 @@ void Reader::skip_ws() {
 }
 
 static bool delimiter(int c) {
-  return c < 0 || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '(' || c == ')' ||
-         c == '[' || c == ']' || c == '"' || c == '\'' || c == ';' || c == '`' || c == ',';
+  return c <= 32 || c == '(' || c == ')' || c == '[' || c == ']' || c == '"' || c == '\'' || c == ';' ||
+         c == '`' || c == ',';
+}
+// NO-BREAK SPACE (U+00A0, UTF-8 C2 A0) also ends a token.
+static bool nbsp_at(std::string_view s, size_t i) {
+  return i + 1 < s.size() && (unsigned char)s[i] == 0xC2 && (unsigned char)s[i + 1] == 0xA0;
 }
 
 bool Reader::next(Value* out) {
@@ -185,16 +189,41 @@ Value Reader::read_list(char close) {
     if (c < 0) eof();
     if (c == close) { ++pos_; return head; }
     if (c == ')' || c == ']') invalid(c == ')' ? ")" : "]");
-    if (c == '.' && pos_ + 1 <= s_.size() && delimiter(pos_ + 1 < s_.size() ? (unsigned char)s_[pos_ + 1] : -1) &&
-        !nilp(head)) {
+    auto dot_token = [&] {
+      return c == '.' && (pos_ + 1 >= s_.size() || delimiter((unsigned char)s_[pos_ + 1]) || nbsp_at(s_, pos_ + 1));
+    };
+    if (dot_token() && !nilp(head)) {
       ++pos_;
       Value last = read0();
       xcons(tail)->cdr = last;
       skip_ws();
       if (get() != close) invalid(". in wrong context");
+      // lread.c: with load-force-doc-strings, (#$ . POS) is the doc string
+      // at byte POS of the file being read (^A-quoted, ended by ^_).
+      if (close == ')' && XCDR(head) == last && fixnump(last)) {
+        Value lf = find_symbol_value(Qload_file_name);
+        if (stringp(lf) && XCAR(head) == lf) {
+          Value force = find_symbol_value(Q<"load-force-doc-strings">);
+          if (!nilp(force) && !(force == Qunbound)) {
+            int64_t p = std::abs(xfixnum(last));
+            if (p >= 0 && size_t(p) < s_.size()) {
+              std::string out;
+              for (size_t i = size_t(p); i < s_.size() && s_[i] != '\037'; ++i) {
+                char ch = s_[i];
+                if (ch == 1 && i + 1 < s_.size()) {
+                  char q = s_[++i];
+                  ch = q == 1 ? 1 : q == '0' ? 0 : q == '_' ? 037 : q;
+                }
+                out.push_back(ch);
+              }
+              return make_string_auto(out);
+            }
+          }
+        }
+      }
       return head;
     }
-    if (c == '.' && nilp(head) && pos_ + 1 < s_.size() && delimiter((unsigned char)s_[pos_ + 1])) {
+    if (nilp(head) && dot_token() && pos_ + 1 < s_.size()) {
       invalid(".");
     }
     Value x = read0();
@@ -485,23 +514,9 @@ Value Reader::read_atom(int first) {
   // (SHORTHAND . LONGHAND) prefix pair of read-symbol-shorthands renames the
   // symbol. Names made only of ^*+-/<=>_| (core operators) are exempt.
   if (!skip_shorthand_) {
-    Value sh = find_symbol_value(Q<"read-symbol-shorthands">);
-    if (consp(sh)) {
-      size_t span = 0;
-      while (span < tok.size() && std::strchr("^*+-/<=>_|", tok[span]) && tok[span]) ++span;
-      if (span < tok.size()) {
-        int guard = 0;
-        for (Value l = sh; consp(l) && guard < 100000; l = XCDR(l), ++guard) {
-          Value pair = XCAR(l);
-          if (!consp(pair) || !stringp(XCAR(pair)) || !stringp(XCDR(pair))) continue;
-          std::string_view pre = xstring(XCAR(pair))->sv();
-          if (pre.size() <= tok.size() && tok.compare(0, pre.size(), pre) == 0) {
-            tok = std::string(xstring(XCDR(pair))->sv()) + tok.substr(pre.size());
-            break;
-          }
-        }
-      }
-    }
+    extern bool expand_shorthand(std::string_view name, std::string* out);
+    std::string longhand;
+    if (expand_shorthand(tok, &longhand)) tok = std::move(longhand);
   }
   skip_shorthand_ = false;
   return intern(tok);
@@ -567,7 +582,16 @@ Value Reader::read_hash() {
     case '[': {
       Value v = read_vector_items(']');
       Vector* vv = xvector(v);
-      if (vv->size < 3 && !(vv->size >= 2)) invalid("Invalid byte-code object");
+      {
+        // lread.c bytecode_from_rev_list: ARGLIST, CODE, CONSTANTS, DEPTH...
+        Value* e = vv->items();
+        uint64_t n = vv->size;
+        auto at = [&](uint64_t i) { return i < n ? e[i] : Qnil; };
+        bool ok = n >= 3 && n <= 6 && (fixnump(at(0)) || consp(at(0)) || nilp(at(0))) &&
+                  ((stringp(at(1)) && vectorp(at(2)) && n > 3 && fixnump(at(3)) && xfixnum(at(3)) >= 0) ||
+                   (consp(at(1)) && (consp(at(2)) || nilp(at(2)))));
+        if (!ok) invalid("Invalid byte-code object");
+      }
       Value c2 = make_closure(int64_t(vv->size), 0);
       for (uint64_t i = 0; i < vv->size; ++i) xclosure(c2)->slots()[i] = vv->items()[i];
       Value* s = xclosure(c2)->slots();
@@ -620,6 +644,8 @@ Value Reader::read_hash() {
       return make_uninterned_symbol(make_string_auto(tok));
     }
     case '_': {
+      int pk = peek();
+      if (delimiter(pk) || pk == '#' || nbsp_at(s_, pos_)) return intern("");   // #_ alone: the empty symbol
       int ch = get();
       skip_shorthand_ = true;   // #_SYM: symbol without shorthand
       return read_atom(ch);
@@ -633,7 +659,7 @@ Value Reader::read_hash() {
       // #@NUMBER: skip NUMBER bytes (doc strings in .elc). #@00: skip to EOF.
       std::string digits;
       while (peek() >= '0' && peek() <= '9') digits.push_back(char(get()));
-      if (digits == "00") { pos_ = s_.size(); eof(); }
+      if (digits == "00") { pos_ = s_.size(); return Qnil; }   // #@00: nil, skip to EOF
       size_t n = digits.empty() ? 0 : size_t(std::stoll(digits));
       if (n > 0) pos_ += n - 1 + 1;
       pos_ = std::min(pos_, s_.size());
@@ -727,6 +753,12 @@ EL_INIT(init_reader) {
     int64_t endchar = s->multibyte() ? count_chars(s->data, int64_t(r.pos())) : int64_t(r.pos());
     return cons(obj, make_fixnum(endchar));
   });
+  // (lread--substitute-object-in-subtree OBJECT PLACEHOLDER COMPLETED):
+  // replace PLACEHOLDER by OBJECT everywhere inside OBJECT.
+  DEFUN("lread--substitute-object-in-subtree", (Value object, Value placeholder, Value completed) -> Value {
+    Reader::substitute(object, placeholder, object, 0);
+    return Qnil;
+  });
   DEFUN("read", (Opt<Value> stream) -> Value {
     Value st = stream ? *stream : find_symbol_value(Q<"standard-input">);
     if (stringp(st)) {
@@ -740,29 +772,41 @@ EL_INIT(init_reader) {
       Reader r(xstring(line)->sv(), xstring(line)->multibyte());
       return r.read_one();
     }
-    // Function stream: pull chars until a complete datum parses.
+    // Function stream: (FN) returns the next char (nil or negative at end),
+    // (FN CHAR) unreads it. Pull chars until the text holds a complete datum
+    // followed by one more char (the delimiter, which is unread).
     std::string acc;
+    auto try_parse = [&](int mode, Value* out) -> bool {
+      // mode 0: need a following char; 1: closing char, EOF = incomplete; 2: input ended.
+      try {
+        Reader r(acc, true);
+        Value v;
+        if (r.next(&v) && (mode != 0 || r.pos() < acc.size())) { *out = v; return true; }
+      } catch (LispSignal& e) {
+        if (!(e.sym == Qend_of_file) || mode == 2) throw;
+      }
+      return false;
+    };
+    Value result = Qnil;
+    GcRoot keep(result);
     for (;;) {
       Value ch = funcall_lisp(st, {});
-      if (nilp(ch)) break;
-      append_char(acc, xfixnum(ch));
-      bool na;
-      std::string m = bytes_to_multibyte(acc, &na);
-      try {
-        Reader r(m, true);
-        Value v;
-        if (r.next(&v) && r.pos() < m.size()) {
+      if (nilp(ch) || !fixnump(ch) || xfixnum(ch) < 0) break;
+      int64_t c = xfixnum(ch);
+      append_char(acc, c);
+      // Only a delimiter can complete a datum (or close/quote chars).
+      if (c == ')' || c == ']' || c == '"') {
+        // A closing char may complete a list/vector/string with no lookahead.
+        if (try_parse(1, &result)) return result;
+      } else if (c <= ' ' || c == '(' || c == '[' || c == '\'' || c == ';' || c == 0xA0) {
+        if (try_parse(0, &result)) {
           funcall_lisp(st, {ch});   // unread the delimiter
-          return v;
+          return result;
         }
-      } catch (LispSignal& e) {
-        if (!(e.sym == Qend_of_file)) throw;
       }
     }
-    bool na;
-    std::string m = bytes_to_multibyte(acc, &na);
-    Reader r(m, true);
-    return r.read_one();
+    if (try_parse(2, &result)) return result;
+    xsignal0(Qend_of_file);
   });
 }
 

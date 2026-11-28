@@ -16,6 +16,8 @@ class Reader {
   // Char index of current position (for read-from-string).
   int64_t char_pos() const;
   bool lexical_cookie() const;   // scans the first line for -*- lexical-binding: t -*-
+  // Replace PLACEHOLDER by OBJ throughout TREE (cycle-safe, in place).
+  static Value substitute(Value tree, Value placeholder, Value obj, int depth);
 
  private:
   std::string_view s_;
@@ -40,7 +42,6 @@ class Reader {
   Value read_atom(int first);
   Value read_hash();
   Value read_radix(int base);
-  Value substitute(Value tree, Value placeholder, Value obj, int depth);
 };
 
 Value parse_number(std::string_view s, int base, bool lax);
