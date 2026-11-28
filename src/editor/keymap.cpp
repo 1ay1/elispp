@@ -206,7 +206,22 @@ EL_INIT(init_keymap) {
   defvar_lisp("emulation-mode-map-alists", Qnil);
   defvar_lisp("overriding-local-map", Qnil);
   defvar_lisp("overriding-terminal-local-map", Qnil);
-  defvar_lisp("special-event-map", list1(Q<"keymap">));
+  {
+    // keys_of_keyboard: same entries and order as Emacs.
+    Value m = Qnil;
+    for (auto [k, f] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"delete-frame", "handle-delete-frame"}, {"iconify-frame", "ignore"},
+             {"make-frame-visible", "ignore"}, {"save-session", "handle-save-session"},
+             {"dbus-event", "dbus-handle-event"}, {"thread-event", "thread-handle-event"},
+             {"file-notify", "file-notify-handle-event"},
+             {"config-changed-event", "dynamic-setting-handle-config-changed-event"},
+             {"focus-in", "handle-focus-in"}, {"focus-out", "handle-focus-out"},
+             {"move-frame", "handle-move-frame"}, {"sleep-event", "ignore"}, {"sigusr1", "ignore"},
+             {"sigusr2", "ignore"}, {"drag-n-drop", "x-dnd-handle-drag-n-drop-event"},
+             {"preedit-text", "x-preedit-text"}})
+      m = cons(cons(intern(k), intern(f)), m);
+    defvar_lisp("special-event-map", cons(Q<"keymap">, m));
+  }
   defvar_lisp("where-is-preferred-modifier", Qnil);
   for (const char* v : {"minibuffer-local-map", "minibuffer-local-ns-map", "minibuffer-local-completion-map",
                         "minibuffer-local-must-match-map", "function-key-map", "local-function-key-map",
