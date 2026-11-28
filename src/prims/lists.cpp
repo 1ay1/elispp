@@ -633,15 +633,23 @@ EL_INIT(init_lists) {
   });
   DEFUN("sort", (Value seq, Rest r) -> Value {
     // (sort SEQ PRED) old style, or (sort SEQ &key :key :lessp :reverse :in-place)
-    if (r.n == 1) return sort_impl(seq, r[0], Qnil, false, true);
     Value key = Qnil, lessp = Qnil;
     bool reverse = false, in_place = false;
-    for (int64_t i = 0; i + 1 < r.n; i += 2) {
-      if (r[i] == Q<":key">) key = r[i + 1];
-      else if (r[i] == Q<":lessp">) lessp = r[i + 1];
-      else if (r[i] == Q<":reverse">) reverse = !nilp(r[i + 1]);
-      else if (r[i] == Q<":in-place">) in_place = !nilp(r[i + 1]);
+    if (r.n == 1) {
+      lessp = r[0];
+      in_place = true;
+    } else if (r.n % 2 == 1) {
+      error("Invalid argument list");
+    } else {
+      for (int64_t i = 0; i + 1 < r.n; i += 2) {
+        if (r[i] == Q<":key">) key = r[i + 1];
+        else if (r[i] == Q<":lessp">) lessp = r[i + 1];
+        else if (r[i] == Q<":reverse">) reverse = !nilp(r[i + 1]);
+        else if (r[i] == Q<":in-place">) in_place = !nilp(r[i + 1]);
+        else xsignal2(Qerror, make_string_auto("Invalid keyword argument"), r[i]);
+      }
     }
+    if (!nilp(seq) && !consp(seq) && !vectorp(seq)) wrong_type(Q<"list-or-vector-p">, seq);
     return sort_impl(seq, lessp, key, reverse, in_place);
   });
   DEFUN("value<", (Value a, Value b) -> bool { return value_less(a, b); });

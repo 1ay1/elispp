@@ -534,7 +534,18 @@ EL_INIT(init_strings) {
     return Qt;
   });
   DEFUN("string-distance", (Str a, Str b, Opt<Value> bytecomp) -> int64_t {
-    std::vector<int64_t> x = string_to_chars(a.value()), y = string_to_chars(b.value());
+    // fns.c: compare bytes when asked, or when both strings are unibyte.
+    bool bytes = (bytecomp && !nilp(*bytecomp)) || (!a->multibyte() && !b->multibyte());
+    std::vector<int64_t> x, y;
+    if (bytes) {
+      for (int64_t k = 0; k < a->nbytes(); ++k) x.push_back(a->data[k]);
+      for (int64_t k = 0; k < b->nbytes(); ++k) y.push_back(b->data[k]);
+    } else {
+      x = string_to_chars(a.value());
+      y = string_to_chars(b.value());
+      if (!a->multibyte()) for (int64_t& c : x) if (c >= 0x80) c += 0x3FFF00;
+      if (!b->multibyte()) for (int64_t& c : y) if (c >= 0x80) c += 0x3FFF00;
+    }
     std::vector<int64_t> prev(y.size() + 1), cur(y.size() + 1);
     for (size_t j = 0; j <= y.size(); ++j) prev[j] = int64_t(j);
     for (size_t i = 1; i <= x.size(); ++i) {

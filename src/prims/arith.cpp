@@ -2,6 +2,8 @@
 #include <cmath>
 #include <ctime>
 #include <limits>
+#include <cstdio>
+#include <unistd.h>
 #include "prims/arith.hpp"
 #include "core/bignum.hpp"
 #include "prims/defun.hpp"
@@ -430,13 +432,64 @@ EL_INIT(init_arith) {
     return make_float(std::pow(to_double(a), to_double(b)));
   });
   DEFUN("random", (Opt<Value> lim) -> Value {
-    static uint64_t s = 0x9E3779B97F4A7C15ull;
-    if (lim && *lim == Qt) s ^= uint64_t(time(nullptr));
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-    if (lim && fixnump(*lim) && xfixnum(*lim) <= 0) args_out_of_range(*lim, Qnil);
-    if (lim && bignump(*lim) && mpz_sgn(xbignum(*lim)->z) <= 0) args_out_of_range(*lim, Qnil);
-    if (lim && fixnump(*lim) && xfixnum(*lim) > 0) return make_fixnum(int64_t(s % uint64_t(xfixnum(*lim))));
-    return make_fixnum(int64_t(s >> 3) & MOST_POSITIVE_FIXNUM);
+    // xoshiro256** state; fns.c Frandom semantics: t reseeds from entropy, a
+    // string reseeds deterministically from its bytes, an integer LIMIT
+    // returns [0, LIMIT) (signalling for LIMIT <= 0), else any fixnum.
+    static uint64_t st[4] = {0x9E3779B97F4A7C15ull, 0xBF58476D1CE4E5B9ull, 0x94D049BB133111EBull, 0x2545F4914F6CDD1Dull};
+    auto rotl = [](uint64_t x, int k) { return (x << k) | (x >> (64 - k)); };
+    auto next = [&]() {
+      uint64_t r = rotl(st[1] * 5, 7) * 9, t = st[1] << 17;
+      st[2] ^= st[0]; st[3] ^= st[1]; st[1] ^= st[2]; st[0] ^= st[3]; st[2] ^= t; st[3] = rotl(st[3], 45);
+      return r;
+    };
+    auto seed = [&](uint64_t x) {
+      for (auto& s : st) {   // splitmix64
+        x += 0x9E3779B97F4A7C15ull;
+        uint64_t z = x;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        s = z ^ (z >> 31);
+      }
+    };
+    static bool seeded = false;
+    if (!seeded) {
+      seeded = true;
+      seed(uint64_t(time(nullptr)) ^ (uint64_t(getpid()) << 32));
+    }
+    if (lim && *lim == Qt) {
+      uint64_t e = 0;
+      FILE* f = fopen("/dev/urandom", "rb");
+      if (f) { if (fread(&e, sizeof e, 1, f) != 1) e = 0; fclose(f); }
+      seed(e ^ uint64_t(time(nullptr)) ^ uint64_t(clock()));
+    } else if (lim && stringp(*lim)) {
+      uint64_t h = 1469598103934665603ull;   // FNV-1a of the bytes
+      String* s = xstring(*lim);
+      for (int64_t i = 0; i < s->nbytes(); ++i) h = (h ^ s->data[i]) * 1099511628211ull;
+      seed(h);
+    }
+    if (lim && fixnump(*lim)) {
+      int64_t l = xfixnum(*lim);
+      if (l <= 0) xsignal1(Qargs_out_of_range, *lim);
+      uint64_t ul = uint64_t(l), limit = UINT64_MAX - UINT64_MAX % ul, r;
+      do r = next(); while (r >= limit);   // no modulo bias
+      return make_fixnum(int64_t(r % ul));
+    }
+    if (lim && bignump(*lim)) {
+      if (mpz_sgn(xbignum(*lim)->z) <= 0) xsignal1(Qargs_out_of_range, *lim);
+      // Uniform in [0, LIMIT): draw enough random bits, reduce.
+      mpz_t r;
+      mpz_init(r);
+      size_t bits = mpz_sizeinbase(xbignum(*lim)->z, 2) + 64;
+      for (size_t k = 0; k < bits; k += 64) {
+        mpz_mul_2exp(r, r, 64);
+        mpz_add_ui(r, r, next());
+      }
+      mpz_mod(r, r, xbignum(*lim)->z);
+      Value v = make_bignum_from_mpz(r);
+      mpz_clear(r);
+      return v;
+    }
+    return make_fixnum(int64_t(next() >> 2) & MOST_POSITIVE_FIXNUM);
   });
 }
 
