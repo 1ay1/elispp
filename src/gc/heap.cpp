@@ -402,6 +402,18 @@ GcRoot::~GcRoot() {
 
 void gc_set_stack_bottom(void* p) { stack_bottom = p; }
 
+bool gc_marked(Value v) {
+  if (fixnump(v)) return true;
+  uint64_t tg = v.bits & TAG_MASK;
+  uintptr_t p = v.bits - tg;
+  if (p < heap_lo || p >= heap_hi) return true;
+  BlockHdr* h = block_of(p);
+  if (h->kind == K_LARGE) return h->large_mark;
+  Block* b = static_cast<Block*>(h);
+  size_t idx = (p - uintptr_t(b->first)) / b->objsize;
+  return b->mark[idx / 64] & (uint64_t(1) << (idx % 64));
+}
+
 void garbage_collect() {
   if (gc_inhibit) return;
   gc_inhibit = true;
@@ -416,6 +428,15 @@ void garbage_collect() {
   mark_runtime_roots(t);
   scan_stack(t);
   drain(t);
+  // Ephemeron fixpoint for weak tables: entries kept alive by one weak part
+  // can make other entries' parts reachable.
+  for (bool more = true; more;) {
+    more = false;
+    for (size_t i = 0; i < t.weak.size(); ++i)
+      if (t.weak[i]->weak_pass(t)) more = true;
+    drain(t);
+  }
+  for (WeakHolder* w : t.weak) w->weak_sweep();
   sweep();
   reset_fast_pools();
   ++gc_count;

@@ -5,10 +5,26 @@
 
 namespace el {
 
+struct WeakHolder;
 struct Tracer {
   std::vector<Value> stack;
+  std::vector<WeakHolder*> weak;   // weak objects seen this cycle
   void mark(Value v);
   void mark_range(const Value* p, size_t n) { for (size_t i = 0; i < n; ++i) mark(p[i]); }
+};
+
+// True if V survives the current collection (non-heap values always do).
+// Only meaningful during a GC, after marking.
+bool gc_marked(Value v);
+
+// Weak containers (weak hash tables): trace() registers the object in
+// Tracer::weak instead of marking weak slots. After the mark phase the
+// collector calls weak_pass() on every holder until none marks anything new
+// (ephemeron fixpoint), then weak_sweep() to drop entries whose weak parts died.
+struct WeakHolder {
+  virtual ~WeakHolder() = default;
+  virtual bool weak_pass(Tracer& t) = 0;   // returns true if it marked something
+  virtual void weak_sweep() = 0;
 };
 
 // Polymorphic C++ objects owned by the Lisp heap (compiled code, hash

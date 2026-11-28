@@ -13,9 +13,10 @@ struct HashTest {
   int kind;                              // 0 eq, 1 eql, 2 equal, 3 user
 };
 
-struct HashTable final : NativeObj {
+struct HashTable final : NativeObj, WeakHolder {
   HashTest test;
   Value weakness = Qnil;
+  int weak_kind = 0;                     // 0 none, 1 key, 2 value, 3 key-or-value, 4 key-and-value
   std::vector<Value> keys, vals;         // insertion order; Qunbound key = free slot
   std::vector<uint64_t> hashes;
   std::vector<int32_t> buckets;          // open addressing over entry indices
@@ -27,8 +28,46 @@ struct HashTable final : NativeObj {
     t.mark(test.cmp_fn);
     t.mark(test.hash_fn);
     t.mark(weakness);
-    t.mark_range(keys.data(), keys.size());
-    t.mark_range(vals.data(), vals.size());
+    if (weak_kind == 0) {
+      t.mark_range(keys.data(), keys.size());
+      t.mark_range(vals.data(), vals.size());
+    } else {
+      t.weak.push_back(this);   // entries are marked by weak_pass (fns.c sweep_weak_table)
+    }
+  }
+
+  // An entry survives if: key: key live; value: value live; key-or-value:
+  // either live; key-and-value: both live. A surviving entry keeps the rest
+  // of itself alive.
+  bool entry_survives(size_t i) const {
+    bool k = gc_marked(keys[i]), v = gc_marked(vals[i]);
+    switch (weak_kind) {
+      case 1: return k;
+      case 2: return v;
+      case 3: return k || v;
+      default: return k && v;
+    }
+  }
+  bool weak_pass(Tracer& t) override {
+    bool marked = false;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] == Qunbound || !entry_survives(i)) continue;
+      if (!gc_marked(keys[i])) { t.mark(keys[i]); marked = true; }
+      if (!gc_marked(vals[i])) { t.mark(vals[i]); marked = true; }
+    }
+    return marked;
+  }
+  void weak_sweep() override {
+    bool removed = false;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] == Qunbound || entry_survives(i)) continue;
+      keys[i] = Qunbound;
+      vals[i] = Qnil;
+      free_slots.push_back(int32_t(i));
+      --count;
+      removed = true;
+    }
+    if (removed) rehash();
   }
 
   uint64_t hash(Value k) const {
@@ -130,6 +169,13 @@ static HashTest resolve_test(Value name) {
 static Value new_hash_table(HashTest t, Value weak) {
   HashTable* h = new HashTable;
   h->test = t;
+  if (weak == Qt) weak = Q<"key-and-value">;
+  if (nilp(weak)) h->weak_kind = 0;
+  else if (weak == Q<"key">) h->weak_kind = 1;
+  else if (weak == Q<"value">) h->weak_kind = 2;
+  else if (weak == Q<"key-or-value">) h->weak_kind = 3;
+  else if (weak == Q<"key-and-value">) h->weak_kind = 4;
+  else xsignal2(Qerror, make_string_auto("Invalid hash table weakness"), weak);
   h->weakness = weak;
   return make_native(PVec::HashTable, h);
 }
