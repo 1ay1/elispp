@@ -75,7 +75,12 @@ struct Code : NativeObj {
   std::vector<uint8_t> cap_boxed;
   Value arglist = Qnil;
   Value body_forms = Qnil;
+  // Bytecode functions: shared decoded program + this closure's constants.
+  std::shared_ptr<struct BcProgram> bc;
+  Value bc_consts = Qnil;
+  std::unique_ptr<Node> owned_node;
   void trace(Tracer& t) override {
+    t.mark(bc_consts);
     t.mark_range(consts.data(), consts.size());
     t.mark_range(own_caps.data(), own_caps.size());
     t.mark_range(cap_syms.data(), cap_syms.size());

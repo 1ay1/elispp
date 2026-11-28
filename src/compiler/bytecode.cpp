@@ -1,14 +1,782 @@
-// compiler/bytecode.cpp — entry point for byte-code functions (.elc).
+// compiler/bytecode.cpp — GNU Emacs bytecode, pre-decoded and direct-threaded.
 //
-// Planned: translate Emacs bytecode into the same Node IR the source
-// compiler emits (stack slots → frame slots), so .elc files run on the same
-// engine with the same inline caches. Until then, signal cleanly.
-#include "compiler/compiler.hpp"
+// A .elc function's byte string is decoded once into a flat array of
+// {op, arg} instructions: operands extracted, opcode families normalized
+// (varref0..7 -> varref with an index), jump targets resolved to
+// instruction indices. Execution is a computed-goto loop over that array,
+// so the per-instruction cost is one indirect jump with no operand
+// decoding, cheaper than Emacs's exec_byte_code.
+//
+// The bytecode stack lives in the caller's VM frame (Code::nslots covers
+// params + max stack depth), calls to other closures adopt their argument
+// window in place, and condition-case/catch handlers are frame-local
+// entries on the shared handler stack, resumed after a C++ exception
+// unwinds back into this frame.
+#include <memory>
+#include "compiler/nodes.hpp"
+#include "editor/buffer.hpp"
+#include "prims/arith.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
 
 namespace el {
 
+Value save_state(int which);
+void restore_state(int which, Value st);
+
+enum : uint8_t {
+  Bstack_ref = 0, Bvarref = 8, Bvarset = 16, Bvarbind = 24, Bcall = 32, Bunbind = 40,
+  Bpophandler = 48, Bpushconditioncase = 49, Bpushcatch = 50,
+  Bnth = 56, Bsymbolp, Bconsp, Bstringp, Blistp, Beq, Bmemq, Bnot, Bcar, Bcdr, Bcons, Blist1, Blist2, Blist3,
+  Blist4, Blength, Baref, Baset, Bsymbol_value, Bsymbol_function, Bset, Bfset, Bget, Bsubstring, Bconcat2,
+  Bconcat3, Bconcat4, Bsub1, Badd1, Beqlsign, Bgtr, Blss, Bleq, Bgeq, Bdiff, Bnegate, Bplus, Bmax, Bmin,
+  Bmult, Bpoint, Bsave_current_buffer_OBSOLETE, Bgoto_char, Binsert, Bpoint_max, Bpoint_min, Bchar_after,
+  Bfollowing_char, Bpreceding_char, Bcurrent_column, Bindent_to, Bscan_buffer_OBSOLETE, Beolp, Beobp, Bbolp,
+  Bbobp, Bcurrent_buffer, Bset_buffer, Bsave_current_buffer, Bset_mark_OBSOLETE, Binteractive_p_OBSOLETE,
+  Bforward_char, Bforward_word, Bskip_chars_forward, Bskip_chars_backward, Bforward_line, Bchar_syntax,
+  Bbuffer_substring, Bdelete_region, Bnarrow_to_region, Bwiden, Bend_of_line,
+  Bconstant2 = 129, Bgoto, Bgotoifnil, Bgotoifnonnil, Bgotoifnilelsepop, Bgotoifnonnilelsepop, Breturn,
+  Bdiscard, Bdup, Bsave_excursion, Bsave_window_excursion_OBSOLETE, Bsave_restriction, Bcatch_OBSOLETE,
+  Bunwind_protect, Bcondition_case_OBSOLETE, Btemp_output_buffer_setup, Btemp_output_buffer_show,
+  Bset_marker = 147, Bmatch_beginning, Bmatch_end, Bupcase, Bdowncase, Bstringeqlsign, Bstringlss, Bequal,
+  Bnthcdr, Belt, Bmember, Bassq, Bnreverse, Bsetcar, Bsetcdr, Bcar_safe, Bcdr_safe, Bnconc, Bquo, Brem,
+  Bnumberp, Bintegerp,
+  BlistN = 175, BconcatN, BinsertN, Bstack_set, Bstack_set2, BdiscardN = 182, Bswitch, Bconstant = 192,
+  // Synthetic op for primitives called through the table below.
+  Bprim = 128
+};
+
+struct Insn {
+  void* label;     // direct threading: handler address (linked on first run)
+  uint8_t op;
+  uint8_t nargs;   // Bprim: argument count
+  uint16_t prim;   // Bprim: index into prim table
+  uint32_t arg;
+};
+static_assert(sizeof(Insn) == 16);
+
+struct BcProgram {
+  std::vector<Insn> insns;
+  std::vector<uint32_t> byte_to_insn;   // for `switch' jump tables (byte offsets)
+  bool linked = false;
+};
+
+// ------------------------------------------------------------ primitive ops
+// Ops that simply call a C primitive with a fixed number of stack args.
+// Like Emacs, they call the original primitive even if the symbol's
+// function was later redefined or advised.
+struct PrimOp { uint8_t op; const char* name; int8_t nargs; };
+static constexpr PrimOp kPrimOps[] = {
+    {Blength, "length", 1}, {Bsymbol_value, "symbol-value", 1}, {Bsymbol_function, "symbol-function", 1},
+    {Bset, "set", 2}, {Bfset, "fset", 2}, {Bget, "get", 2}, {Bsubstring, "substring", 3},
+    {Bconcat2, "concat", 2}, {Bconcat3, "concat", 3}, {Bconcat4, "concat", 4},
+    {Bmax, "max", 2}, {Bmin, "min", 2}, {Bpoint, "point", 0}, {Bgoto_char, "goto-char", 1},
+    {Binsert, "insert", 1}, {Bpoint_max, "point-max", 0}, {Bpoint_min, "point-min", 0},
+    {Bchar_after, "char-after", 1}, {Bfollowing_char, "following-char", 0},
+    {Bpreceding_char, "preceding-char", 0}, {Bcurrent_column, "current-column", 0}, {Bindent_to, "indent-to", 1},
+    {Beolp, "eolp", 0}, {Beobp, "eobp", 0}, {Bbolp, "bolp", 0}, {Bbobp, "bobp", 0},
+    {Bcurrent_buffer, "current-buffer", 0}, {Bset_buffer, "set-buffer", 1}, {Bforward_char, "forward-char", 1},
+    {Bforward_word, "forward-word", 1}, {Bskip_chars_forward, "skip-chars-forward", 2},
+    {Bskip_chars_backward, "skip-chars-backward", 2}, {Bforward_line, "forward-line", 1},
+    {Bchar_syntax, "char-syntax", 1}, {Bbuffer_substring, "buffer-substring", 2},
+    {Bdelete_region, "delete-region", 2}, {Bnarrow_to_region, "narrow-to-region", 2}, {Bwiden, "widen", 0},
+    {Bend_of_line, "end-of-line", 1}, {Bset_marker, "set-marker", 3}, {Bmatch_beginning, "match-beginning", 1},
+    {Bmatch_end, "match-end", 1}, {Bupcase, "upcase", 1}, {Bdowncase, "downcase", 1},
+    {Bstringeqlsign, "string=", 2}, {Bstringlss, "string<", 2}, {Bnthcdr, "nthcdr", 2}, {Belt, "elt", 2},
+    {Bmember, "member", 2}, {Bnreverse, "nreverse", 1}, {Bnconc, "nconc", 2},
+};
+static constexpr size_t N_PRIMS = sizeof(kPrimOps) / sizeof(kPrimOps[0]);
+static Subr* prim_subr[N_PRIMS];
+static int16_t prim_index_of_op[256];
+static Subr* subr_list = nullptr;
+static Subr* subr_concat = nullptr;
+static Subr* subr_insert = nullptr;
+
+static void init_prim_table() {
+  for (auto& x : prim_index_of_op) x = -1;
+  for (size_t i = 0; i < N_PRIMS; ++i) {
+    Value f = xsymbol(intern(kPrimOps[i].name))->function;
+    prim_subr[i] = subrp(f) ? xsubr(f) : nullptr;
+    prim_index_of_op[kPrimOps[i].op] = int16_t(i);
+  }
+  subr_list = xsubr(xsymbol(intern("list"))->function);
+  subr_concat = xsubr(xsymbol(intern("concat"))->function);
+  subr_insert = xsubr(xsymbol(intern("insert"))->function);
+}
+
+// ------------------------------------------------------------ decoding
+[[noreturn]] static void bad_bytecode(const char* why) { error("Invalid byte code: %s", why); }
+
+static std::shared_ptr<BcProgram> decode(Value code_string) {
+  String* s = xstring(code_string);
+  std::string bytes;
+  if (s->multibyte()) {
+    for (int64_t c : string_to_chars(code_string)) bytes.push_back(char(char_byte8_p(c) ? char_to_byte8(c) : c));
+  } else {
+    bytes.assign(s->sv());
+  }
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(bytes.data());
+  size_t n = bytes.size();
+  auto prog = std::make_shared<BcProgram>();
+  prog->byte_to_insn.assign(n + 1, UINT32_MAX);
+  std::vector<size_t> jump_insns;
+  size_t pc = 0;
+  auto fetch = [&]() -> uint32_t {
+    if (pc >= n) bad_bytecode("truncated");
+    return b[pc++];
+  };
+  auto fetch2 = [&]() -> uint32_t {
+    uint32_t lo = fetch();
+    return lo | (fetch() << 8);
+  };
+  while (pc < n) {
+    prog->byte_to_insn[pc] = uint32_t(prog->insns.size());
+    uint8_t op = b[pc++];
+    Insn in{nullptr, op, 0, 0, 0};
+    if (op < Bpophandler) {
+      uint8_t family = op & ~7, sub = op & 7;
+      in.op = family;
+      in.arg = sub < 6 ? sub : sub == 6 ? fetch() : fetch2();
+      if (family == Bstack_ref && in.arg == 0) bad_bytecode("stack-ref 0");
+    } else if (op >= Bconstant) {
+      in.op = Bconstant;
+      in.arg = op - Bconstant;
+    } else {
+      switch (op) {
+        case Bconstant2: in.op = Bconstant; in.arg = fetch2(); break;
+        case Bpushconditioncase: case Bpushcatch:
+        case Bgoto: case Bgotoifnil: case Bgotoifnonnil: case Bgotoifnilelsepop: case Bgotoifnonnilelsepop:
+          in.arg = fetch2();
+          jump_insns.push_back(prog->insns.size());
+          break;
+        case BlistN: case BconcatN: case BinsertN: case Bstack_set: case BdiscardN: in.arg = fetch(); break;
+        case Bstack_set2: in.op = Bstack_set; in.arg = fetch2(); break;
+        default:
+          if (prim_index_of_op[op] >= 0) {
+            in.prim = uint16_t(prim_index_of_op[op]);
+            in.nargs = uint8_t(kPrimOps[in.prim].nargs);
+            in.op = Bprim;
+          }
+          break;
+      }
+    }
+    prog->insns.push_back(in);
+  }
+  prog->byte_to_insn[n] = uint32_t(prog->insns.size());
+  for (size_t i : jump_insns) {
+    uint32_t target = prog->insns[i].arg;
+    if (target > n || prog->byte_to_insn[target] == UINT32_MAX) bad_bytecode("bad jump target");
+    prog->insns[i].arg = prog->byte_to_insn[target];
+  }
+  return prog;
+}
+
+// ------------------------------------------------------------ execution
+struct BcHandler {
+  bool is_catch;
+  Value tag;            // catch tag, or list of conditions
+  uint32_t target;      // insn index
+  Value* sp;            // stack pointer to restore (before pushing the value)
+  size_t spec, ghand;   // specpdl depth, global handler stack depth (before push)
+  BtFrame* bt;
+  int64_t depth;
+  // The frame that pushed the handler (inline frames make this non-trivial).
+  Code* code;
+  Value* frame_top;
+  size_t nframes;
+};
+
+// A bytecode->bytecode call that stays inside the interpreter loop.
+struct InlineFrame {
+  Code* code;           // caller
+  uint32_t ret_pc;      // caller insn index to resume at
+  Value* fnp;           // caller stack slot holding the callee (receives the result)
+  Value* frame_top;     // caller's vm_sp
+};
+
+struct VmState {
+  Code* code;
+  uint32_t pc;
+  Value* sp;
+  Value* frame_top;
+  std::vector<InlineFrame> frames;
+  std::vector<BcHandler> hs;
+};
+
+struct NBytecode : Node {
+  Code* code;
+  static Value run(Node* n, Frame* f);
+};
+
+// Pop inline frames above KEEP, restoring depth/backtrace (for unwinding
+// out of the interpreter or into an outer handler).
+static void unwind_inline(VmState& st, size_t keep) {
+  while (st.frames.size() > keep) {
+    st.frames.pop_back();
+    --lisp_eval_depth;
+    backtrace_pop();
+  }
+}
+
+static void resume_at(VmState& st, size_t i, Value v) {
+  BcHandler h = st.hs[i];
+  st.hs.resize(i);
+  st.frames.resize(h.nframes);
+  handlers.resize(h.ghand);
+  bt_top = h.bt;
+  lisp_eval_depth = h.depth;
+  vm_sp = h.frame_top;
+  unbind_to(h.spec);
+  st.code = h.code;
+  st.frame_top = h.frame_top;
+  st.sp = h.sp + 1;
+  *st.sp = v;
+  st.pc = h.target;
+}
+
+static void* dispatch[256];
+static void link(BcProgram& P) {
+  for (Insn& in : P.insns) in.label = dispatch[in.op];
+  P.linked = true;
+}
+
+static Value exec(VmState& st) {
+  Code* code = st.code;
+  const Insn* insns;
+  const Value* K;
+  auto load_code = [&](Code* c) {
+    code = c;
+    st.code = c;
+    if (!c->bc->linked) [[unlikely]] link(*c->bc);
+    insns = c->bc->insns.data();
+    K = xvector(c->bc_consts)->items();
+  };
+  Value* sp = st.sp;
+  Value* frame_top = st.frame_top;
+  std::vector<BcHandler>& hs = st.hs;
+  const Insn* ip;
+
+#define TOP (*sp)
+#define PUSH(v) (*++sp = (v))
+#define POP (*sp--)
+#define NEXT goto*(++ip)->label
+#define DISPATCH goto* ip->label
+
+  static bool init = false;
+  if (!init) [[unlikely]] {
+    for (auto& d : dispatch) d = &&op_bad;
+    dispatch[Bstack_ref] = &&op_stack_ref;
+    dispatch[Bvarref] = &&op_varref;
+    dispatch[Bvarset] = &&op_varset;
+    dispatch[Bvarbind] = &&op_varbind;
+    dispatch[Bcall] = &&op_call;
+    dispatch[Bunbind] = &&op_unbind;
+    dispatch[Bpophandler] = &&op_pophandler;
+    dispatch[Bpushconditioncase] = &&op_pushcondcase;
+    dispatch[Bpushcatch] = &&op_pushcatch;
+    dispatch[Bnth] = &&op_nth;
+    dispatch[Bsymbolp] = &&op_symbolp;
+    dispatch[Bconsp] = &&op_consp;
+    dispatch[Bstringp] = &&op_stringp;
+    dispatch[Blistp] = &&op_listp;
+    dispatch[Beq] = &&op_eq;
+    dispatch[Bmemq] = &&op_memq;
+    dispatch[Bnot] = &&op_not;
+    dispatch[Bcar] = &&op_car;
+    dispatch[Bcdr] = &&op_cdr;
+    dispatch[Bcons] = &&op_cons;
+    dispatch[Blist1] = &&op_list1;
+    dispatch[Blist2] = &&op_list2;
+    dispatch[Blist3] = &&op_list3;
+    dispatch[Blist4] = &&op_list4;
+    dispatch[Baref] = &&op_aref;
+    dispatch[Baset] = &&op_aset;
+    dispatch[Bsub1] = &&op_sub1;
+    dispatch[Badd1] = &&op_add1;
+    dispatch[Beqlsign] = &&op_eqlsign;
+    dispatch[Bgtr] = &&op_gtr;
+    dispatch[Blss] = &&op_lss;
+    dispatch[Bleq] = &&op_leq;
+    dispatch[Bgeq] = &&op_geq;
+    dispatch[Bdiff] = &&op_diff;
+    dispatch[Bplus] = &&op_plus;
+    dispatch[Bmult] = &&op_mult;
+    dispatch[Bnegate] = &&op_negate;
+    dispatch[Bquo] = &&op_quo;
+    dispatch[Brem] = &&op_rem;
+    dispatch[Bprim] = &&op_prim;
+    dispatch[Bsave_current_buffer] = &&op_save_current_buffer;
+    dispatch[Bsave_current_buffer_OBSOLETE] = &&op_save_current_buffer;
+    dispatch[Bconstant] = &&op_constant;
+    dispatch[Bgoto] = &&op_goto;
+    dispatch[Bgotoifnil] = &&op_gotoifnil;
+    dispatch[Bgotoifnonnil] = &&op_gotoifnonnil;
+    dispatch[Bgotoifnilelsepop] = &&op_gotoifnilelsepop;
+    dispatch[Bgotoifnonnilelsepop] = &&op_gotoifnonnilelsepop;
+    dispatch[Breturn] = &&op_return;
+    dispatch[Bdiscard] = &&op_discard;
+    dispatch[Bdup] = &&op_dup;
+    dispatch[Bsave_excursion] = &&op_save_excursion;
+    dispatch[Bsave_restriction] = &&op_save_restriction;
+    dispatch[Bcatch_OBSOLETE] = &&op_catch_obsolete;
+    dispatch[Bunwind_protect] = &&op_unwind_protect;
+    dispatch[Bcondition_case_OBSOLETE] = &&op_condition_case_obsolete;
+    dispatch[Bequal] = &&op_equal;
+    dispatch[Bassq] = &&op_assq;
+    dispatch[Bsetcar] = &&op_setcar;
+    dispatch[Bsetcdr] = &&op_setcdr;
+    dispatch[Bcar_safe] = &&op_car_safe;
+    dispatch[Bcdr_safe] = &&op_cdr_safe;
+    dispatch[Bnumberp] = &&op_numberp;
+    dispatch[Bintegerp] = &&op_integerp;
+    dispatch[BlistN] = &&op_listN;
+    dispatch[BconcatN] = &&op_concatN;
+    dispatch[BinsertN] = &&op_insertN;
+    dispatch[Bstack_set] = &&op_stack_set;
+    dispatch[BdiscardN] = &&op_discardN;
+    dispatch[Bswitch] = &&op_switch;
+    init = true;
+  }
+  load_code(code);
+  ip = insns + st.pc;
+  DISPATCH;
+
+op_stack_ref: { Value v = sp[-int64_t(ip->arg)]; PUSH(v); NEXT; }
+op_varref: {
+  Value sym = K[ip->arg];
+  Symbol* s = xsymbol(sym);
+  Value v = s->redirect == Redirect::Plain ? s->val : find_symbol_value(sym);
+  if (v == Qunbound) [[unlikely]] xsignal1(Qvoid_variable, sym);
+  PUSH(v);
+  NEXT;
+}
+op_varset: {
+  Value sym = K[ip->arg];
+  Symbol* s = xsymbol(sym);
+  Value v = POP;
+  if (s->redirect == Redirect::Plain && s->trap == Trap::None) [[likely]] s->val = v;
+  else set_internal(sym, v);
+  NEXT;
+}
+op_varbind: { specbind(K[ip->arg], POP); NEXT; }
+op_call: {
+  int64_t n = ip->arg;
+  Value* fnp = sp - n;
+  Value fn = *fnp;
+  if (symbolp(fn) && !nilp(fn)) [[likely]] {
+    Value def = xsymbol(fn)->function;
+    if (closurep(def) || subrp(def)) fn = def;
+  }
+  Value r;
+  if (subrp(fn)) {
+    Subr* s = xsubr(fn);
+    if (s->max_args == MANY || n == s->max_args) [[likely]] {
+      if (n < s->min_args) xsignal2(Qwrong_number_of_arguments, fn, make_fixnum(n));
+      vm_sp = fnp + 1 + n;
+      r = s->fn(fnp + 1, n);
+      vm_sp = frame_top;
+    } else {
+      r = call_subr(s, fnp + 1, n);
+    }
+  } else if (closurep(fn)) {
+    Closure* c = xclosure(fn);
+    if (!nilp(c->code)) [[likely]] {
+      Code* cc = xcode(c->code);
+      if (cc->bc && cc->simple && int64_t(cc->nreq) == n && c->ncaps() == 0) [[likely]] {
+        // Inline frame: the callee's arguments are already its stack bottom.
+        // Emacs's bytecode->bytecode path signals a plain `error' here.
+        if (++lisp_eval_depth > max_lisp_eval_depth) [[unlikely]] {
+          if (max_lisp_eval_depth < 100) max_lisp_eval_depth = 100;
+          if (lisp_eval_depth > max_lisp_eval_depth) {
+            --lisp_eval_depth;
+            xsignal1(Qerror, make_string_auto("Lisp nesting exceeds ‘max-lisp-eval-depth’"));
+          }
+        }
+        Value* fp = fnp + 1;
+        if (fp + cc->nslots > vm_stack_end) [[unlikely]] vm_stack_overflow();
+        backtrace_push(fn, fp, n);
+        st.frames.push_back({code, uint32_t(ip - insns + 1), fnp, frame_top});
+        frame_top = vm_sp = fp + cc->nslots;
+        load_code(cc);
+        sp = fp + n - 1;
+        ip = insns;
+        DISPATCH;
+      }
+    }
+    vm_sp = fnp + 1 + n;   // the callee adopts its argument window
+    if (!nilp(c->code) && xcode(c->code)->simple) [[likely]] {
+      Code* cc = xcode(c->code);
+      r = invoke_simple(cc, c->ncaps() ? c->caps() : cc->own_caps.data(), fnp + 1, n, fn);
+    } else {
+      r = call_closure(fn, fnp + 1, n, true);
+    }
+    vm_sp = frame_top;
+  } else {
+    vm_sp = fnp + 1 + n;
+    r = funcall(*fnp, fnp + 1, n);
+    vm_sp = frame_top;
+  }
+  sp = fnp;
+  *sp = r;
+  NEXT;
+}
+op_unbind: { unbind_to(specpdl.size() - ip->arg); NEXT; }
+op_pophandler: {
+  handlers.resize(hs.back().ghand);
+  hs.pop_back();
+  NEXT;
+}
+op_pushcondcase:
+op_pushcatch: {
+  bool is_catch = ip->op == Bpushcatch;
+  Value tag = POP;
+  hs.push_back({is_catch, tag, ip->arg, sp, specpdl.size(), handlers.size(), bt_top, lisp_eval_depth, code,
+                frame_top, st.frames.size()});
+  handlers.push_back({is_catch ? Handler::Catch : Handler::CondCase, tag, Qnil});
+  NEXT;
+}
+op_nth: { Value l = POP; TOP = nth_value(TOP, l); NEXT; }
+op_symbolp: { TOP = boolv(symbolp(TOP)); NEXT; }
+op_consp: { TOP = boolv(consp(TOP)); NEXT; }
+op_stringp: { TOP = boolv(stringp(TOP)); NEXT; }
+op_listp: { TOP = boolv(listp(TOP)); NEXT; }
+op_eq: { Value b = POP; TOP = boolv(TOP == b); NEXT; }
+op_memq: { Value l = POP; TOP = memq_value(TOP, l); NEXT; }
+op_not: { TOP = boolv(nilp(TOP)); NEXT; }
+op_car: { TOP = inl::car(TOP); NEXT; }
+op_cdr: { TOP = inl::cdr(TOP); NEXT; }
+op_cons: { Value d = POP; TOP = cons(TOP, d); NEXT; }
+op_list1: { TOP = cons(TOP, Qnil); NEXT; }
+op_list2: { Value b = POP; TOP = list2(TOP, b); NEXT; }
+op_list3: { sp -= 2; TOP = list3(sp[0], sp[1], sp[2]); NEXT; }
+op_list4: { sp -= 3; TOP = cons(sp[0], list3(sp[1], sp[2], sp[3])); NEXT; }
+op_aref: { Value i = POP; TOP = inl::aref(TOP, i); NEXT; }
+op_aset: { sp -= 2; TOP = inl::aset(sp[0], sp[1], sp[2]); NEXT; }
+op_sub1: { TOP = fast_sub1(check_number(TOP)); NEXT; }
+op_add1: { TOP = fast_add1(check_number(TOP)); NEXT; }
+op_eqlsign: { Value b = POP; TOP = boolv(fast_numeq(TOP, b)); NEXT; }
+op_gtr: { Value b = POP; TOP = boolv(fast_gt(TOP, b)); NEXT; }
+op_lss: { Value b = POP; TOP = boolv(fast_lt(TOP, b)); NEXT; }
+op_leq: { Value b = POP; TOP = boolv(fast_le(TOP, b)); NEXT; }
+op_geq: { Value b = POP; TOP = boolv(fast_ge(TOP, b)); NEXT; }
+op_diff: { Value b = POP; TOP = fast_sub2(TOP, b); NEXT; }
+op_plus: { Value b = POP; TOP = fast_add2(TOP, b); NEXT; }
+op_mult: {
+  Value b = POP, a = TOP;
+  int64_t r;
+  if (fixnump(a) && fixnump(b) && !__builtin_mul_overflow(xfixnum(a), xfixnum(b), &r) && fixnum_in_range(r)) [[likely]]
+    TOP = make_fixnum(r);
+  else TOP = arith_mul2(a, b);
+  NEXT;
+}
+op_negate: {
+  Value a = TOP;
+  TOP = fixnump(a) && a.bits != make_fixnum(MOST_NEGATIVE_FIXNUM).bits ? make_fixnum(-xfixnum(a)) : arith_neg(a);
+  NEXT;
+}
+op_quo: {
+  Value b = POP, a = TOP;
+  if (fixnump(a) && fixnump(b) && xfixnum(b) != 0 && !(xfixnum(a) == MOST_NEGATIVE_FIXNUM && xfixnum(b) == -1)) [[likely]]
+    TOP = make_fixnum(xfixnum(a) / xfixnum(b));
+  else {
+    Value args[2] = {a, b};
+    TOP = funcall(Q<"/">, args, 2);
+  }
+  NEXT;
+}
+op_rem: {
+  Value b = POP, a = TOP;
+  if (fixnump(a) && fixnump(b) && xfixnum(b) != 0) [[likely]] TOP = make_fixnum(xfixnum(a) % xfixnum(b));
+  else {
+    Value args[2] = {a, b};
+    TOP = funcall(Q<"%">, args, 2);
+  }
+  NEXT;
+}
+op_prim: {
+  int64_t n = ip->nargs;
+  Value* args = sp - n + 1;
+  Subr* s = prim_subr[ip->prim];
+  Value r = s ? call_subr(s, args, n) : funcall(intern(kPrimOps[ip->prim].name), args, n);
+  sp = args;
+  *sp = r;
+  NEXT;
+}
+op_save_current_buffer: { record_unwind(SpecBinding::UnwindBuffer, save_state(2)); NEXT; }
+op_save_excursion: { record_unwind(SpecBinding::UnwindExcursion, save_state(0)); NEXT; }
+op_save_restriction: { record_unwind(SpecBinding::UnwindRestriction, save_state(1)); NEXT; }
+op_unwind_protect: {
+  Value h = POP;
+  // Old bytecode passes a list of forms instead of a function.
+  if (!nilp(funcall_lisp(Q<"functionp">, {h}))) record_unwind(SpecBinding::UnwindCall, h);
+  else record_unwind(SpecBinding::UnwindCall, make_interpreted_closure(Qnil, h, Qnil, Qnil, Qnil));
+  NEXT;
+}
+op_catch_obsolete: {
+  Value body = POP;
+  TOP = eval_form(list3(Q<"catch">, list2(Qquote, TOP), body), Qnil);
+  NEXT;
+}
+op_condition_case_obsolete: {
+  Value hs2 = POP, body = POP;
+  TOP = eval_form(cons(Q<"condition-case">, cons(TOP, cons(body, hs2))), Qnil);
+  NEXT;
+}
+op_constant: { PUSH(K[ip->arg]); NEXT; }
+op_goto: { ip = insns + ip->arg; DISPATCH; }
+op_gotoifnil: {
+  if (nilp(POP)) { ip = insns + ip->arg; DISPATCH; }
+  NEXT;
+}
+op_gotoifnonnil: {
+  if (!nilp(POP)) { ip = insns + ip->arg; DISPATCH; }
+  NEXT;
+}
+op_gotoifnilelsepop: {
+  if (nilp(TOP)) { ip = insns + ip->arg; DISPATCH; }
+  --sp;
+  NEXT;
+}
+op_gotoifnonnilelsepop: {
+  if (!nilp(TOP)) { ip = insns + ip->arg; DISPATCH; }
+  --sp;
+  NEXT;
+}
+op_return: {
+  if (!st.frames.empty()) {
+    Value r = TOP;
+    InlineFrame fr = st.frames.back();
+    st.frames.pop_back();
+    --lisp_eval_depth;
+    backtrace_pop();
+    frame_top = vm_sp = fr.frame_top;
+    load_code(fr.code);
+    sp = fr.fnp;
+    *sp = r;
+    ip = insns + fr.ret_pc;
+    DISPATCH;
+  }
+  st.sp = sp;
+  return TOP;
+}
+op_discard: { --sp; NEXT; }
+op_dup: { Value v = TOP; PUSH(v); NEXT; }
+op_equal: { Value b = POP; TOP = boolv(TOP == b || equal(TOP, b)); NEXT; }
+op_assq: { Value l = POP; TOP = assq_value(TOP, l); NEXT; }
+op_setcar: { Value v = POP; TOP = inl::setcar(TOP, v); NEXT; }
+op_setcdr: { Value v = POP; TOP = inl::setcdr(TOP, v); NEXT; }
+op_car_safe: { TOP = consp(TOP) ? XCAR(TOP) : Qnil; NEXT; }
+op_cdr_safe: { TOP = consp(TOP) ? XCDR(TOP) : Qnil; NEXT; }
+op_numberp: { TOP = boolv(numberp(TOP)); NEXT; }
+op_integerp: { TOP = boolv(integerp(TOP)); NEXT; }
+op_listN: {
+  int64_t n = ip->arg;
+  Value* args = sp - n + 1;
+  Value r = Qnil;
+  for (int64_t i = n; i-- > 0;) r = cons(args[i], r);
+  sp = args;
+  *sp = r;
+  NEXT;
+}
+op_concatN: {
+  int64_t n = ip->arg;
+  Value* args = sp - n + 1;
+  Value r = call_subr(subr_concat, args, n);
+  sp = args;
+  *sp = r;
+  NEXT;
+}
+op_insertN: {
+  int64_t n = ip->arg;
+  Value* args = sp - n + 1;
+  Value r = call_subr(subr_insert, args, n);
+  sp = args;
+  *sp = r;
+  NEXT;
+}
+op_stack_set: {
+  Value* p = sp - int64_t(ip->arg);
+  *p = POP;
+  NEXT;
+}
+op_discardN: {
+  uint32_t k = ip->arg;
+  if (k & 0x80) {
+    k &= 0x7F;
+    sp[-int64_t(k)] = TOP;
+  }
+  sp -= k;
+  NEXT;
+}
+op_switch: {
+  Value table = POP;
+  Value v = POP;
+  Value target = funcall_lisp(Q<"gethash">, {v, table, Qunbound});
+  if (fixnump(target)) {
+    uint32_t t = uint32_t(xfixnum(target));
+    const BcProgram& P = *code->bc;
+    if (t >= P.byte_to_insn.size() || P.byte_to_insn[t] == UINT32_MAX) bad_bytecode("bad switch target");
+    ip = insns + P.byte_to_insn[t];
+    DISPATCH;
+  }
+  NEXT;
+}
+op_bad:
+  error("Invalid byte opcode: op=%d, ptr=%td", int(ip->op), ip - insns);
+
+#undef TOP
+#undef PUSH
+#undef POP
+#undef NEXT
+#undef DISPATCH
+}
+
+Value NBytecode::run(Node* n_, Frame* f) {
+  Code* code = static_cast<NBytecode*>(n_)->code;
+  VmState st;
+  st.code = code;
+  st.pc = 0;
+  // Lexical bytecode sees its arguments on the stack; dynamic bytecode's
+  // arguments were specbound by invoke_code and the stack starts empty.
+  st.sp = f->slots + code->nparams - 1;
+  st.frame_top = vm_sp;
+  for (;;) {
+    try {
+      return exec(st);
+    } catch (LispThrow& t) {
+      size_t i = st.hs.size();
+      while (i-- > 0)
+        if (st.hs[i].is_catch && st.hs[i].tag == t.tag) break;
+      if (i == size_t(-1)) { unwind_inline(st, 0); throw; }
+      Value v = t.value;
+      GcRoot keep(v);
+      resume_at(st, i, v);
+    } catch (LispSignal& e) {
+      Value conditions = get(e.sym, Qerror_conditions);
+      size_t i = st.hs.size();
+      while (i-- > 0)
+        if (!st.hs[i].is_catch && error_matches(conditions, st.hs[i].tag)) break;
+      if (i == size_t(-1)) { unwind_inline(st, 0); throw; }
+      Value err = cons(e.sym, e.data);
+      GcRoot keep(err);
+      resume_at(st, i, err);
+    }
+  }
+}
+
+// ------------------------------------------------------------ closures
+static void parse_dynamic_arglist(Code* code, Value arglist) {
+  int state = 0;
+  for (Value l = arglist; consp(l); l = XCDR(l)) {
+    Value a = XCAR(l);
+    if (a == Qand_optional) { state = 1; continue; }
+    if (a == Qand_rest) { state = 2; continue; }
+    if (state == 0) ++code->nreq;
+    else if (state == 1) ++code->nopt;
+    else code->rest = true;
+    code->param_syms.push_back(a);
+  }
+  code->nparams = int32_t(code->param_syms.size());
+  code->param_mode.assign(size_t(code->nparams), PMode::Special);
+}
+
+static Code* new_bc_code(Value args, std::shared_ptr<BcProgram> prog, Value consts, int64_t depth) {
+  Code* code = new Code;
+  code->bc = std::move(prog);
+  code->bc_consts = consts;
+  if (fixnump(args)) {
+    int64_t t = xfixnum(args);
+    code->nreq = int32_t(t & 127);
+    code->rest = (t & 128) != 0;
+    code->nopt = int32_t(((t >> 8) & 127) - code->nreq);
+    code->nparams = code->nreq + code->nopt + (code->rest ? 1 : 0);
+    code->param_mode.assign(size_t(code->nparams), PMode::Raw);
+    code->param_syms.assign(size_t(code->nparams), Qnil);
+    code->lexical = true;
+  } else {
+    parse_dynamic_arglist(code, args);
+    code->lexical = false;
+  }
+  code->nslots = int32_t(code->nparams + depth + 1);
+  code->simple = code->lexical && !code->rest && code->nopt == 0;
+  auto* node = new NBytecode;
+  node->ev = NBytecode::run;
+  node->code = code;
+  code->owned_node.reset(node);
+  code->body = node;
+  return code;
+}
+
 Code* compile_bytecode(Value fn) {
-  xsignal2(Qerror, make_string_auto("Byte-code functions are not supported yet"), fn);
+  Closure* c = xclosure(fn);
+  Value* s = c->slots();
+  if (c->size < 4 || !stringp(s[CLOSURE_CODE]) || !vectorp(s[CLOSURE_CONSTANTS]) || !fixnump(s[CLOSURE_STACK_DEPTH]))
+    xsignal1(Qinvalid_function, fn);
+  Code* code = new_bc_code(s[CLOSURE_ARGLIST], decode(s[CLOSURE_CODE]), s[CLOSURE_CONSTANTS],
+                           xfixnum(s[CLOSURE_STACK_DEPTH]));
+  Value cv = make_native(PVec::Other, code);
+  c->code = cv;
+  return code;
+}
+
+// ------------------------------------------------------------ lazy docstrings
+// .elc files store docstrings as (FILE . POSITION) references into the file.
+Value read_lazy_docstring(Value file, int64_t pos) {
+  if (!stringp(file)) return Qnil;
+  std::string path(xstring(file)->sv());
+  FILE* fp = fopen(path.c_str(), "rb");
+  if (!fp) return Qnil;
+  std::string out;
+  if (fseek(fp, long(pos < 0 ? -pos : pos), SEEK_SET) == 0) {
+    int ch;
+    while ((ch = fgetc(fp)) != EOF && ch != 037) {
+      if (ch == 033 && (ch = fgetc(fp)) != EOF) {   // ^[ escapes in old doc files
+        out.push_back(ch == '1' ? char(033) : ch == '2' ? '\0' : ch == '3' ? char(037) : char(ch));
+        continue;
+      }
+      out.push_back(char(ch));
+    }
+  }
+  fclose(fp);
+  bool na;
+  std::string mb = bytes_to_multibyte(out, &na);
+  return make_string(mb, na);
+}
+
+EL_INIT_PRIO(init_bytecode, 950) {
+  init_prim_table();
+  DEFUN("byte-code", (Str code, Value consts, Int64 depth) -> Value {
+    Value fn = make_closure(4, 0);
+    Value* s = xclosure(fn)->slots();
+    s[0] = make_fixnum(0);
+    s[1] = code;
+    s[2] = as<Vector>(consts);
+    s[3] = depth;
+    GcRoot keep(fn);
+    return funcall(fn, nullptr, 0);
+  });
+  DEFUN("make-closure", (Value proto, Rest vals) -> Value {
+    if (!closurep(proto) || !stringp(xclosure(proto)->slots()[CLOSURE_CODE]))
+      wrong_type(Q<"byte-code-function-p">, proto);
+    Closure* p = xclosure(proto);
+    Value c = make_closure(int64_t(p->size), 0);
+    GcRoot keep(c);
+    Value* s = xclosure(c)->slots();
+    for (uint64_t i = 0; i < p->size; ++i) s[i] = p->slots()[i];
+    Value consts = s[CLOSURE_CONSTANTS];
+    Vector* cv = xvector(consts);
+    if (uint64_t(vals.n) > cv->size) error("Closure vars do not fit in constvec");
+    Value nc = make_vector(int64_t(cv->size), Qnil);
+    for (uint64_t i = 0; i < cv->size; ++i)
+      xvector(nc)->items()[i] = int64_t(i) < vals.n ? vals[int64_t(i)] : cv->items()[i];
+    s[CLOSURE_CONSTANTS] = nc;
+    // Share the decoded program with the prototype: no re-decoding per closure.
+    Code* pc = nilp(p->code) ? compile_bytecode(proto) : xcode(p->code);
+    Code* code = new_bc_code(s[CLOSURE_ARGLIST], pc->bc, nc, xfixnum(s[CLOSURE_STACK_DEPTH]));
+    xclosure(c)->code = make_native(PVec::Other, code);
+    return c;
+  });
+  DEFUN("internal-get-closed-var", (Int64 n) -> Value { error("internal-get-closed-var called at runtime"); });
 }
 
 }  // namespace el

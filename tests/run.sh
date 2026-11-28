@@ -7,10 +7,17 @@ ELISPP=${ELISPP:-./build/elispp}
 [ $# -eq 0 ] && set -- tests/lisp/*.el
 pass=0; fail=0
 tmp=$(mktemp -d)
+# The bytecode suite runs functions compiled by GNU Emacs on both engines.
+bc="$tmp/bc-corpus.el"
+cp tests/bytecode/bc-corpus.el "$bc"
+timeout 120 emacs -Q --batch --eval "(byte-compile-file \"$bc\")" >/dev/null 2>&1
+export ELISPP_BC_CORPUS="${bc}c"
 for f in "$@"; do
   name=$(basename "$f" .el)
-  ELTEST="$f" timeout 30 emacs -Q --batch -l tests/driver.el >"$tmp/$name.emacs" 2>/dev/null
-  ELTEST="$f" timeout 30 "$ELISPP" --bootstrap -l tests/driver.el >"$tmp/$name.elispp" 2>"$tmp/$name.err"
+  pre=""
+  [ "$name" = bytecode ] && pre="-l ${bc}c"
+  ELTEST="$f" timeout 30 emacs -Q --batch $pre -l tests/driver.el >"$tmp/$name.emacs" 2>/dev/null
+  ELTEST="$f" timeout 30 "$ELISPP" --bootstrap $pre -l tests/driver.el >"$tmp/$name.elispp" 2>"$tmp/$name.err"
   rc=$?
   if cmp -s "$tmp/$name.emacs" "$tmp/$name.elispp"; then
     n=$(wc -l <"$tmp/$name.emacs")

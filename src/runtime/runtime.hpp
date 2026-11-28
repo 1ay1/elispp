@@ -46,13 +46,17 @@ bool error_matches(Value conditions_of_error, Value spec);
 
 // ------------------------------------------------------------ specpdl
 struct SpecBinding {
-  enum Kind : uint8_t { Let, LetDefault } kind;
-  Symbol* sym;
-  Value old;
+  // Let/LetDefault: dynamic bindings. The Unwind kinds are run by unbind_to
+  // (bytecode's unwind-protect / save-excursion / save-restriction /
+  // save-current-buffer live on the specpdl, as in Emacs).
+  enum Kind : uint8_t { Let, LetDefault, UnwindCall, UnwindExcursion, UnwindRestriction, UnwindBuffer } kind;
+  Symbol* sym;   // nullptr for unwind entries
+  Value old;     // previous value, or the unwind function / saved state
 };
 extern std::vector<SpecBinding> specpdl;
 inline size_t specpdl_depth() { return specpdl.size(); }
 void specbind(Value sym, Value val);
+void record_unwind(SpecBinding::Kind kind, Value data);
 void unbind_to(size_t depth);
 
 // ------------------------------------------------------------ VM stack
@@ -91,11 +95,12 @@ struct HandlerState {
   int64_t depth;
   HandlerState() : spec(specpdl.size()), hand(handlers.size()), bt(bt_top), sp(vm_sp), depth(lisp_eval_depth) {}
   void restore() const {
-    unbind_to(spec);
+    // Like Emacs's unwind_to_catch: drop handlers, then run unwind forms.
     handlers.resize(hand);
     bt_top = bt;
     vm_sp = sp;
     lisp_eval_depth = depth;
+    unbind_to(spec);
   }
 };
 

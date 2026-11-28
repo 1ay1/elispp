@@ -96,8 +96,11 @@ std::string expand_file_name(std::string name, std::string dir) {
 static std::string locate(const std::string& file, bool nosuffix, bool must_suffix) {
   std::vector<std::string> sufs;
   if (!nosuffix) {
-    // No bytecode VM is wired in yet, so prefer sources.
-    sufs = {".el", ".el.gz", ".elc"};
+    // Like Emacs with load-prefer-newer nil: compiled first, then source.
+    // ELISPP_PREFER_SOURCE=1 loads sources even when .elc exists.
+    static const bool prefer_source = std::getenv("ELISPP_PREFER_SOURCE") != nullptr;
+    if (prefer_source) sufs = {".el", ".el.gz", ".elc"};
+    else sufs = {".elc", ".el", ".el.gz"};
     if (file.ends_with(".el") || file.ends_with(".elc") || file.ends_with(".gz")) sufs.insert(sufs.begin(), "");
     else if (!must_suffix) sufs.push_back("");
   } else sufs = {""};
@@ -178,7 +181,7 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
     xsignal3(Qfile_missing, make_string_auto("Cannot open load file"),
              make_string_auto("No such file or directory"), file);
   }
-  if (path.ends_with(".elc")) {
+  if (path.ends_with(".elc") && std::getenv("ELISPP_PREFER_SOURCE")) {
     // Fall back to a sibling source file if present.
     std::string base = path.substr(0, path.size() - 1);
     if (file_exists(base)) path = base;
@@ -489,6 +492,10 @@ EL_INIT(init_load) {
     if (closurep(fn) && xclosure(fn)->size > CLOSURE_DOC_STRING) {
       Value d = xclosure(fn)->slots()[CLOSURE_DOC_STRING];
       if (stringp(d)) return d;
+      if (consp(d) && fixnump(XCDR(d))) {
+        extern Value read_lazy_docstring(Value, int64_t);
+        return read_lazy_docstring(XCAR(d), xfixnum(XCDR(d)));
+      }
     }
     if (consp(fn) && XCAR(fn) == Qmacro) fn = XCDR(fn);
     if (consp(fn) && XCAR(fn) == Qlambda) {

@@ -338,7 +338,7 @@ struct NDefvar : Node {
       if (default_toplevel_value(n->sym) == Qunbound) set_default_toplevel_value(n->sym, EV(n->val, f));
     }
     if (n->doc) {
-      Value d = EV(n->doc, f);
+      Value d = static_cast<NConst*>(n->doc)->v;   // never evaluated, like Emacs
       if (!nilp(d)) put(n->sym, Qvariable_documentation, d);
     }
     return n->sym;

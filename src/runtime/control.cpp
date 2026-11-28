@@ -345,21 +345,6 @@ EL_INIT_PRIO(init_control, 20) {
     for (int64_t i = 0; i < more.n; ++i) s[4 + i] = more[i];
     return c;
   });
-  DEFUN("make-closure", (Value proto, Rest vals) -> Value {
-    if (!closurep(proto)) wrong_type(Q<"byte-code-function-p">, proto);
-    Closure* p = xclosure(proto);
-    Value c = make_closure(int64_t(p->size), 0);
-    Value* s = xclosure(c)->slots();
-    for (uint64_t i = 0; i < p->size; ++i) s[i] = p->slots()[i];
-    Value consts = s[CLOSURE_CONSTANTS];
-    if (vectorp(consts)) {
-      Value nc = make_vector(int64_t(xvector(consts)->size), Qnil);
-      for (uint64_t i = 0; i < xvector(consts)->size; ++i)
-        xvector(nc)->items()[i] = int64_t(i) < vals.n ? vals[int64_t(i)] : xvector(consts)->items()[i];
-      s[CLOSURE_CONSTANTS] = nc;
-    }
-    return c;
-  });
   DEFUN("handler-bind-1", (Value bodyfun, Rest r) -> Value {
     HandlerState st;
     for (int64_t i = r.n - 2; i >= 0; i -= 2)

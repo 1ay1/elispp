@@ -51,7 +51,7 @@ void mark_runtime_roots(Tracer& t) {
   // Frame slots may hold stale words from dead frames: scan conservatively.
   for (Value* p = vm_stack_base; p < vm_sp; ++p) gc_mark_conservative(t, p->bits);
   for (auto& b : specpdl) {
-    t.mark(make_symbol_value(b.sym));
+    if (b.sym) t.mark(make_symbol_value(b.sym));
     t.mark(b.old);
   }
   for (auto& h : handlers) { t.mark(h.tag); t.mark(h.fn); }
@@ -339,11 +339,31 @@ void specbind(Value sym, Value val) {
   set_internal(sym, val, true);
 }
 
+Value save_state(int which);              // editor/buffer.cpp
+void restore_state(int which, Value st);
+
+void record_unwind(SpecBinding::Kind kind, Value data) { specpdl.push_back({kind, nullptr, data}); }
+
+static void run_unwind(const SpecBinding& b) {
+  switch (b.kind) {
+    case SpecBinding::UnwindCall: funcall_lisp(b.old, {}); break;
+    case SpecBinding::UnwindExcursion: restore_state(0, b.old); break;
+    case SpecBinding::UnwindRestriction: restore_state(1, b.old); break;
+    case SpecBinding::UnwindBuffer: restore_state(2, b.old); break;
+    default: break;
+  }
+}
+
 void unbind_to(size_t depth) {
   while (specpdl.size() > depth) {
     SpecBinding b = specpdl.back();
     specpdl.pop_back();
     Symbol* s = b.sym;
+    if (!s) {
+      GcRoot keep(b.old);
+      run_unwind(b);
+      continue;
+    }
     if (s->redirect == Redirect::Plain && s->trap == Trap::None) {
       s->val = b.old;
       continue;

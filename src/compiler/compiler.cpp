@@ -333,7 +333,7 @@ struct Compiler {
     node->ev = NDefvar::run;
     node->sym = K(c, sym);
     node->val = compile(c, car(rest));
-    node->doc = nilp(doc) ? nullptr : compile(c, doc);
+    node->doc = nilp(doc) ? nullptr : konst(c, doc);
     node->is_const = is_const;
     return node;
   }
