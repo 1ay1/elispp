@@ -13,7 +13,7 @@
 
 namespace el {
 
-static constexpr char kUnidata[] = {
+static constexpr unsigned char kUnidata_bytes[] = {
 #embed "../../data/unidata.tsv"
     , 0};
 
@@ -26,7 +26,7 @@ static Value syntax_entries[16];   // shared (CODE) cons per plain class, like E
 
 template <class F>
 static void each_record(char tag, F&& f) {
-  std::string_view all(kUnidata);
+  std::string_view all(reinterpret_cast<const char*>(kUnidata_bytes), sizeof kUnidata_bytes - 1);
   size_t i = 0;
   while (i < all.size()) {
     size_t nl = all.find('\n', i);

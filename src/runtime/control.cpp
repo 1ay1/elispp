@@ -173,7 +173,7 @@ static bool functionp(Value f) {
   return false;
 }
 
-static Value interactive_form(Value cmd) {
+Value interactive_form(Value cmd) {
   Value f = indirect_function(cmd);
   if (closurep(f)) {
     Closure* c = xclosure(f);
@@ -256,6 +256,43 @@ Value Fdefalias_value(Value sym, Value def, Value doc) {
 // Special forms: registered as UNEVALLED subrs for introspection. Calling
 // one through `funcall`/`apply` is an error; eval reaches them via the compiler.
 static Value special_form_trampoline(Value* args, int64_t n) { xsignal1(Qinvalid_function, Qnil); }
+
+// ------------------------------------------------------------ backtrace introspection
+// Per-frame debug-on-exit marks (compared by identity, never dereferenced).
+static std::vector<Value> debug_on_exit;
+
+// Index of the innermost frame to report, or -1 if BASE is not on the stack.
+static int64_t backtrace_start(Value base) {
+  int64_t i = int64_t(backtrace_depth()) - 1;
+  if (nilp(base)) return i;
+  Value b = indirect_function(base);
+  for (; i >= 0; --i) {
+    Value f = bt_base[i].fn;
+    if (f == base || f == b || indirect_function(f) == b) return i;
+  }
+  return -1;
+}
+
+// eval.c backtrace_frame_apply: (FUNCTION EVALD FUNC ARGS FLAGS).
+static Value backtrace_frame_apply(Value function, size_t i) {
+  BtFrame fr = bt_base[i];
+  Value args = Qnil;
+  for (int64_t k = fr.nargs - 1; k >= 0; --k) args = cons(fr.args[k], args);
+  GcRoot ka(args);
+  // Frames hold the callee object; Emacs reports the symbol it was called by.
+  extern Value function_owner(Value);
+  Value fnv = fr.fn;
+  if (closurep(fnv)) {
+    Value owner = function_owner(fnv);
+    if (symbolp(owner) && !nilp(owner) && indirect_function(owner) == fnv) fnv = owner;
+  } else if (subrp(fnv)) {
+    Value s = intern(xsubr(fnv)->name);
+    if (indirect_function(s) == fnv) fnv = s;
+  }
+  Value flags = i < debug_on_exit.size() && debug_on_exit[i] == fr.fn && !nilp(fr.fn)
+                    ? list2(Q<":debug-on-exit">, Qt) : Qnil;
+  return funcall_lisp(function, {Qt, fnv, args, flags});
+}
 
 EL_INIT_PRIO(init_control, 20) {
   define_errors();
@@ -399,12 +436,35 @@ EL_INIT_PRIO(init_control, 20) {
             std::string(xstring(car(cdr(fundef)))->sv()).c_str(), std::string(symbol_name(*name)).c_str());
     return f;
   });
-  DEFUN("backtrace-frame--internal", (Value fn, Value nframes, Value base) -> Value { return Qnil; });
+  // Frames are visited innermost first. BASE (a function) skips every frame
+  // above the innermost call of BASE, as eval.c's get_backtrace_starting_at.
+  DEFUN("backtrace-frame--internal", (Value fn, Value nframes, Value base) -> Value {
+    int64_t i = backtrace_start(base);
+    int64_t n = fixnump(nframes) ? xfixnum(nframes) : 0;
+    if (n < 0) args_out_of_range(nframes, Qnil);
+    i -= n;
+    if (i < 0) return Qnil;
+    return backtrace_frame_apply(fn, size_t(i));
+  });
   DEFUN("backtrace--frames-from-thread", (Value thread) -> Value { return Qnil; });
   DEFUN("backtrace--locals", (Value n, Opt<Value> base) -> Value { return Qnil; });
-  DEFUN("backtrace-debug", (Value level, Value flag, Opt<Value> base) -> Value { return Qnil; });
+  DEFUN("backtrace-debug", (Value level, Value flag, Opt<Value> base) -> Value {
+    int64_t i = backtrace_start(base.value_or(Qnil)) - (fixnump(level) ? xfixnum(level) : 0);
+    if (i >= 0) {
+      if (debug_on_exit.size() < size_t(i) + 1) debug_on_exit.resize(size_t(i) + 1);
+      debug_on_exit[size_t(i)] = !nilp(flag) ? bt_base[i].fn : Qnil;
+    }
+    return flag;
+  });
   DEFUN("backtrace-eval", (Value exp, Value n, Opt<Value> base) -> Value { return eval_form(exp, Qnil); });
-  DEFUN("mapbacktrace", (Value fn, Opt<Value> base) -> Value { return Qnil; });
+  DEFUN("mapbacktrace", (Value fn, Opt<Value> base) -> Value {
+    GcRoot keep(fn);
+    for (int64_t i = backtrace_start(base.value_or(Qnil)); i >= 0; --i) {
+      if (size_t(i) >= backtrace_depth()) continue;   // FN unwound frames
+      backtrace_frame_apply(fn, size_t(i));
+    }
+    return Qnil;
+  });
   DEFUN("internal--lisp-eval-depth", () -> int64_t { return lisp_eval_depth; });
   DEFUN("internal-interpreter-environment", () -> Value { return Qnil; });
   DEFUN("special-variable-p", (Sym s) -> bool { return s->special; });

@@ -15,7 +15,7 @@
 
 namespace el {
 
-static constexpr char kUniprops[] = {
+static constexpr unsigned char kUniprops_bytes[] = {
 #embed "../../data/uniprops.tsv"
     , 0};
 
@@ -29,7 +29,7 @@ static Value tables = Qnil;   // alist (PROP . CHAR-TABLE), built lazily
 static void build_index() {
   if (idx.built) return;
   idx.built = true;
-  std::string_view all(kUniprops);
+  std::string_view all(reinterpret_cast<const char*>(kUniprops_bytes), sizeof kUniprops_bytes - 1);
   size_t i = 0;
   while (i < all.size()) {
     size_t nl = all.find('\n', i);
@@ -61,7 +61,7 @@ static Value table_for(Value prop) {
   CharTableObj* ct = xchartab(t);
   ct->extras[0] = prop;
   if (it != idx.ranges.end()) {
-    std::string_view all(kUniprops);
+    std::string_view all(reinterpret_cast<const char*>(kUniprops_bytes), sizeof kUniprops_bytes - 1);
     size_t i = it->second.first, end = it->second.second;
     while (i < end) {
       size_t nl = all.find('\n', i);

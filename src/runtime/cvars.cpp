@@ -13,7 +13,7 @@
 
 namespace el {
 
-static constexpr char kCvars[] = {
+static constexpr unsigned char kCvars_bytes[] = {
 #embed "../../data/cvars.tsv"
     , 0};
 
@@ -39,7 +39,7 @@ static Value marker_value(std::string_view lit) {
 // Runs after every engine module (priority 800), before the compiler's
 // inline table is frozen.
 EL_INIT_PRIO(init_cvars, 800) {
-  std::string_view all(kCvars);
+  std::string_view all(reinterpret_cast<const char*>(kCvars_bytes), sizeof kCvars_bytes - 1);
   size_t i = 0;
   int defined = 0;
   while (i < all.size()) {

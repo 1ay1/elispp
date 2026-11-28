@@ -221,11 +221,17 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
       }
     }
   }
+  std::string hist = path;
+  if (hist.ends_with(".gz")) hist.resize(hist.size() - 3);
+  Value histv = make_string_auto(hist);
+  GcRoot keep_hist(histv);
   size_t depth = specpdl.size();
   specbind(Qload_file_name, pathv);
   specbind(Qload_true_file_name, pathv);
   specbind(Qload_in_progress, Qt);
-  specbind(Qcurrent_load_list, Qnil);
+  // readevalloop: LOADHIST_ATTACH (sourcename) — the file is the list's last
+  // element, which is how `macroexp-file-name' finds it.
+  specbind(Qcurrent_load_list, list1(histv));
   specbind(Q<"standard-input">, Qt);
   try {
     eval_text(text, pathv, false);
@@ -236,9 +242,8 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
   Value cll = find_symbol_value(Qcurrent_load_list);
   unbind_to(depth);
   // load-history: (FILE . ENTRIES)
-  std::string hist = path;
-  if (hist.ends_with(".gz")) hist.resize(hist.size() - 3);
-  Value entry = cons(make_string_auto(hist), nreverse_list(cll));
+  Value entry = nreverse_list(cll);
+  if (!consp(entry) || !equal(XCAR(entry), histv)) entry = cons(histv, entry);
   set_default(Qload_history, cons(entry, default_value(Qload_history)));
   if (!nilp(xsymbol(Q<"do-after-load-evaluation">)->function))
     funcall_lisp(Q<"do-after-load-evaluation">, {make_string_auto(hist)});

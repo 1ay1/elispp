@@ -1,0 +1,56 @@
+#!/bin/sh
+# Differential ERT harness: run GNU Emacs's own test files under GNU Emacs
+# and elispp, and report every test that passes in Emacs but not in elispp.
+#
+# Usage: tools/ert-suite.sh [-j N] [-t SECS] [FILE.el ...]
+#   default files: $ERT_TESTS/src/*-tests.el  (ERT_TESTS=~/Projects/neomacs/test)
+# Env: ELISPP (binary), ERT_OUT (result dir, default /tmp/elispp-ert)
+# Output: one line per file "file  emacs-passed  elispp-passed  [crash]",
+#         $ERT_OUT/<name>.missing lists tests to fix, TOTAL line at the end.
+cd "$(dirname "$0")/.." || exit 1
+root=$(pwd)
+ELISPP=${ELISPP:-$root/build/elispp}
+case $ELISPP in /*) ;; *) ELISPP=$root/$ELISPP ;; esac
+ERT_TESTS=${ERT_TESTS:-$HOME/Projects/neomacs/test}
+out=${ERT_OUT:-/tmp/elispp-ert}
+jobs=$(nproc); secs=60
+while [ $# -gt 0 ]; do
+  case $1 in
+    -j) jobs=$2; shift 2 ;;
+    -t) secs=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -eq 0 ] && set -- "$ERT_TESTS"/src/*-tests.el
+mkdir -p "$out"
+
+run_one() {   # $1 = test file (absolute)
+  f=$1; name=$(basename "$f" .el); d=$(dirname "$f")
+  # ert-x/resources resolve relative to the test file; test/lisp holds helpers.
+  ( cd "$d" && timeout "$secs" emacs -Q --batch -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
+      -f ert-run-tests-batch-and-exit >"$out/$name.emacs" 2>&1 ) </dev/null
+  ( cd "$d" && timeout "$secs" "$ELISPP" --bootstrap -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
+      -f ert-run-tests-batch-and-exit >"$out/$name.elispp" 2>&1 ); rc=$?
+  # "   passed  3/61  some-test (0.0001 sec)" -> some-test
+  grep -aE '^ +passed +[0-9]+/[0-9]+ ' "$out/$name.emacs" | awk '{print $3}' | sort -u >"$out/$name.ep"
+  grep -aE '^ +passed +[0-9]+/[0-9]+ ' "$out/$name.elispp" | awk '{print $3}' | sort -u >"$out/$name.lp"
+  comm -23 "$out/$name.ep" "$out/$name.lp" >"$out/$name.missing"
+  ran=$(grep -acE '^ +(passed|FAILED|skipped) +[0-9]+/' "$out/$name.elispp")
+  note=""
+  [ "$ran" -eq 0 ] && note="  crash(rc=$rc): $(grep -avE '^(Running|Loading|$)' "$out/$name.elispp" | tail -1 | cut -c1-100)"
+  printf '%-28s %4d %4d%s\n' "$name" "$(wc -l <"$out/$name.ep")" "$(wc -l <"$out/$name.lp")" "$note" >"$out/$name.line"
+}
+
+export -f run_one 2>/dev/null
+export ELISPP ERT_TESTS out secs
+for f in "$@"; do
+  case $f in /*) echo "$f" ;; *) echo "$root/$f" ;; esac
+done | xargs -P "$jobs" -I{} sh -c "$(sed -n '/^run_one()/,/^}/p' "$0"); run_one {}"
+
+te=0; tl=0
+for f in "$@"; do
+  name=$(basename "$f" .el)
+  cat "$out/$name.line"
+  te=$((te + $(wc -l <"$out/$name.ep"))); tl=$((tl + $(wc -l <"$out/$name.lp")))
+done
+echo "TOTAL emacs-passed=$te elispp-passed=$tl  (details: $out/*.missing, *.elispp)"
