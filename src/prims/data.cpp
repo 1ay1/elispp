@@ -322,7 +322,19 @@ Value aset_value(Value a, Value i, Value x) {
   if (stringp(a)) {
     if (k < 0 || k >= xstring(a)->size) args_out_of_range(a, i);
     if (!fixnump(x) || xfixnum(x) < 0 || xfixnum(x) > MAX_CHAR) wrong_type(Qcharacterp, x);
-    string_set_char(a, k, xfixnum(x));
+    int64_t c = xfixnum(x);
+    String* s = xstring(a);
+    // Emacs 31 data.c Faset: strings are not resized in place any more.
+    if (s->multibyte()) {
+      if (c > 0x7f) error("Attempt to store non-ASCII char into multibyte string");
+      int64_t b = 0;
+      for (int64_t ci = 0; ci < k; ++ci) { int len; string_char(s->data + b, &len); b += len; }
+      if (s->data[b] > 0x7f) error("Attempt to replace non-ASCII char in multibyte string");
+      s->data[b] = uint8_t(c);
+    } else {
+      if (c > 0xff) error("Attempt to store non-byte value into unibyte string");
+      s->data[k] = uint8_t(c);
+    }
     return x;
   }
   if (veclikep(a)) {
@@ -390,8 +402,7 @@ Value type_of(Value v) {
 }
 
 static bool sequencep(Value v) {
-  return listp(v) || stringp(v) || vectorp(v) || bool_vector_p(v) || char_table_p(v) || closurep(v) ||
-         recordp(v);
+  return listp(v) || stringp(v) || vectorp(v) || bool_vector_p(v) || char_table_p(v);
 }
 
 
@@ -455,6 +466,10 @@ EL_INIT(init_data) {
   });
   DEFUN("subr-primitive-p", (Value a) -> bool { return subrp(a); });
   DEFUN("subr-native-elisp-p", (Value a) -> bool { return false; });
+  // No dynamic modules or user pointers are ever created by this engine,
+  // so these type predicates are false for every object.
+  DEFUN("module-function-p", (Value a) -> bool { return false; });
+  DEFUN("user-ptrp", (Value a) -> bool { return false; });
   DEFUN("native-comp-function-p", (Value a) -> bool { return false; });
   DEFUN("native-comp-available-p", () -> bool { return false; });
   DEFUN("byte-code-function-p", (Value a) -> bool { return closurep(a) && stringp(xclosure(a)->slots()[1]); });
@@ -587,6 +602,8 @@ EL_INIT(init_data) {
     if (n->trap == Trap::Notify) {
       Value w = get(n.value(), intern("watchers"));
       for (Value l = w; consp(l); l = XCDR(l)) funcall_lisp(XCAR(l), {n.value(), base.value(), Q<"defvaralias">, Qnil});
+      // The alias loses its own watchers (eval.c: the trapped flag is the base's).
+      put(n.value(), intern("watchers"), Qnil);
     }
     n->special = true;
     base->special = true;
@@ -607,24 +624,22 @@ EL_INIT(init_data) {
   DEFUN("indirect-variable", (Value s) -> Value { return symbolp(s) ? indirect_variable(s) : s; });
   DEFUN("indirect-function", (Value f, Opt<Value> noerr) -> Value { return indirect_function(f); });
   DEFUN("add-variable-watcher", (Sym s, Value fn) -> Value {
-    s.value() = indirect_variable(s.value());
-    Value w = get(s.value(), intern("watchers"));
-    if (nilp(memq_value(fn, w)) && !nilp(Qt)) {
-      bool found = false;
-      for (Value l = w; consp(l); l = XCDR(l)) if (equal(XCAR(l), fn)) found = true;
-      if (!found) put(s.value(), intern("watchers"), cons(fn, w));
-    }
-    if (xsymbol(s.value())->trap == Trap::None || xsymbol(s.value())->trap == Trap::Typed) xsymbol(s.value())->trap = Trap::Notify;
+    Value sym = indirect_variable(s.value());
+    Value w = get(sym, intern("watchers"));
+    bool found = false;
+    for (Value l = w; consp(l); l = XCDR(l)) if (equal(XCAR(l), fn)) found = true;
+    if (!found) put(sym, intern("watchers"), cons(fn, w));
+    if (xsymbol(sym)->trap == Trap::None || xsymbol(sym)->trap == Trap::Typed) xsymbol(sym)->trap = Trap::Notify;
     return Qnil;
   });
   DEFUN("remove-variable-watcher", (Sym s, Value fn) -> Value {
-    s.value() = indirect_variable(s.value());
-    Value w = get(s.value(), intern("watchers")), out = Qnil;
+    Value sym = indirect_variable(s.value());
+    Value w = get(sym, intern("watchers")), out = Qnil;
     for (Value l = w; consp(l); l = XCDR(l)) if (!equal(XCAR(l), fn)) out = cons(XCAR(l), out);
     out = nreverse_list(out);
-    put(s.value(), intern("watchers"), out);
-    if (nilp(out) && xsymbol(s.value())->trap == Trap::Notify)
-      xsymbol(s.value())->trap = xsymbol(s.value())->builtin >= 2 ? Trap::Typed : Trap::None;
+    put(sym, intern("watchers"), out);
+    if (nilp(out) && xsymbol(sym)->trap == Trap::Notify)
+      xsymbol(sym)->trap = xsymbol(sym)->builtin >= 2 ? Trap::Typed : Trap::None;
     return Qnil;
   });
   DEFUN("get-variable-watchers", (Sym s) -> Value { return get(indirect_variable(s.value()), intern("watchers")); });

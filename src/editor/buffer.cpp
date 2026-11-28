@@ -222,7 +222,8 @@ void blv_set(Symbol* s, Value v, bool bindflag) {
   if (!nilp(current_buffer_v)) {
     Value cell = local_cell(cur(), s);
     if (!nilp(cell)) { xcons(cell)->cdr = v; return; }
-    if (blv_of(s)->local_if_set && !bindflag) {
+    extern bool let_shadows_buffer_binding(Symbol* s);
+    if (blv_of(s)->local_if_set && !bindflag && !let_shadows_buffer_binding(s)) {
       cur()->locals = cons(cons(make_symbol_value(s), v), cur()->locals);
       return;
     }
@@ -986,15 +987,32 @@ EL_INIT_PRIO(init_buffers, 30) {
   });
   DEFUN("kill-local-variable", (Sym s) -> Value {
     Value sym = indirect_variable(s);
+    // buffer.c: watchers see (SYM nil makunbound BUFFER) for a local binding.
+    if (xsymbol(sym)->redirect == Redirect::Localized && !nilp(local_cell(cur(), xsymbol(sym))) &&
+        xsymbol(sym)->trap == Trap::Notify) {
+      Value w = get(sym, intern("watchers"));
+      GcRoot kw(w);
+      for (Value l = w; consp(l); l = XCDR(l)) funcall_lisp(XCAR(l), {sym, Qnil, intern("makunbound"), current_buffer_v});
+    }
     Value out = Qnil;
     for (Value l = cur()->locals; consp(l); l = XCDR(l)) if (!(XCAR(XCAR(l)) == sym)) out = cons(XCAR(l), out);
     cur()->locals = nreverse_list(out);
     return s;
   });
   DEFUN("kill-all-local-variables", (Opt<Value> all) -> Value {
+    // buffer.c reset_buffer_local_variables: watchers are notified before
+    // each local binding disappears (they still see the local value).
+    for (Value l = cur()->locals; consp(l); l = XCDR(l)) {
+      Value sym = XCAR(XCAR(l));
+      if (!symbolp(sym) || xsymbol(sym)->trap != Trap::Notify) continue;
+      if (!nilp(get(sym, Q<"permanent-local">)) && !(all && !nilp(*all))) continue;
+      Value w = get(sym, intern("watchers"));
+      GcRoot kw(w);
+      for (Value m = w; consp(m); m = XCDR(m)) funcall_lisp(XCAR(m), {sym, Qnil, intern("makunbound"), current_buffer_v});
+    }
     Value out = Qnil;
     for (Value l = cur()->locals; consp(l); l = XCDR(l))
-      if (!nilp(get(XCAR(XCAR(l)), Q<"permanent-local">))) out = cons(XCAR(l), out);
+      if (!nilp(get(XCAR(XCAR(l)), Q<"permanent-local">)) && !(all && !nilp(*all))) out = cons(XCAR(l), out);
     cur()->locals = nreverse_list(out);
     return Qnil;
   });

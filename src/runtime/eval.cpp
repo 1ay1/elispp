@@ -315,6 +315,11 @@ static void notify_watchers(Value sym, Value newval, Value op, Value where);
 // data.c set_internal. BIND: 0 set, 1 let (bind), 2 unlet (unbind).
 static void set_internal_op(Value sym, Value val, int bind, Value where) {
   Symbol* s = xsymbol(sym);
+  if (s->redirect == Redirect::Varalias) [[unlikely]] {
+    if (s->trap == Trap::NoWrite) xsignal1(Qsetting_constant, sym);
+    set_internal_op(indirect_variable(sym), val, bind, where);
+    return;
+  }
   if (s->trap != Trap::None) [[unlikely]] {
     if (s->trap == Trap::NoWrite) {
       if (s->interned == 1 && symbol_name(sym).starts_with(':') && val == sym) return;
@@ -358,6 +363,11 @@ Value default_value(Value sym) {
 // data.c set_default_internal. BIND as for set_internal_op.
 static void set_default_op(Value sym, Value val, int bind) {
   Symbol* s = xsymbol(sym);
+  if (s->redirect == Redirect::Varalias) [[unlikely]] {
+    if (s->trap == Trap::NoWrite) xsignal1(Qsetting_constant, sym);
+    set_default_op(indirect_variable(sym), val, bind);
+    return;
+  }
   if (s->trap == Trap::NoWrite) {
     if (s->interned == 1 && symbol_name(sym).starts_with(':') && val == sym) return;
     xsignal1(Qsetting_constant, sym);
@@ -366,11 +376,11 @@ static void set_default_op(Value sym, Value val, int bind) {
   if (s->builtin == 3 && !(val == Qunbound)) val = boolv(!nilp(val));
   if (s->builtin >= 1 && val == Qunbound) error("Built-in variable may not be unbound : %s", std::string(symbol_name(sym)).c_str());
   if (s->trap == Trap::Notify || (s->trap == Trap::Typed && !nilp(get(sym, intern("watchers"))))) {
-    static Value Qlet_ = intern("let"), Qunlet_ = intern("unlet"), Qset_ = intern("set"),
+    static Value Qlet_ = intern("let"), Qunlet_ = intern("unlet"), Qset_default_ = intern("set-default"),
                  Qmakunbound_ = intern("makunbound");
     bool unbinding = val == Qunbound;
     notify_watchers(sym, unbinding ? Qnil : val,
-                    bind == 1 ? Qlet_ : bind == 2 ? Qunlet_ : unbinding ? Qmakunbound_ : Qset_, Qnil);
+                    bind == 1 ? Qlet_ : bind == 2 ? Qunlet_ : unbinding ? Qmakunbound_ : Qset_default_, Qnil);
   }
   switch (s->redirect) {
     case Redirect::Plain: s->val = val; return;
@@ -403,13 +413,26 @@ void specbind(Value sym, Value val) {
       specpdl.push_back({SpecBinding::LetLocal, s, find_symbol_value(sym), current_buffer_value()});
       set_internal_op(sym, val, 1, Qnil);
     } else {
-      specpdl.push_back({SpecBinding::LetDefault, s, default_value(sym)});
+      // `where' records the buffer for let_shadows_buffer_binding_p.
+      specpdl.push_back({SpecBinding::LetDefault, s, default_value(sym), current_buffer_value()});
       set_default_op(sym, val, 1);
     }
     return;
   }
   specpdl.push_back({SpecBinding::Let, s, find_symbol_value(sym)});
   set_internal_op(sym, val, 1, Qnil);
+}
+
+// eval.c let_shadows_buffer_binding_p: SYM is let-bound (its default value)
+// while the current buffer was current, so setq must not make it local.
+bool let_shadows_buffer_binding(Symbol* s) {
+  extern Value current_buffer_value();
+  Value buf = current_buffer_value();
+  for (size_t i = specpdl.size(); i-- > 0;) {
+    const SpecBinding& b = specpdl[i];
+    if (b.kind == SpecBinding::LetDefault && b.sym == s && b.where == buf) return true;
+  }
+  return false;
 }
 
 Value save_state(int which);              // editor/buffer.cpp

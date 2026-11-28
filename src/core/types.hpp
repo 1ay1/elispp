@@ -195,7 +195,7 @@ EL_TYPE(Array, "arrayp", stringp(v) || vectorp(v) || pvecp(v, PVec::BoolVector) 
 EL_END_TYPE
 
 EL_TYPE(Sequence, "sequencep", listp(v) || stringp(v) || vectorp(v) || pvecp(v, PVec::BoolVector) ||
-                                   pvecp(v, PVec::CharTable) || closurep(v) || recordp(v))
+                                   pvecp(v, PVec::CharTable))
 EL_END_TYPE
 
 EL_TYPE(Number, "numberp", numberp(v))
