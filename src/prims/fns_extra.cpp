@@ -1,4 +1,6 @@
 // prims/fns_extra.cpp — remaining fns.c / data.c / editfns.c / casefiddle.c primitives.
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
 #include <unistd.h>
 #include <cmath>
@@ -102,6 +104,36 @@ EL_INIT(init_fns_extra) {
     return Qnil;
   });
   DEFUN("car-less-than-car", (Value a, Value b) -> bool { return arith_cmp(car(a), car(b)) == -1; });
+  DEFUN("find-buffer", (Sym var, Value value) -> Value {
+    for (Value l = funcall_lisp(Q<"buffer-list">, {}); consp(l); l = XCDR(l))
+      if (funcall_lisp(Q<"buffer-local-value">, {var, XCAR(l)}) == value ||
+          equal(funcall_lisp(Q<"buffer-local-value">, {var, XCAR(l)}), value))
+        return XCAR(l);
+    return Qnil;
+  });
+  DEFUN("get-file-buffer", (Str file) -> Value {
+    Value f = funcall_lisp(Q<"expand-file-name">, {file});
+    for (Value l = funcall_lisp(Q<"buffer-list">, {}); consp(l); l = XCDR(l)) {
+      Value bf = funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, XCAR(l)});
+      if (stringp(bf) && equal(bf, f)) return XCAR(l);
+    }
+    return Qnil;
+  });
+  DEFUN("get-truename-buffer", (Str file) -> Value {
+    for (Value l = funcall_lisp(Q<"buffer-list">, {}); consp(l); l = XCDR(l)) {
+      Value bf = funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-truename">, XCAR(l)});
+      if (stringp(bf) && equal(bf, file)) return XCAR(l);
+    }
+    return Qnil;
+  });
+  DEFUN("lock-buffer", (Opt<Value> f) -> Value { return Qnil; });
+  DEFUN("unlock-buffer", () -> Value { return Qnil; });
+  DEFUN("set-buffer-auto-saved", () -> Value { current_buffer()->autosave_modiff = current_buffer()->modiff; return Qnil; });
+  DEFUN("set-buffer-local-toplevel-value", (Sym s, Value v, Opt<Value> buf) -> Value {
+    funcall_lisp(Q<"set">, {s, v});
+    return v;
+  });
+  DEFUN("describe-buffer-bindings", (Value buf, Opt<Value> prefix, Opt<Value> menus) -> Value { return Qnil; });
   DEFUN("bufferp", (Value b) -> bool { return pvecp(b, PVec::Buffer); });
   DEFUN("buffer-file-name", (Opt<Value> buf) -> Value {
     return funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, buf ? *buf : current_buffer_value()});
@@ -189,15 +221,66 @@ EL_INIT(init_fns_extra) {
     return Qnil;
   });
   DEFUN("translate-region-internal", (Value a, Value b, Value table) -> int64_t {
+    // Like editfns.c: TABLE maps a char to a char, a vector of chars
+    // (multi-char replacement), or an alist ((FROM-VECTOR . TO) ...) for
+    // multi-char sources. Returns the number of characters inserted.
     BufferObj* bo = current_buffer();
     int64_t s = position_arg(a), e = position_arg(b), n = 0;
-    for (int64_t p = s; p < e; ++p) {
+    if (s > e) std::swap(s, e);
+    int64_t saved_pt = bo->pt;
+    auto lookup = [&](int64_t c) -> Value {
+      if (stringp(table)) return c < xstring(table)->size ? make_fixnum(string_char_at(table, c)) : Qnil;
+      return aref_value(table, make_fixnum(c));
+    };
+    auto replace = [&](int64_t p, int64_t len, Value to) -> int64_t {
+      std::vector<int64_t> chars;
+      if (fixnump(to)) chars.push_back(xfixnum(to));
+      else if (vectorp(to)) for (uint64_t k = 0; k < xvector(to)->size; ++k) chars.push_back(xfixnum(xvector(to)->items()[k]));
+      else if (stringp(to)) chars = string_to_chars(to);
+      bo->pt = p;
+      funcall_lisp(Q<"delete-region">, {make_fixnum(p), make_fixnum(p + len)});
+      bo->pt = p;
+      funcall_lisp(Q<"insert">, {chars_to_string(chars)});
+      n += int64_t(chars.size());
+      return int64_t(chars.size());
+    };
+    for (int64_t p = s; p < e;) {
       int64_t c = int64_t(bo->text[size_t(p - 1)]);
-      Value t = Qnil;
-      if (stringp(table)) { if (c < xstring(table)->size) t = make_fixnum(string_char_at(table, c)); }
-      else t = aref_value(table, make_fixnum(c));
-      if (fixnump(t) && xfixnum(t) != c) { bo->text[size_t(p - 1)] = char32_t(xfixnum(t)); ++n; }
+      Value t = lookup(c);
+      if (fixnump(t)) {
+        if (xfixnum(t) != c) { bo->text[size_t(p - 1)] = char32_t(xfixnum(t)); ++n; ++bo->modiff; bo->chars_modiff = bo->modiff; }
+        ++p;
+        continue;
+      }
+      if (vectorp(t) || stringp(t)) {
+        int64_t len = replace(p, 1, t);
+        e += len - 1;
+        p += len;
+        continue;
+      }
+      if (consp(t)) {
+        bool done = false;
+        for (Value l = t; consp(l) && !done; l = XCDR(l)) {
+          Value ent = XCAR(l);
+          if (!consp(ent) || !vectorp(XCAR(ent))) continue;
+          Vector* from = xvector(XCAR(ent));
+          int64_t len = int64_t(from->size);
+          if (p + len > e) continue;
+          bool match = true;
+          for (int64_t k = 0; k < len && match; ++k)
+            match = fixnump(from->items()[k]) && int64_t(bo->text[size_t(p - 1 + k)]) == xfixnum(from->items()[k]);
+          if (!match) continue;
+          int64_t ins = replace(p, len, XCDR(ent));
+          e += ins - len;
+          p += ins;
+          done = true;
+        }
+        if (!done) ++p;
+        continue;
+      }
+      ++p;
     }
+    bo->pt = std::min(saved_pt, bo->zv);
     return n;
   });
   DEFUN("char-equal-placeholder", () -> Value { return Qnil; });
@@ -274,6 +357,21 @@ EL_INIT(init_fns_extra) {
   DEFUN("clear-this-command-keys", (Opt<Value> keep) -> Value { return Qnil; });
   DEFUN("command-modes", (Value cmd) -> Value { return get(cmd, Q<"command-modes">); });
   DEFUN("current-input-mode", () -> Value { return list({Qnil, Qnil, Qt, make_fixnum(7)}); });
+  DEFUN("text-quoting-style", () -> Value {
+    Value s = find_symbol_value(Q<"text-quoting-style">);
+    return nilp(s) || s == Qunbound ? Q<"curve"> : s;
+  });
+  DEFUN("file-accessible-directory-p", (Str f) -> bool {
+    extern std::string expand_file_name(std::string, std::string);
+    std::string p = expand_file_name(std::string(f->sv()), "");
+    struct stat sb;
+    return stat(p.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && access(p.c_str(), X_OK) == 0;
+  });
+  DEFUN("treesit-available-p", () -> bool { return false; });
+  DEFUN("internal-char-font", (Value pos, Opt<Value> c) -> Value { return Qnil; });
+  DEFUN("force-window-update", (Opt<Value> obj) -> Value { return Qnil; });
+  DEFUN("tty-display-pixel-height", (Opt<Value> t) -> int64_t { return 25; });
+  DEFUN("tty-display-pixel-width", (Opt<Value> t) -> int64_t { return 80; });
 }
 
 }  // namespace el

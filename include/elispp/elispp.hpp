@@ -82,6 +82,10 @@ struct Host {
   // Displays invalidate realized faces here instead of polling.
   virtual void face_changed(Value face, Value frame) {}
 
+  // The window tree or a window's buffer/geometry/margins changed on FRAME
+  // (split, delete, set-window-buffer, resize, configuration restore).
+  virtual void window_changed(Value frame) {}
+
   // Called once after the engine's primitives exist and before any Lisp
   // runs: register host primitives here (DEFUN, defvar_lisp, ...).
   virtual void install_primitives() {}

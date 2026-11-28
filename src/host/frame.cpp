@@ -2,6 +2,7 @@
 #include "host/frame.hpp"
 #include <cstdio>
 #include "elispp/elispp.hpp"
+#include "host/window.hpp"
 #include "prims/defun.hpp"
 
 namespace el {
@@ -35,6 +36,9 @@ Value batch_frame() {
                       p("height", make_fixnum(25)), p("name", make_string_auto("F1")),
                       p("font", make_string_auto("tty")), p("background-color", make_string_auto("unspecified-bg")),
                       p("foreground-color", make_string_auto("unspecified-fg")), p("minibuffer", Qt)});
+    // The initial terminal frame: 80x25 with a minibuffer window, like `emacs --batch'.
+    Value scratch = funcall_lisp(Q<"get-buffer-create">, {make_string_auto("*scratch*")});
+    init_frame_windows(the_batch_frame, 80, 25, scratch);
   }
   return the_batch_frame;
 }

@@ -301,6 +301,10 @@ EL_INIT(init_load) {
   defvar_lisp("process-environment", Qnil);
   defvar_lisp("exec-path", Qnil);
   defvar_lisp("shell-file-name", make_string_auto("/bin/sh"));
+  defvar_lisp("path-separator", make_string_auto(":"));
+  defvar_lisp("temporary-file-directory", make_string_auto(std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) + "/" : "/tmp/"));
+  defvar_lisp("initial-environment", Qnil);
+  defvar_lisp("report-emacs-bug-address", make_string_auto("bug-gnu-emacs@gnu.org"));
   defvar_lisp("kill-emacs-hook", Qnil);
   defvar_lisp("user-full-name", make_string_auto(""));
   defvar_lisp("user-login-name", make_string_auto(std::getenv("USER") ? std::getenv("USER") : "user"));

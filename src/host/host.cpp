@@ -59,6 +59,8 @@ void remove_observer(BufferObserver* o) { std::erase(observers, o); }
 
 namespace el {
 
+void host_window_changed(Value frame) { elispp::host().window_changed(frame); }
+
 using elispp::host;
 
 static double seconds_arg(Value v) {
@@ -132,10 +134,24 @@ EL_INIT(init_host) {
       if (nilp(e) || fixnump(e)) return e;
     }
   });
-  DEFUN("selected-window", () -> Value { return host().selected_window(); });
   DEFUN("terminal-name", (Opt<Value> t) -> Value { return make_string_auto("initial_terminal"); });
-  DEFUN("internal--before-save-selected-window", () -> Value { return host().selected_window(); });
-  DEFUN("internal--after-save-selected-window", (Value s) -> Value { return Qnil; });
+  DEFUN("internal--before-save-selected-window", () -> Value {
+    // (SELECTED-WINDOW . ((FRAME . FRAME-SELECTED-WINDOW)...)) like window.c.
+    Value alist = Qnil;
+    for (Value l = funcall_lisp(Q<"frame-list">, {}); consp(l); l = XCDR(l))
+      alist = cons(cons(XCAR(l), funcall_lisp(Q<"frame-selected-window">, {XCAR(l)})), alist);
+    return cons(funcall_lisp(Q<"selected-window">, {}), alist);
+  });
+  DEFUN("internal--after-save-selected-window", (Value state) -> Value {
+    for (Value l = cdr(state); consp(l); l = XCDR(l)) {
+      Value f = car(XCAR(l)), w = cdr(XCAR(l));
+      if (!nilp(funcall_lisp(Q<"frame-live-p">, {f})) && !nilp(funcall_lisp(Q<"window-live-p">, {w})))
+        funcall_lisp(Q<"set-frame-selected-window">, {f, w, Qt});
+    }
+    Value w = car(state);
+    if (!nilp(funcall_lisp(Q<"window-live-p">, {w}))) funcall_lisp(Q<"select-window">, {w, Qt});
+    return Qnil;
+  });
 }
 
 }  // namespace el

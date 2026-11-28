@@ -1,8 +1,12 @@
 // host/runtime.cpp — elispp::Runtime: engine lifecycle for embedders.
+#include <dirent.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <algorithm>
 #include <cstdio>
 #include "compiler/compiler.hpp"
 #include "editor/buffer.hpp"
+#include "host/frame.hpp"
 #include "elispp/elispp.hpp"
 #include "io/print.hpp"
 #include "io/reader.hpp"
@@ -54,13 +58,31 @@ static void init_engine(Runtime& rt, const Options& opt) {
   init_runtime();
   run_initializers();
   rt.host().install_primitives();
-  // load-path: extra dirs, then Emacs's lisp/ tree and its subdirectories.
+  {
+    // The initial terminal frame and its windows exist before any Lisp runs.
+    el::batch_frame();
+  }
+  // load-path: extra dirs, then Emacs's lisp/ tree and its subdirectories
+  // (every directory except obsolete/ and data dirs, like subdirs.el).
   Value lp = Qnil;
   for (auto it = opt.extra_load_path.rbegin(); it != opt.extra_load_path.rend(); ++it)
     lp = cons(make_string_auto(*it), lp);
-  for (const char* sub : {"", "/emacs-lisp", "/international", "/language", "/progmodes", "/textmodes",
-                          "/calendar", "/net", "/vc", "/eshell", "/org", "/use-package", "/term", "/image"})
-    lp = nconc_append(lp, make_string_auto(opt.lisp_dir + sub));
+  lp = nconc_append(lp, make_string_auto(opt.lisp_dir));
+  std::vector<std::string> subs;
+  if (DIR* d = opendir(opt.lisp_dir.c_str())) {
+    while (dirent* e = readdir(d)) {
+      std::string n = e->d_name;
+      if (n.empty() || n[0] == '.' || n == "obsolete" || n == "term" || n == "COPYING" || n == "README") continue;
+      struct stat sb;
+      if (stat((opt.lisp_dir + "/" + n).c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) subs.push_back(n);
+    }
+    closedir(d);
+  }
+  std::sort(subs.begin(), subs.end());
+  for (auto& s : subs) lp = nconc_append(lp, make_string_auto(opt.lisp_dir + "/" + s));
+  // cedet has nested package dirs.
+  for (const char* s : {"/cedet/semantic", "/cedet/ede", "/cedet/srecode"})
+    lp = nconc_append(lp, make_string_auto(opt.lisp_dir + s));
   set_default(Qload_path, lp);
   Value args = Qnil;
   for (auto it = opt.command_line_args.rbegin(); it != opt.command_line_args.rend(); ++it)

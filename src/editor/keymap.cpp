@@ -28,18 +28,30 @@ static Value get_keymap(Value m, bool error_if_not) {
   return Qnil;
 }
 
-// Convert KEY (string or vector) to a vector of events.
+// Convert KEY (string or vector) to a vector of events. Meta-modified
+// characters become ESC + char (meta-prefix-char), exactly as define-key
+// and lookup-key store them in Emacs.
 static std::vector<Value> key_events(Value key) {
-  std::vector<Value> ev;
+  std::vector<Value> raw;
   if (stringp(key)) {
     String* s = xstring(key);
     for (int64_t c : string_to_chars(key)) {
       if (!s->multibyte() && c >= 0x80) c = (c - 0x80) | 0x8000000;
-      ev.push_back(make_fixnum(c));
+      raw.push_back(make_fixnum(c));
     }
   } else if (vectorp(key)) {
-    for (uint64_t i = 0; i < xvector(key)->size; ++i) ev.push_back(xvector(key)->items()[i]);
+    for (uint64_t i = 0; i < xvector(key)->size; ++i) raw.push_back(xvector(key)->items()[i]);
   } else wrong_type(Qarrayp, key);
+  Value mpc = find_symbol_value(Q<"meta-prefix-char">);
+  std::vector<Value> ev;
+  for (Value e : raw) {
+    if (fixnump(e) && (xfixnum(e) & 0x8000000) && fixnump(mpc) && xfixnum(mpc) >= 0) {
+      ev.push_back(mpc);
+      ev.push_back(make_fixnum(xfixnum(e) & ~int64_t(0x8000000)));
+    } else {
+      ev.push_back(e);
+    }
+  }
   return ev;
 }
 
@@ -49,17 +61,20 @@ static Value keymap_parent(Value map) {
   return Qnil;
 }
 
-// Look up a single event in MAP (one level, with inheritance).
-static Value access_keymap(Value map, Value ev, bool noinherit) {
+// Look up a single event in MAP (one level, with inheritance). Default
+// bindings (t . DEF) only count when T_OK (lookup-key's ACCEPT-DEFAULT).
+static Value access_keymap(Value map, Value ev, bool noinherit, bool t_ok = false) {
+  Value dflt = Qunbound;
   for (Value l = XCDR(map); consp(l); l = XCDR(l)) {
     Value b = XCAR(l);
     if (b == Q<"keymap">) {
-      if (noinherit) return Qunbound;
-      return access_keymap(l, ev, false);
+      if (noinherit) return dflt;
+      Value r = access_keymap(l, ev, false, t_ok);
+      return r == Qunbound ? dflt : r;
     }
     if (consp(b)) {
       if (XCAR(b) == ev || (fixnump(ev) && eql(XCAR(b), ev))) return XCDR(b);
-      if (XCAR(b) == Qt) return XCDR(b);
+      if (t_ok && XCAR(b) == Qt && dflt == Qunbound) dflt = XCDR(b);
     } else if (pvecp(b, PVec::CharTable) && fixnump(ev) && xfixnum(ev) >= 0 && xfixnum(ev) <= 0x3FFFFF) {
       Value v = aref_value(b, ev);
       if (!nilp(v)) return v;
@@ -68,7 +83,7 @@ static Value access_keymap(Value map, Value ev, bool noinherit) {
       if (!nilp(v)) return v;
     }
   }
-  return Qunbound;
+  return dflt;
 }
 
 // Strip menu-item wrappers: (STRING . DEF), (menu-item NAME DEF ...).
@@ -113,7 +128,7 @@ static Value lookup_key(Value map, Value key, bool accept_default) {
   Value cur = map;
   for (size_t i = 0; i < ev.size(); ++i) {
     Value e = ev[i];
-    Value d = access_keymap(cur, e, false);
+    Value d = access_keymap(cur, e, false, accept_default);
     if (d == Qunbound) d = Qnil;
     d = get_keyelt(d);
     if (i + 1 == ev.size()) return d;
@@ -135,7 +150,15 @@ static Value define_key(Value map, Value key, Value def, bool remove) {
     d = get_keyelt(d);
     Value km = get_keymap(d, false);
     if (nilp(km)) {
-      if (!nilp(d)) error("Key sequence %s starts with non-prefix key", "?");
+      if (!nilp(d)) {
+        Value prefix = make_vector(int64_t(i + 1), Qnil);
+        for (size_t k = 0; k <= i; ++k) xvector(prefix)->items()[k] = ev[k];
+        Value full = make_vector(int64_t(ev.size()), Qnil);
+        for (size_t k = 0; k < ev.size(); ++k) xvector(full)->items()[k] = ev[k];
+        Value d1 = funcall_lisp(Q<"key-description">, {full});
+        Value d2 = funcall_lisp(Q<"key-description">, {prefix});
+        xsignal1(Qerror, funcall_lisp(Q<"format-message">, {make_string_auto("Key sequence %s starts with non-prefix key %s"), d1, d2}));
+      }
       km = list1(Q<"keymap">);
       store_in_keymap(cur, ev[i], km, false);
     }

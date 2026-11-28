@@ -177,14 +177,6 @@ EL_INIT(init_chartab) {
     return Qnil;
   });
   DEFUN("optimize-char-table", (CT ct, Opt<Value> test) -> Value { return Qnil; });
-  DEFUN("unicode-property-table-internal", (Value p) -> Value { return Qnil; });
-  DEFUN("get-unicode-property-internal", (Value table, Value c) -> Value {
-    return char_table_p(table) ? xchartab(table)->get(as<Character>(c).get()) : Qnil;
-  });
-  DEFUN("put-unicode-property-internal", (Value table, Value c, Value v) -> Value {
-    if (char_table_p(table)) xchartab(table)->set(as<Character>(c).get(), v);
-    return Qnil;
-  });
 }
 
 }  // namespace el
