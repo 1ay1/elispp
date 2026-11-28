@@ -65,6 +65,8 @@ void mark_runtime_roots(Tracer& t) {
   for (LispThrow* s = throw_head; s; s = s->prev) { t.mark(s->tag); t.mark(s->value); }
   for (BtFrame* b = bt_base; b < bt_top; ++b) t.mark(b->fn);
   t.mark(Vtoplevel_specials);
+  extern Value uncaught_backtrace;
+  t.mark(uncaught_backtrace);
 }
 
 // ---------------------------------------------------------------- signals
@@ -81,6 +83,21 @@ bool error_matches(Value conditions, Value spec) {
 }
 
 static bool in_handler_bind = false;
+
+// Batch mode: an error no condition-case will catch reaches top level, where
+// Emacs prints a backtrace. Capture it now, while the frames still exist.
+Value uncaught_backtrace = Qnil;
+static void capture_uncaught_backtrace() {
+  static bool busy = false;
+  if (busy || nilp(find_symbol_value(Qnoninteractive))) return;
+  Value flag = find_symbol_value(Q<"backtrace-on-error-noninteractive">);
+  if (nilp(flag) || flag == Qunbound || nilp(xsymbol(Q<"debug-early-backtrace">)->function)) return;
+  busy = true;
+  try {
+    uncaught_backtrace = funcall_lisp(Q<"eval">, {list2(Q<"with-output-to-string">, list1(Q<"debug-early-backtrace">)), Qt});
+  } catch (...) {}
+  busy = false;
+}
 
 void xsignal(Value sym, Value data) {
   // Emacs allows (signal ERROR-OBJECT nil) meaning (car . cdr).
@@ -140,6 +157,7 @@ void xsignal(Value sym, Value data) {
   LispSignal s(sym, data);
   s.obj = obj;
   s.target = target;
+  if (target == size_t(-1)) capture_uncaught_backtrace();
   throw s;
 }
 void xsignal0(Value s) { xsignal(s, Qnil); }

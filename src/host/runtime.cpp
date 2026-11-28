@@ -13,6 +13,7 @@
 #include "prims/defun.hpp"
 
 namespace el {
+extern Value uncaught_backtrace;
 void flush_output();
 Value error_message_string(Value err);
 Value nconc_append(Value list, Value x);
@@ -117,6 +118,13 @@ void* lisp_thread(void* p) {
     ctx->rc = (*ctx->body)();
   } catch (const LispSignal& e) {
     flush_output();
+    if (stringp(uncaught_backtrace)) {
+      std::string ev;
+      print_object(ev, e.data, true);
+      fprintf(stderr, "\nError: %s %s\n%.*s", std::string(symbol_name(e.sym)).c_str(),
+              ev.c_str(),
+              int(xstring(uncaught_backtrace)->nbytes()), reinterpret_cast<char*>(xstring(uncaught_backtrace)->data));
+    }
     Value msg = error_message_string(cons(e.sym, e.data));
     fprintf(stderr, "%.*s\n", int(xstring(msg)->nbytes()), reinterpret_cast<char*>(xstring(msg)->data));
     ctx->rc = 255;
