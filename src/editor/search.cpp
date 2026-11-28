@@ -200,12 +200,19 @@ static Value replace_match(Value newtext, Value fixedcase, Value literal, Value 
   funcall_lisp(Q<"goto-char">, {make_fixnum(a)});
   funcall_lisp(Q<"delete-region">, {make_fixnum(a), make_fixnum(e)});
   funcall_lisp(Q<"insert">, {rep});
-  // Adjust match data like Emacs: positions after the replaced region shift.
-  for (size_t k = 0; k < match_regs.size(); ++k) {
-    if (match_regs[k] < 0) continue;
-    if (k == i + 1) match_regs[k] = a + xstring(rep)->size;
-    else if (match_regs[k] >= e) match_regs[k] += delta;
+  // Adjust match data like Emacs's update_search_regs.
+  int64_t newend = a + xstring(rep)->size;
+  for (size_t k = 0; k + 1 < match_regs.size(); k += 2) {
+    int64_t& s = match_regs[k];
+    int64_t& en = match_regs[k + 1];
+    if (s < 0) continue;
+    if (s <= a) ;
+    else if (s >= e) s += delta;
+    else s = a;
+    if (en >= e) en += delta;
+    else if (en > a) en = a;
   }
+  (void)newend;
   b->pt = a + xstring(rep)->size;
   return Qnil;
 }

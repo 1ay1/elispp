@@ -5,6 +5,7 @@
 // wide chars per char-width-table. Display properties that replace text are
 // the display engine's business; a host may override current-column later.
 #include "editor/buffer.hpp"
+#include "editor/textprop.hpp"
 #include "prims/defun.hpp"
 
 namespace el {
@@ -28,11 +29,44 @@ static int64_t line_start(BufferObj* b, int64_t pos) {
   return pos;
 }
 
+// TEXT_PROP_MEANS_INVISIBLE: 0 visible, 1 invisible, 2 invisible w/ ellipsis.
+static int invisible_value(Value prop) {
+  if (nilp(prop)) return 0;
+  Value spec = find_symbol_value(Q<"buffer-invisibility-spec">);
+  if (spec == Qt) return 1;
+  for (Value l = spec; consp(l); l = cdr(l)) {
+    Value e = car(l);
+    if (e == prop) return 1;
+    if (consp(e) && car(e) == prop) return nilp(cdr(e)) ? 1 : 2;
+    if (consp(prop))
+      for (Value q = prop; consp(q); q = cdr(q)) {
+        if (e == car(q)) return 1;
+        if (consp(e) && car(e) == car(q)) return nilp(cdr(e)) ? 1 : 2;
+      }
+  }
+  return 0;
+}
+
+// If POS starts invisible text, return the end of that run (capped at END).
+static int64_t skip_invisible(int64_t pos, int64_t end) {
+  Value prop = funcall_lisp(Q<"get-char-property">, {make_fixnum(pos), Q<"invisible">});
+  if (!invisible_value(prop)) return pos;
+  Value n = funcall_lisp(Q<"next-single-char-property-change">, {make_fixnum(pos), Q<"invisible">, Qnil, make_fixnum(end)});
+  return fixnump(n) ? std::min(xfixnum(n), end) : end;
+}
+
+static bool has_props(BufferObj* b) { return !buffer_props(b).empty() || !b->overlays.empty(); }
+
 static int64_t column_at(BufferObj* b, int64_t pos) {
   int64_t tw = tab_width();
   bool ctl = !nilp(find_symbol_value(Q<"ctl-arrow">));
+  bool props = has_props(b);
   int64_t col = 0;
-  for (int64_t p = line_start(b, pos); p < pos; ++p) col = advance(col, int64_t(b->text[size_t(p - 1)]), tw, ctl);
+  for (int64_t p = line_start(b, pos); p < pos;) {
+    if (props) { int64_t q = skip_invisible(p, pos); if (q != p) { p = q; continue; } }
+    col = advance(col, int64_t(b->text[size_t(p - 1)]), tw, ctl);
+    ++p;
+  }
   return col;
 }
 
@@ -79,8 +113,10 @@ EL_INIT(init_indent) {
     BufferObj* b = current_buffer();
     int64_t tw = tab_width();
     bool ctl = !nilp(find_symbol_value(Q<"ctl-arrow">));
+    bool props = has_props(b);
     int64_t p = line_start(b, b->pt), col = 0, prev_col = 0;
     while (p < b->zv && col < column.get()) {
+      if (props) { int64_t q = skip_invisible(p, b->zv); if (q != p) { p = q; continue; } }
       char32_t c = b->text[size_t(p - 1)];
       if (c == U'\n') break;
       prev_col = col;
@@ -90,9 +126,12 @@ EL_INIT(init_indent) {
     b->pt = p;
     if (col > column.get() && force && *force == Qt && p > b->begv && b->text[size_t(p - 2)] == U'\t') {
       // Split the tab: replace it with spaces so point lands on COLUMN exactly.
-      funcall_lisp(Q<"delete-char">, {make_fixnum(-1)});
-      insert_spaces_to(prev_col, col);
-      b->pt = b->pt - (col - column.get());
+      b->pt = p - 1;
+      funcall_lisp(Q<"insert-char">, {make_fixnum(' '), make_fixnum(column.get() - prev_col), Qt});
+      funcall_lisp(Q<"delete-region">, {make_fixnum(b->pt), make_fixnum(b->pt + 1)});
+      int64_t goal_pt = b->pt;
+      insert_spaces_to(column.get(), col);
+      b->pt = goal_pt;
       return column.get();
     }
     if (col < column.get() && force && *force == Qt) {
@@ -100,6 +139,13 @@ EL_INIT(init_indent) {
       return column.get();
     }
     return col;
+  });
+  DEFUN("invisible-p", (Value pos_or_prop) -> Value {
+    Value prop = pos_or_prop;
+    if (!symbolp(pos_or_prop) && !consp(pos_or_prop))
+      prop = funcall_lisp(Q<"get-char-property">, {pos_or_prop, Q<"invisible">});
+    int v = invisible_value(prop);
+    return v == 0 ? Qnil : v == 1 ? Qt : make_fixnum(2);
   });
   DEFUN("line-number-display-width", (Opt<Value> pixelwise) -> int64_t { return 0; });
   DEFUN("vertical-motion", (Value lines, Opt<Value> window, Opt<Value> cur_col) -> int64_t {
