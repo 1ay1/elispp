@@ -13,7 +13,18 @@ ELISPP=${ELISPP:-$root/build/elispp}
 case $ELISPP in /*) ;; *) ELISPP=$root/$ELISPP ;; esac
 ERT_TESTS=${ERT_TESTS:-$HOME/Projects/neomacs/test}
 out=${ERT_OUT:-/tmp/elispp-ert}
-jobs=$(nproc); secs=60
+jobs=$(( $(nproc) / 2 )); secs=60
+# Run in our own process group so cleanup can never hit the caller; the
+# outer copy forwards TERM/INT (e.g. from `timeout`) to the whole group.
+if [ -z "$ERT_SUITE_SESSION" ]; then
+  ERT_SUITE_SESSION=1 setsid "$root/tools/ert-suite.sh" "$@" &
+  inner=$!
+  trap 'kill -TERM -$inner 2>/dev/null; wait $inner; exit 143' TERM INT
+  wait $inner
+  exit $?
+fi
+# Never leave emacs/elispp children behind when interrupted or timed out.
+trap 'trap - TERM INT; kill 0 2>/dev/null; exit 143' TERM INT
 while [ $# -gt 0 ]; do
   case $1 in
     -j) jobs=$2; shift 2 ;;
@@ -27,9 +38,9 @@ mkdir -p "$out"
 run_one() {   # $1 = test file (absolute)
   f=$1; name=$(basename "$f" .el); d=$(dirname "$f")
   # ert-x/resources resolve relative to the test file; test/lisp holds helpers.
-  ( cd "$d" && timeout "$secs" emacs -Q --batch -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
+  ( cd "$d" && timeout --foreground -k 5 "$secs" emacs -Q --batch -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
       -f ert-run-tests-batch-and-exit >"$out/$name.emacs" 2>&1 ) </dev/null
-  ( cd "$d" && timeout "$secs" "$ELISPP" --bootstrap -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
+  ( cd "$d" && timeout --foreground -k 5 "$secs" "$ELISPP" --bootstrap -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
       -f ert-run-tests-batch-and-exit >"$out/$name.elispp" 2>&1 ); rc=$?
   # "   passed  3/61  some-test (0.0001 sec)" -> some-test
   grep -aE '^ +passed +[0-9]+/[0-9]+ ' "$out/$name.emacs" | awk '{print $3}' | sort -u >"$out/$name.ep"
