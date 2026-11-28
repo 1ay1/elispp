@@ -86,7 +86,7 @@ void xsignal(Value sym, Value data) {
   if (trace_sym && symbolp(sym) && symbol_name(sym) == trace_sym) {
     extern Value function_owner(Value);
     extern Value prin1_to_string(Value, bool);
-    fprintf(stderr, "[signal %s]\n", trace_sym);
+    fprintf(stderr, "[signal %s] %s\n", trace_sym, std::string(xstring(prin1_to_string(data, false))->sv()).substr(0, 200).c_str());
     size_t n = backtrace_depth();
     for (size_t i = n > 25 ? n - 25 : 0; i < n; ++i) {
       Value o = function_owner(bt_base[i].fn);

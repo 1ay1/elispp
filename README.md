@@ -139,18 +139,30 @@ job.
 
 ## Status
 
-* **Passes:** `tests/lisp/core.el`, 301/301 forms byte-identical to GNU
-  Emacs. That covers the reader, the printer (floats, cycles, `print-circle`,
-  escapes), bignums, closures, dynamic and lexical binding, the error
-  hierarchy, `handler-bind`, hash tables and buffers.
-* **Boots:** `byte-run.el`, `backquote.el` and `subr.el` load completely,
-  then `pcase` and `macroexp`. `tests/lisp/subr.el` passes 117/122; the rest
-  need `loaddefs` (`gv`/`setf`, `subr-x`).
+* **Boots all of GNU Emacs's preloaded Lisp.** Every file in `loadup.el`
+  loads with zero failures in about 0.36 s from `.el` sources:
+  `subr`, `simple`, `files`, `cl-generic`, `seq`, `nadvice`, `minibuffer`,
+  `faces`, `font-lock`, `elisp-mode` and more. So `cl-defstruct`,
+  `cl-defmethod`, `cl-loop`, `pcase`, `seq`, `setf`, advice and major modes all work.
+* **Differential suites, byte-identical to `emacs -Q --batch`:**
+
+  | suite | forms | covers |
+  |-------|------:|--------|
+  | core | 301 | reader, printer, bignums, closures, binding, errors, buffers |
+  | subr | 121 | subr.el-level macros, setf/gv, regexps, string library |
+  | textprop | 41 | interval splitting, stickiness, overlays, navigation |
+  | insdel | 16 | undo records, change hooks, read-only, modification ticks |
+  | syntax | 22 | scan-sexps/lists, comments, syntax-ppss, indentation, modes |
+
+* **Data from the real Emacs.** `tools/gen-*.el` dump GNU Emacs's C-level
+  variable defaults, case/width/syntax tables and the list of C primitives.
+  They are embedded with `#embed`, so the standard tables are identical to
+  Emacs's, and the missing-primitive list is computed by set difference
+  rather than guessed.
 * **Next:**
-  * the rest of loadup's C primitives (charsets/coding systems, text
-    properties and overlays, `format-spec` corners, file attributes,
-    processes)
   * the `.elc` bytecode → node-IR translator (`compiler/bytecode.cpp`)
-  * syntax tables in the regex engine
+  * windows (with Host hooks)
+  * processes and timers
+  * syntax-aware regex classes
   * weak hash tables
-  * a register-based JIT tier for hot functions
+  * a JIT tier

@@ -441,6 +441,16 @@ struct Compiler {
       node->iform = K(c, iform);
       node->docform = docform;
       node->lexical = c->lexical;
+      // Like Emacs's interpreter env: (SPECIAL... t). Locally special vars
+      // ((defvar x) earlier in the file/scope) stay dynamic in the body.
+      Value env = list1(Qt);
+      if (c->lexical) {
+        for (Value l = Vtoplevel_specials; consp(l); l = XCDR(l)) env = cons(XCAR(l), env);
+        for (Ctx* x = c; x; x = x->parent)
+          for (const Bind& b : x->binds)
+            if (!b.root) env = cons(b.sym, env);
+      }
+      node->env = K(c, env);
       return node;
     }
 
@@ -474,6 +484,7 @@ struct Compiler {
     node->iform = K(c, iform);
     node->docform = docform;
     node->lexical = c->lexical;
+    node->env = Qnil;
     return node;
   }
 

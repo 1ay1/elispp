@@ -353,6 +353,7 @@ struct NMakeClosure : Node {
   Value arglist, body, doc, iform;
   Node* docform;
   bool lexical;
+  Value env;   // lazy closures: interpreter env (SPECIALS... t)
   NODE_EV(NMakeClosure)
     Value doc = n->docform ? EV(n->docform, f) : n->doc;
     int64_t nslots = !nilp(n->iform) ? 6 : !nilp(doc) ? 5 : 3;
@@ -361,7 +362,7 @@ struct NMakeClosure : Node {
     Value* s = c->slots();
     s[0] = n->arglist;
     s[1] = n->body;
-    s[2] = !n->lexical ? Qnil : nilp(n->code) ? list1(Qt) : Qunbound;
+    s[2] = !n->lexical ? Qnil : nilp(n->code) ? n->env : Qunbound;
     if (nslots > 3) s[4] = doc;
     if (nslots > 5) {
       Value spec = XCDR(n->iform);

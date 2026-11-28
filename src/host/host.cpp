@@ -101,6 +101,9 @@ EL_INIT(init_host) {
     return Qt;
   });
   DEFUN("force-mode-line-update", (Opt<Value> all) -> Value { return Qnil; });
+  // Variable watcher Emacs attaches to display-affecting buffer-locals
+  // (frame.el). The host learns about it through redisplay.
+  DEFUN("set-buffer-redisplay", (Value sym, Value newval, Value op, Value where) -> Value { return Qnil; });
   DEFUN("input-pending-p", (Opt<Value> check_timers) -> bool { return host().input_pending(); });
   DEFUN("sleep-for", (Value secs, Opt<Value> ms) -> Value {
     double s = seconds_arg(secs) + (ms ? seconds_arg(*ms) / 1000.0 : 0);
