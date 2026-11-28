@@ -548,6 +548,11 @@ EL_INIT(init_strings) {
   });
   DEFUN("string-distance", (Str a, Str b, Opt<Value> bytecomp) -> int64_t {
     std::vector<int64_t> x = string_to_chars(a.value()), y = string_to_chars(b.value());
+    if (bytecomp && !nilp(*bytecomp)) {
+      x.clear(); y.clear();
+      for (int64_t i = 0; i < a->nbytes(); ++i) x.push_back((unsigned char)a->data[i]);
+      for (int64_t i = 0; i < b->nbytes(); ++i) y.push_back((unsigned char)b->data[i]);
+    }
     std::vector<int64_t> prev(y.size() + 1), cur(y.size() + 1);
     for (size_t j = 0; j <= y.size(); ++j) prev[j] = int64_t(j);
     for (size_t i = 1; i <= x.size(); ++i) {

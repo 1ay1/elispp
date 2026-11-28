@@ -297,6 +297,12 @@ static Value encode_chars(Value s, Coding& c, Value* used) {
 
 // ------------------------------------------------------------ hashing / base64
 static std::string object_bytes(Value object, Value start, Value end) {
+  if (object == Q<"iv-auto">) {
+    std::string out;
+    int64_t n = fixnump(start) ? xfixnum(start) : 0;
+    for (int64_t i = 0; i < n; ++i) out.push_back(char(std::rand() & 0xFF));
+    return out;
+  }
   if (stringp(object)) {
     Value s = object;
     if (!nilp(start) || !nilp(end)) s = Fsubstring(object, start, end);

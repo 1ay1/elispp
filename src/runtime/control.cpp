@@ -305,7 +305,12 @@ EL_INIT_PRIO(init_control, 20) {
                          "inline", "interactive", "let", "let*", "or", "prog1", "progn", "quote",
                          "save-current-buffer", "save-excursion", "save-restriction", "setq", "unwind-protect",
                          "while"})
-    register_subr(sf, special_form_trampoline, 0, UNEVALLED);
+    register_subr(sf, special_form_trampoline,
+                  std::string_view(sf) == "if" || std::string_view(sf) == "condition-case" || std::string_view(sf) == "defconst" ? 2
+                  : std::string_view(sf) == "let" || std::string_view(sf) == "let*" || std::string_view(sf) == "quote" ||
+                    std::string_view(sf) == "function" || std::string_view(sf) == "while" || std::string_view(sf) == "prog1" ||
+                    std::string_view(sf) == "unwind-protect" || std::string_view(sf) == "catch" || std::string_view(sf) == "defvar" ? 1 : 0,
+                  UNEVALLED);
 
   defvar_int("max-lisp-eval-depth", &max_lisp_eval_depth);
   defvar_lisp("max-specpdl-size", make_fixnum(2500));

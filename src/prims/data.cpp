@@ -208,6 +208,7 @@ uint64_t sxhash_equal(Value v, int depth) {
         return h;
       }
       if (x->type == PVec::Marker) return 77;
+      if (x->type == PVec::CharTable || x->type == PVec::SubCharTable) return 91;
       return sxhash_eq(v);
     }
     default: return sxhash_eq(v);
