@@ -132,9 +132,22 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   modify_end(b, at, at + n, 0);
 }
 
+// insdel.c copy_text: inserting a unibyte string into a multibyte buffer
+// turns bytes >= 0x80 into raw-byte chars; a multibyte string into a
+// unibyte buffer keeps only the low byte of each char.
+std::vector<int64_t> chars_for_buffer(BufferObj* b, Value s) {
+  std::vector<int64_t> cs = string_to_chars(s);
+  if (b->multibyte && !xstring(s)->multibyte()) {
+    for (int64_t& c : cs) if (c >= 0x80) c += 0x3FFF00;
+  } else if (!b->multibyte && xstring(s)->multibyte()) {
+    for (int64_t& c : cs) c = c >= 0x3FFF80 ? c - 0x3FFF00 : c & 0xff;
+  }
+  return cs;
+}
+
 // Insert a Lisp string (with its text properties) at point.
 static void insert_string(BufferObj* b, Value s, bool before_markers, bool inherit) {
-  insert_chars(b, string_to_chars(s), before_markers, inherit, s);
+  insert_chars(b, chars_for_buffer(b, s), before_markers, inherit, s);
 }
 
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {
@@ -219,14 +232,14 @@ void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
     savept = b->pt;
     b->pt = m->pos;
     Value s = make_string(text, multibyte);
-    insert_chars(b, string_to_chars(s));
+    insert_chars(b, chars_for_buffer(b, s));
     m->pos = b->pt;
     b->pt = savept;
     return;
   }
   b = native_of<BufferObj>(dest);
   Value s = make_string(text, multibyte);
-  insert_chars(b, string_to_chars(s));
+  insert_chars(b, chars_for_buffer(b, s));
   current_buffer_v = saved;
 }
 

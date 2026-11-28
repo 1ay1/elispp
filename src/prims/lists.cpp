@@ -151,6 +151,14 @@ static int value_cmp(Value a, Value b, int depth) {
   if (depth < 0) error("Maximum depth exceeded in comparison");
 tail:
   if (a == b) return 0;
+  {
+    // fns.c value_cmp: symbols with position compare by their bare symbol.
+    extern bool symbol_with_pos_p(Value);
+    extern Value symbol_with_pos_sym(Value);
+    if (symbol_with_pos_p(a)) a = symbol_with_pos_sym(a);
+    if (symbol_with_pos_p(b)) b = symbol_with_pos_sym(b);
+    if (a == b) return 0;
+  }
   if (numberp(a) && numberp(b)) {
     int c = arith_cmp(a, b);
     return c == 2 ? 0 : c;  // NaN: unordered
