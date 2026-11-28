@@ -659,7 +659,29 @@ EL_INIT(init_lists) {
   DEFUN("lax-plist-put", (Value pl, Value prop, Value v) -> Value { return plist_put(pl, prop, v, Qequal); });
   DEFUN("equal-including-properties", (Value a, Value b) -> bool {
     if (!equal(a, b)) return false;
-    if (stringp(a) && stringp(b)) return equal(xstring(a)->plist, xstring(b)->plist);
+    if (stringp(a) && stringp(b)) {
+      Value pa = xstring(a)->plist, pb = xstring(b)->plist;
+      if (nilp(pa) && nilp(pb)) return true;
+      // Compare per character, ignoring run boundaries (compare_string_intervals).
+      auto at = [](Value fl, int64_t pos) -> Value {
+        for (Value l = fl; consp(l); l = XCDR(XCDR(XCDR(l))))
+          if (xfixnum(XCAR(l)) <= pos && pos < xfixnum(XCAR(XCDR(l)))) return XCAR(XCDR(XCDR(l)));
+        return Qnil;
+      };
+      auto sub = [](Value x, Value y) {
+        for (Value l = x; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+          Value m = y;
+          while (consp(m) && consp(XCDR(m)) && !(XCAR(m) == XCAR(l))) m = XCDR(XCDR(m));
+          if (!consp(m) || !consp(XCDR(m)) || !equal(XCAR(XCDR(m)), XCAR(XCDR(l)))) return false;
+        }
+        return true;
+      };
+      for (int64_t i = 0; i < xstring(a)->size; ++i) {
+        Value x = at(pa, i), y = at(pb, i);
+        if (!sub(x, y) || !sub(y, x)) return false;
+      }
+      return true;
+    }
     return true;
   });
   DEFUN("featurep", (Sym f, Opt<Value> sub) -> bool {

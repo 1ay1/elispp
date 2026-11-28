@@ -451,6 +451,8 @@ EL_INIT(init_fileio) {
     }
     funcall_lisp(Q<"goto-char">, {pt});
     if (visit) {
+      // Emacs: a visiting insert leaves no undo history.
+      if (!(find_symbol_value(Q<"buffer-undo-list">) == Qt)) funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, Qnil});
       funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
       funcall_lisp(Q<"set-visited-file-modtime">, {});
       funcall_lisp(Q<"set-buffer-modified-p">, {Qnil});

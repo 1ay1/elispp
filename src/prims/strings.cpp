@@ -1,4 +1,5 @@
 // strings.cpp — string primitives and `format`.
+#include "gc/heap.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -232,6 +233,17 @@ Value Fformat(Value* args, int64_t n, bool message) {
   bool mb = fs->multibyte();
   int64_t argi = 1;
   int64_t out_chars = 0;
+  // Text-property bookkeeping (Emacs's info[] in styled_format): output
+  // char positions for format-string positions, and argument string spans.
+  bool fmt_props = !nilp(fs->plist);
+  bool want_props = fmt_props;
+  std::vector<int64_t> pos_start, pos_end;
+  std::vector<std::pair<int64_t, Value>> arg_spans;
+  auto mark = [&](size_t from, size_t to, int64_t s, int64_t e) {
+    if (!fmt_props) return;
+    if (pos_start.size() < to + 1) { pos_start.resize(to + 1, -1); pos_end.resize(to + 1, -1); }
+    for (size_t k = from; k <= to; ++k) { pos_start[k] = s; pos_end[k] = e; }
+  };
   auto emit_str = [&](Value s) {
     if (xstring(s)->multibyte() && !mb) {
       // Convert existing output to multibyte (it is ASCII or raw bytes).
@@ -248,6 +260,10 @@ Value Fformat(Value* args, int64_t n, bool message) {
     out_chars += xstring(s)->size;
   };
   for (size_t i = 0; i < fc.size(); ++i) {
+    size_t spec_begin = i;
+    int64_t chars_before = out_chars;
+    struct Mark { decltype(mark)& m; size_t& i; size_t b; int64_t& oc; int64_t cb;
+      ~Mark() { m(b, i, cb, oc); } } mk{mark, i, spec_begin, out_chars, chars_before};
     int64_t c = fc[i];
     if (message && (c == '`' || c == '\'')) {
       // text-quoting-style `curve' (the default): ` → ‘ and ' → ’
@@ -308,6 +324,7 @@ Value Fformat(Value* args, int64_t n, bool message) {
         if (prec >= 0 && prec < xstring(s)->size) s = Fsubstring(s, make_fixnum(0), make_fixnum(prec));
         int64_t w = xstring(s)->size;
         if (width > w && !minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
+        if (!nilp(xstring(s)->plist)) { want_props = true; arg_spans.push_back({out_chars, s}); }
         emit_str(s);
         if (width > w && minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
         continue;
@@ -380,7 +397,23 @@ Value Fformat(Value* args, int64_t n, bool message) {
     out_chars += int64_t(out.size()) - before;
   }
   (void)message;
-  return make_string(out, mb);
+  Value result = make_string(out, mb);
+  if (!want_props) return result;
+  GcRoot keep(result);
+  mark(fc.size(), fc.size(), out_chars, out_chars);
+  auto add = [&](int64_t s, int64_t e, Value plist) {
+    if (s < e && !nilp(plist))
+      funcall_lisp(Q<"add-text-properties">, {make_fixnum(s), make_fixnum(e), plist, result});
+  };
+  for (Value l = fs->plist; consp(l); l = XCDR(XCDR(XCDR(l)))) {
+    int64_t s = xfixnum(XCAR(l)), e = xfixnum(XCAR(XCDR(l)));
+    if (s < 0 || e > int64_t(fc.size()) || s >= e) continue;
+    add(pos_start[size_t(s)], pos_end[size_t(e - 1)], XCAR(XCDR(XCDR(l))));
+  }
+  for (auto& [off, s] : arg_spans)
+    for (Value l = xstring(s)->plist; consp(l); l = XCDR(XCDR(XCDR(l))))
+      add(off + xfixnum(XCAR(l)), off + xfixnum(XCAR(XCDR(l))), XCAR(XCDR(XCDR(l))));
+  return result;
 }
 
 // ---------------------------------------------------------------- primitives
