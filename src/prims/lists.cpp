@@ -352,7 +352,8 @@ EL_INIT(init_lists) {
       Value seq = seq_to_list(r[i]);
       GcVec xs;
       Value l = seq;
-      for (; consp(l); l = XCDR(l)) xs.push_back(XCAR(l));
+      TailCheck tc(seq);
+      for (; consp(l); l = XCDR(l)) { xs.push_back(XCAR(l)); tc.step(XCDR(l)); }
       if (!listp(seq)) wrong_type(Qsequencep, r[i]);
       if (!nilp(l)) wrong_type(Qlistp, l);
       for (size_t k = xs.size(); k-- > 0;) result = cons(xs[k], result);
@@ -599,7 +600,8 @@ EL_INIT(init_lists) {
     for (Value s : r) {
       if (consp(s)) {
         Value l = s;
-        for (; consp(l); l = XCDR(l)) xs.push_back(XCAR(l));
+        TailCheck tc(s);
+        for (; consp(l); l = XCDR(l)) { xs.push_back(XCAR(l)); tc.step(XCDR(l)); }
         if (!nilp(l)) wrong_type(Qlistp, l);
       } else for_each_elt(s, [&](Value x) { xs.push_back(x); });
     }

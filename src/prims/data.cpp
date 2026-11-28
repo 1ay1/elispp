@@ -216,19 +216,32 @@ uint64_t sxhash_equal(Value v, int depth) {
 
 // ---------------------------------------------------------------- list helpers
 Value nthcdr_value(Value n, Value list) {
+  bool big = false;
   if (!fixnump(n)) {
-    if (bignump(n)) {
-      if (mpz_sgn(xbignum(n)->z) < 0) return list;
-      // Huge N: walk until end (circular lists would loop forever; Emacs handles via cycle).
-      while (consp(list)) list = XCDR(list);
-      if (!nilp(list)) wrong_type(Qlistp, list);
-      return Qnil;
-    }
-    wrong_type(Qintegerp, n);
+    if (!bignump(n)) wrong_type(Qintegerp, n);
+    if (mpz_sgn(xbignum(n)->z) < 0) return list;
+    big = true;
   }
-  int64_t k = xfixnum(n);
-  for (; k > 0 && consp(list); --k) list = XCDR(list);
+  int64_t k = big ? INT64_MAX : xfixnum(n);
+  // Brent cycle detection; on a cycle, reduce the remaining count modulo its length.
+  Value tortoise = list;
+  int64_t power = 1, lam = 0, steps = 0;
+  while (k > 0 && consp(list)) {
+    list = XCDR(list); --k; ++steps; ++lam;
+    if (list == tortoise && consp(list)) {
+      int64_t rem;
+      if (big) {
+        mpz_t t; mpz_init(t); mpz_sub_ui(t, xbignum(n)->z, uint64_t(steps));
+        rem = int64_t(mpz_fdiv_ui(t, uint64_t(lam))); mpz_clear(t);
+      } else rem = k % lam;
+      for (; rem > 0; --rem) list = XCDR(list);
+      return list;
+    }
+    if (lam == power) { tortoise = list; power <<= 1; lam = 0; }
+  }
+  if (big && consp(list)) return Qnil;
   if (k > 0 && !nilp(list)) wrong_type(Qlistp, list);
+  if (big && !nilp(list)) wrong_type(Qlistp, list);
   return list;
 }
 Value nth_value(Value n, Value list) { return car(nthcdr_value(n, list)); }
