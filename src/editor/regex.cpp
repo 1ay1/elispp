@@ -168,6 +168,15 @@ struct RegexCompiler {
       if (c == '^' && start) { ++i; atom.push_back({BOL}); out.insert(out.end(), atom.begin(), atom.end()); continue; }
       if (c == '$' && dollar_special()) { ++i; atom.push_back({EOL}); out.insert(out.end(), atom.begin(), atom.end()); start = false; continue; }
       if ((c == '*' || c == '+' || c == '?') && start) { ++i; atom.push_back({CHAR, int32_t(c)}); }
+      else if (at2('\\', '`')) {
+        // regex-emacs.c: like ^, \` leaves laststart unset, so a postfix
+        // operator right after it is an ordinary character.
+        i += 2;
+        atom.push_back({BUFBEG});
+        out.insert(out.end(), atom.begin(), atom.end());
+        start = true;
+        continue;
+      }
       else if (!parse_atom(atom)) break;
       start = false;
       (void)atom_start;
@@ -360,7 +369,19 @@ struct RegexCompiler {
       if (at('-') && i + 1 < p.size() && p[i + 1] != ']') {
         int64_t hi = p[i + 1];
         i += 2;
-        if (hi >= c) cs.ranges.push_back({c, hi});
+        // regex-emacs.c: a range from a (non-ASCII) multibyte char to a
+        // raw-byte char is empty; an ASCII..raw-byte range covers ASCII
+        // up to 127 and then the raw bytes from 128.
+        auto byte8 = [](int64_t x) { return x >= 0x3FFF80 && x <= 0x3FFFFF; };
+        if (byte8(hi) && c >= 0x80 && !byte8(c)) continue;
+        if (c <= hi) {
+          if (c < 128) {
+            int64_t ch = std::min<int64_t>(127, hi);
+            cs.ranges.push_back({c, ch});
+            c = byte8(hi) ? 0x3FFF80 : ch + 1;
+          }
+          if (c <= hi) cs.ranges.push_back({c, hi});
+        }
         continue;
       }
       cs.ranges.push_back({c, c});
@@ -373,11 +394,15 @@ struct RegexCompiler {
 std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
   static std::unordered_map<std::string, std::shared_ptr<Regex>> cache[2];
   std::string key(xstring(pattern)->sv());
+  key.push_back(xstring(pattern)->multibyte() ? 'M' : 'U');   // same bytes, different chars
   auto& c = cache[fold ? 1 : 0];
   if (auto it = c.find(key); it != c.end()) return it->second;
   auto re = std::make_shared<Regex>();
   re->fold_ = fold;
   std::vector<int64_t> chars = string_to_chars(pattern);
+  // A unibyte pattern's bytes >= 0x80 stand for raw-byte chars.
+  if (!xstring(pattern)->multibyte())
+    for (int64_t& c : chars) if (c >= 0x80) c += 0x3FFF00;
   RegexCompiler rc{*re, chars};
   auto prog = rc.alt(true);
   if (rc.i < chars.size()) bad("Unmatched ) or \\)");

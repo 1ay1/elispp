@@ -43,7 +43,9 @@ static bool case_fold() {
 
 static std::u32string to_u32(Value s) {
   std::u32string out;
-  for (int64_t c : string_to_chars(s)) out.push_back(char32_t(c));
+  // regex-emacs.c: a unibyte subject's bytes >= 0x80 are raw-byte chars.
+  bool uni = !xstring(s)->multibyte();
+  for (int64_t c : string_to_chars(s)) out.push_back(char32_t(uni && c >= 0x80 ? c + 0x3FFF00 : c));
   return out;
 }
 
