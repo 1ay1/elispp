@@ -238,7 +238,7 @@ Value Fformat(Value* args, int64_t n, bool message) {
   bool fmt_props = !nilp(fs->plist);
   bool want_props = fmt_props;
   std::vector<int64_t> pos_start, pos_end;
-  std::vector<std::pair<int64_t, Value>> arg_spans;
+  std::vector<std::tuple<int64_t, Value, int64_t>> arg_spans;
   auto mark = [&](size_t from, size_t to, int64_t s, int64_t e) {
     if (!fmt_props) return;
     if (pos_start.size() < to + 1) { pos_start.resize(to + 1, -1); pos_end.resize(to + 1, -1); }
@@ -324,7 +324,7 @@ Value Fformat(Value* args, int64_t n, bool message) {
         if (prec >= 0 && prec < xstring(s)->size) s = Fsubstring(s, make_fixnum(0), make_fixnum(prec));
         int64_t w = xstring(s)->size;
         if (width > w && !minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
-        if (!nilp(xstring(s)->plist)) { want_props = true; arg_spans.push_back({out_chars, s}); }
+        if (!nilp(xstring(s)->plist)) { want_props = true; arg_spans.push_back({out_chars, s, (width > w && minus) ? width - w : 0}); }
         emit_str(s);
         if (width > w && minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
         continue;
@@ -341,22 +341,23 @@ Value Fformat(Value* args, int64_t n, bool message) {
       case 'i':
       case 'o':
       case 'x':
-      case 'X': {
+      case 'X':
+      case 'b':
+      case 'B': {
         extern bool markerp(Value);
         extern Value marker_position_value(Value);
         if (markerp(arg)) arg = marker_position_value(arg);
         if (floatp(arg)) arg = double_to_integer(xfloat(arg));
         if (!integerp(arg)) error("Format specifier doesn’t match argument type");
-        int base = conv == 'o' ? 8 : (conv == 'x' || conv == 'X') ? 16 : 10;
+        int base = conv == 'o' ? 8 : (conv == 'x' || conv == 'X') ? 16 : (conv == 'b' || conv == 'B') ? 2 : 10;
         std::string digits;
         bool neg;
         if (fixnump(arg)) {
           int64_t v = xfixnum(arg);
           neg = v < 0;
           uint64_t u = neg ? uint64_t(-v) : uint64_t(v);
-          char buf[32];
-          snprintf(buf, sizeof buf, base == 8 ? "%llo" : base == 16 ? "%llx" : "%llu", (unsigned long long)u);
-          digits = buf;
+          if (u == 0) digits = "0";
+          while (u) { digits.insert(digits.begin(), "0123456789abcdef"[u % unsigned(base)]); u /= unsigned(base); }
         } else {
           neg = mpz_sgn(xbignum(arg)->z) < 0;
           mpz_t a;
@@ -368,9 +369,20 @@ Value Fformat(Value* args, int64_t n, bool message) {
           mpz_clear(a);
         }
         if (conv == 'X') for (char& ch : digits) ch = char(std::toupper(ch));
-        if (prec >= 0 && int64_t(digits.size()) < prec) digits.insert(0, size_t(prec - int64_t(digits.size())), '0');
-        if (sharp && base != 10 && !(digits == "0")) digits.insert(0, base == 8 ? "0" : conv == 'X' ? "0X" : "0x");
-        body = (neg ? "-" : plus ? "+" : space ? " " : "") + digits;
+        int64_t eprec = prec;
+        if (eprec >= 0 && !fixnump(arg) && (neg || plus || space)) --eprec;
+        if (eprec >= 0 && int64_t(digits.size()) < eprec) digits.insert(0, size_t(eprec - int64_t(digits.size())), '0');
+        std::string prefix;
+        if (sharp && digits != "0") {
+          if (base == 8) { if (digits[0] != '0') digits.insert(0, "0"); }
+          else if (base == 16) prefix = conv == 'X' ? "0X" : "0x";
+          else if (base == 2) prefix = conv == 'B' ? "0B" : "0b";
+        }
+        std::string sign = neg ? "-" : plus ? "+" : space ? " " : "";
+        int64_t len = int64_t(sign.size() + prefix.size() + digits.size());
+        if (zero && !minus && prec < 0 && width > len) digits.insert(0, size_t(width - len), '0');
+        body = sign + prefix + digits;
+        zero = false;
         break;
       }
       case 'e':
@@ -410,9 +422,11 @@ Value Fformat(Value* args, int64_t n, bool message) {
     if (s < 0 || e > int64_t(fc.size()) || s >= e) continue;
     add(pos_start[size_t(s)], pos_end[size_t(e - 1)], XCAR(XCDR(XCDR(l))));
   }
-  for (auto& [off, s] : arg_spans)
-    for (Value l = xstring(s)->plist; consp(l); l = XCDR(XCDR(XCDR(l))))
-      add(off + xfixnum(XCAR(l)), off + xfixnum(XCAR(XCDR(l))), XCAR(XCDR(XCDR(l))));
+  for (auto& [off, s, rpad] : arg_spans)
+    for (Value l = xstring(s)->plist; consp(l); l = XCDR(XCDR(XCDR(l)))) {
+      int64_t e = xfixnum(XCAR(XCDR(l)));
+      add(off + xfixnum(XCAR(l)), off + e + (e == xstring(s)->size ? rpad : 0), XCAR(XCDR(XCDR(l))));
+    }
   return result;
 }
 
