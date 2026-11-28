@@ -6,6 +6,8 @@
 // (ID . VECTOR)) and per frame in the frame's face hash table. Realizing
 // faces into fonts/colors is the display's job: every change is reported
 // through Host::face_changed.
+#include <cmath>
+#include <cstring>
 #include "elispp/elispp.hpp"
 #include "host/frame.hpp"
 #include "prims/defun.hpp"
