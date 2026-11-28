@@ -9,6 +9,9 @@
 #include <charconv>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
+#include <cstdio>
+#include <string>
 #include "io/reader.hpp"
 #include "prims/chartab.hpp"
 #include "prims/defun.hpp"
@@ -81,6 +84,57 @@ static Value table_for(Value prop) {
   return t;
 }
 
+static constexpr unsigned char kUninames_bytes[] = {
+#embed "../../data/uninames.tsv"
+    , 0};
+
+// data/uninames.tsv (tools/gen-uninames.el): PROP \t HEX[-HEX] \t NAME.
+// Range lines carry a prefix to which the hex code is appended.
+struct NameIndex {
+  std::unordered_map<int, std::string_view> single[2];
+  struct Range { int from, to; std::string_view prefix; };
+  std::vector<Range> ranges[2];
+  bool built = false;
+};
+static NameIndex nidx;
+
+static Value unicode_name(int64_t c, bool old) {
+  if (!nidx.built) {
+    nidx.built = true;
+    std::string_view all(reinterpret_cast<const char*>(kUninames_bytes), sizeof(kUninames_bytes) - 1);
+    size_t p = 0;
+    while (p < all.size()) {
+      size_t e = all.find('\n', p);
+      if (e == std::string_view::npos) e = all.size();
+      std::string_view line = all.substr(p, e - p);
+      p = e + 1;
+      size_t t1 = line.find('\t'), t2 = line.find('\t', t1 + 1);
+      if (t1 == std::string_view::npos || t2 == std::string_view::npos) continue;
+      int k = line.substr(0, t1) == "old-name";
+      std::string_view code = line.substr(t1 + 1, t2 - t1 - 1), name = line.substr(t2 + 1);
+      int a = 0, b = 0;
+      size_t dash = code.find('-');
+      std::from_chars(code.data(), code.data() + (dash == std::string_view::npos ? code.size() : dash), a, 16);
+      if (dash == std::string_view::npos) nidx.single[k].emplace(a, name);
+      else {
+        std::from_chars(code.data() + dash + 1, code.data() + code.size(), b, 16);
+        nidx.ranges[k].push_back({a, b, name});
+      }
+    }
+  }
+  int k = old;
+  if (auto it = nidx.single[k].find(int(c)); it != nidx.single[k].end()) return make_string_auto(it->second);
+  for (auto& r : nidx.ranges[k])
+    if (c >= r.from && c <= r.to) {
+      char buf[16];
+      std::snprintf(buf, sizeof buf, "%04X", unsigned(c));
+      std::string s(r.prefix);
+      s += buf;
+      return make_string_auto(s);
+    }
+  return Qnil;
+}
+
 static Value char_code_property(int64_t c, Value prop) {
   Value t = table_for(prop);
   if (nilp(t)) {
@@ -98,10 +152,7 @@ static Value char_code_property(int64_t c, Value prop) {
     if (n == "canonical-combining-class") return make_fixnum(0);
     if (n == "mirrored") return Q<"N">;
     if (n == "bracket-type") return Q<"n">;
-    if (n == "name" || n == "old-name") {
-      // Names: loaded from Emacs's uni-name.el on demand via Lisp.
-      return Qnil;
-    }
+    if (n == "name" || n == "old-name") return unicode_name(c, n == "old-name");
   }
   return v;
 }

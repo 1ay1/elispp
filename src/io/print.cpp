@@ -125,7 +125,9 @@ struct Printer {
         Value n = parse_number(name, 10, false);
         confusing = !nilp(n) || name == "." ;
       }
-      if (c0 == '?' || (c0 == '.' && name.size() == 1)) confusing = true;
+      if (c0 == '?') confusing = true;
+      if (c0 == '.' && (name.size() == 1 || !(std::isalpha((unsigned char)name[1]) || (unsigned char)name[1] >= 0x80)))
+        confusing = true;
     }
     if (confusing) out.push_back('\\');
     const uint8_t* p = reinterpret_cast<const uint8_t*>(name.data());
