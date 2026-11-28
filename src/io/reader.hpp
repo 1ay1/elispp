@@ -35,7 +35,7 @@ class Reader {
   Value read_vector_items(char close);
   Value read_string();
   Value read_char_literal();
-  int64_t read_escape(bool in_string, bool* force_mb, bool* force_sb, bool* ignore);
+  int64_t read_escape(int64_t c);
   Value read_atom(int first);
   Value read_hash();
   Value read_radix(int base);
