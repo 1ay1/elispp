@@ -2,6 +2,7 @@
 #include "editor/textprop.hpp"
 #include <algorithm>
 #include "editor/buffer.hpp"
+#include "editor/insdel.hpp"
 #include "elispp/elispp.hpp"
 #include "gc/heap.hpp"
 #include "prims/defun.hpp"
@@ -289,7 +290,6 @@ void set_string_props(Value s, const PropList& p) { xstring(s)->plist = p.to_fla
 PropList& buffer_props(BufferObj* b) { return b->props; }
 
 void notify_prop_change(BufferObj* b, int64_t s, int64_t e) {
-  b->modified = true;
   if (!b->watched) return;
   for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, s, e, e});
 }
@@ -339,14 +339,59 @@ struct PropObj {
     if (is_string) set_string_props(obj, strprops);
     else notify_prop_change(buf, a, b);
   }
+  // Buffer property change: hooks + undo (one record per affected run and property).
+  void begin(int64_t a, int64_t b, Value plist, int mode) {
+    if (is_string || a >= b) return;
+    modify_begin(buf, a, b, false);
+    for (const PropRun& r : buf->props.runs) {
+      int64_t s = std::max(r.start + 1, a), e = std::min(r.end + 1, b);
+      if (s >= e) continue;
+      if (mode == 1) {
+        for (Value l = r.plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+          record_property_change(buf, s, e - s, XCAR(l), XCAR(XCDR(l)));
+        continue;
+      }
+      for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+        bool found;
+        Value old = plist_lookup(r.plist, XCAR(l), &found);
+        if (mode == 0 && found && old == XCAR(XCDR(l))) continue;
+        if (mode == 2 && !found) continue;
+        record_property_change(buf, s, e - s, XCAR(l), old);
+      }
+    }
+    if (buf->props.empty())
+      for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+        if (mode == 0) record_property_change(buf, a, b - a, XCAR(l), Qnil);
+  }
+  void end(int64_t a, int64_t b) {
+    if (!is_string) modify_end(buf, a, b, b - a, false);
+  }
 };
+
+// Would MODE change anything in [a,b)? (Emacs skips hooks when nothing changes.)
+static bool would_change(PropList& pl, int64_t a, int64_t b, Value plist, int mode) {
+  if (pl.empty()) return mode == 0 ? consp(plist) : mode == 1 ? consp(plist) : false;
+  for (const PropRun& r : pl.runs) {
+    if (r.end <= a || r.start >= b) continue;
+    if (mode == 1) { if (!plists_equal(r.plist, plist)) return true; continue; }
+    for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+      bool found;
+      Value v = plist_lookup(r.plist, XCAR(l), &found);
+      if (mode == 0 ? (!found || !(v == XCAR(XCDR(l)))) : found) return true;
+    }
+  }
+  return false;
+}
 
 static Value modify_props(Value start, Value end, Value plist, Value object, int mode) {
   PropObj o = PropObj::of(object);
   int64_t a = o.pos(start), b = o.pos(end);
   if (a > b) std::swap(a, b);
+  if (!would_change(o.props(), a - o.base, b - o.base, plist, mode)) return Qnil;
+  o.begin(a, b, plist, mode);
   bool changed = o.props().modify(o.len(), a - o.base, b - o.base, plist, mode);
   if (changed) o.commit(a, b);
+  o.end(a, b);
   return boolv(changed);
 }
 
@@ -456,8 +501,11 @@ EL_INIT(init_textprop) {
       xstring(o.obj)->plist = Qnil;
       return Qt;
     }
+    if (!would_change(o.props(), x - o.base, y - o.base, plist, 1)) return Qt;
+    o.begin(x, y, plist, 1);
     o.props().modify(o.len(), x - o.base, y - o.base, plist, 1);
     o.commit(x, y);
+    o.end(x, y);
     return Qt;
   });
   DEFUN("remove-text-properties", (Value a, Value b, Value plist, Opt<Value> object) -> Value {

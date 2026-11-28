@@ -25,6 +25,7 @@ struct BufferObj final : NativeObj {
   bool modified = false;
   bool multibyte = true;
   bool watched = false;   // host display wants change events for this buffer
+  int64_t modiff = 1, chars_modiff = 1, save_modiff = 1, autosave_modiff = 0;
   std::vector<MarkerObj*> markers;
   PropList props;                  // text properties, 0-based
   std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
@@ -56,6 +57,7 @@ struct OverlayObj final : NativeObj {
 struct MarkerObj final : NativeObj {
   BufferObj* buf = nullptr;
   Value bufv = Qnil;
+  Value self = Qnil;      // weak back-reference to the Lisp object (not traced)
   int64_t pos = 0;
   bool insertion_type = false;
   ~MarkerObj() override {
@@ -92,6 +94,8 @@ void insert_string_props(BufferObj* b, Value s, int64_t at1);
 
 BufferObj* current_buffer();
 Value current_buffer_value();
+// Wrap a new MarkerObj in its Lisp object (sets the back-reference).
+Value marker_object(MarkerObj* m);
 // Accepts an integer or marker; signals otherwise.
 int64_t position_arg(Value v);
 

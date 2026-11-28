@@ -1,0 +1,266 @@
+// editor/insdel.cpp — modification protocol (insdel.c / undo.c semantics).
+//
+// Every buffer change goes through modify_begin / modify_end:
+//   read-only checks (buffer-read-only, `read-only' text property),
+//   before-change-functions / after-change-functions / first-change-hook,
+//   undo records exactly as GNU Emacs writes them, and modification ticks.
+#include "editor/insdel.hpp"
+#include "editor/buffer.hpp"
+#include "editor/textprop.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+namespace el {
+
+Value current_buffer_value();
+static Value last_boundary_buffer = Qnil;
+static int64_t last_boundary_position = 0;
+
+struct CurrentBuffer {
+  Value saved;
+  explicit CurrentBuffer(BufferObj* b) : saved(current_buffer_value()) {
+    if (!(native_of<BufferObj>(saved) == b)) funcall_lisp(Q<"set-buffer">, {buffer_value_of(b)});
+  }
+  ~CurrentBuffer() {
+    if (pvecp(saved, PVec::Buffer) && native_of<BufferObj>(saved)->live && !(current_buffer_value() == saved))
+      funcall_lisp(Q<"set-buffer">, {saved});
+  }
+};
+
+static bool truthy(Value v) { return !nilp(v) && !(v == Qunbound); }
+
+// ------------------------------------------------------------ read-only
+static bool inhibit_read_only_for(Value prop_value) {
+  Value inh = find_symbol_value(Q<"inhibit-read-only">);
+  if (inh == Qt) return true;
+  if (consp(inh)) return !nilp(memq_value(prop_value, inh));
+  return false;
+}
+
+static void barf_if_read_only(BufferObj* b) {
+  if (truthy(find_symbol_value(Q<"buffer-read-only">)) && !truthy(find_symbol_value(Q<"inhibit-read-only">)))
+    xsignal1(Q<"buffer-read-only">, buffer_value_of(b));
+}
+
+static void check_text_read_only(BufferObj* b, int64_t start, int64_t end) {
+  if (b->props.empty() || find_symbol_value(Q<"inhibit-read-only">) == Qt) return;
+  if (start == end) {
+    // Insertion: blocked by sticky read-only text on either side.
+    if (start > 1) {
+      Value left = b->props.plist_at(start - 2);
+      Value ro = textget(left, Q<"read-only">);
+      if (!nilp(ro)) {
+        Value rns = textget(left, Q<"rear-nonsticky">);
+        bool sticky = !(rns == Qt) && !(consp(rns) && !nilp(memq_value(Q<"read-only">, rns)));
+        if (sticky && !inhibit_read_only_for(ro)) xsignal0(Q<"text-read-only">);
+      }
+    }
+    if (start < b->z()) {
+      Value right = b->props.plist_at(start - 1);
+      Value ro = textget(right, Q<"read-only">);
+      Value fs = textget(right, Q<"front-sticky">);
+      bool sticky = fs == Qt || (consp(fs) && !nilp(memq_value(Q<"read-only">, fs)));
+      if (!nilp(ro) && sticky && !inhibit_read_only_for(ro)) xsignal0(Q<"text-read-only">);
+    }
+    return;
+  }
+  for (const PropRun& r : b->props.runs) {
+    if (r.end <= start - 1 || r.start >= end - 1) continue;
+    Value ro = textget(r.plist, Q<"read-only">);
+    if (!nilp(ro) && !inhibit_read_only_for(ro)) {
+      Value data = stringp(ro) ? list1(ro) : Qnil;
+      xsignal(Q<"text-read-only">, data);
+    }
+  }
+}
+
+// ------------------------------------------------------------ undo
+static Value undo_list() { return find_symbol_value(Q<"buffer-undo-list">); }
+static void set_undo_list(Value v) { set_internal(Q<"buffer-undo-list">, v); }
+static bool undo_enabled() { return !(undo_list() == Qt); }
+static bool at_boundary() {
+  Value l = undo_list();
+  return !consp(l) || nilp(XCAR(l));
+}
+
+static void record_point(BufferObj* b, int64_t beg) {
+  if (!at_boundary()) return;
+  if (pvecp(last_boundary_buffer, PVec::Buffer) && native_of<BufferObj>(last_boundary_buffer) == b &&
+      last_boundary_position != beg)
+    set_undo_list(cons(make_fixnum(last_boundary_position), undo_list()));
+}
+
+static void record_first_change(BufferObj* b) {
+  if (b->modiff > b->save_modiff) return;
+  set_undo_list(cons(cons(Qt, make_fixnum(0)), undo_list()));
+}
+
+void record_insert(BufferObj* b, int64_t beg, int64_t len) {
+  if (!undo_enabled() || len <= 0) return;
+  record_point(b, beg);
+  record_first_change(b);
+  Value l = undo_list();
+  if (consp(l)) {
+    Value e = XCAR(l);
+    if (consp(e) && fixnump(XCAR(e)) && fixnump(XCDR(e)) && xfixnum(XCDR(e)) == beg) {
+      xcons(e)->cdr = make_fixnum(beg + len);
+      return;
+    }
+  }
+  set_undo_list(cons(cons(make_fixnum(beg), make_fixnum(beg + len)), l));
+}
+
+void record_delete(BufferObj* b, int64_t beg, Value text) {
+  if (!undo_enabled()) return;
+  int64_t len = xstring(text)->size;
+  if (b->pt == beg + len) record_point(b, beg + len);
+  else record_point(b, beg);
+  record_first_change(b);
+  // Marker adjustments for markers inside the deleted region.
+  for (MarkerObj* m : b->markers) {
+    if (m->pos < beg || m->pos > beg + len) continue;
+    int64_t adj = m->insertion_type ? (beg + len) - m->pos : beg - m->pos;
+    if (adj == 0) continue;
+    Value mv = marker_value_of(m);
+    if (nilp(mv)) continue;
+    set_undo_list(cons(cons(mv, make_fixnum(adj)), undo_list()));
+  }
+  Value pos = make_fixnum(b->pt == beg + len ? -beg : beg);
+  set_undo_list(cons(cons(text, pos), undo_list()));
+}
+
+void record_property_change(BufferObj* b, int64_t beg, int64_t len, Value prop, Value oldval) {
+  if (!undo_enabled()) return;
+  record_first_change(b);
+  set_undo_list(cons(cons(Qnil, cons(prop, cons(oldval, cons(make_fixnum(beg), make_fixnum(beg + len))))),
+                     undo_list()));
+}
+
+// ------------------------------------------------------------ hooks
+static void run_change_hook(Value hook, std::initializer_list<Value> args) {
+  Value v = find_symbol_value(hook);
+  if (nilp(v) || v == Qunbound) return;
+  size_t depth = specpdl.size();
+  specbind(Q<"inhibit-modification-hooks">, Qt);
+  try {
+    Value buf[4];
+    int64_t n = 0;
+    buf[n++] = hook;
+    for (Value a : args) buf[n++] = a;
+    funcall(Q<"run-hook-with-args">, buf, n);
+  } catch (...) {
+    unbind_to(depth);
+    // Like Emacs: a hook that signals is disabled so the error doesn't recur.
+    set_internal(hook, Qnil);
+    throw;
+  }
+  unbind_to(depth);
+}
+
+static bool hooks_inhibited() { return truthy(find_symbol_value(Q<"inhibit-modification-hooks">)); }
+
+void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change) {
+  CurrentBuffer cb(b);
+  barf_if_read_only(b);
+  check_text_read_only(b, start, end);
+  if (hooks_inhibited()) return;
+  if (b->modiff <= b->save_modiff) run_change_hook(Q<"first-change-hook">, {});
+  run_change_hook(Q<"before-change-functions">, {make_fixnum(start), make_fixnum(end)});
+  (void)text_change;
+}
+
+void modify_end(BufferObj* b, int64_t start, int64_t end, int64_t oldlen, bool text_change) {
+  ++b->modiff;
+  if (text_change) b->chars_modiff = b->modiff;
+  b->modified = true;
+  if (hooks_inhibited()) return;
+  CurrentBuffer cb(b);
+  run_change_hook(Q<"after-change-functions">, {make_fixnum(start), make_fixnum(end), make_fixnum(oldlen)});
+}
+
+EL_INIT(init_insdel) {
+  staticpro(&last_boundary_buffer);
+  defvar_lisp("before-change-functions", Qnil);
+  defvar_lisp("after-change-functions", Qnil);
+  defvar_lisp("first-change-hook", Qnil);
+  defvar_lisp("inhibit-modification-hooks", Qnil);
+  defvar_lisp("inhibit-read-only", Qnil);
+  defvar_lisp("undo-outer-limit", make_fixnum(24000000));
+  defvar_lisp("undo-limit", make_fixnum(160000));
+  defvar_lisp("undo-strong-limit", make_fixnum(240000));
+  defvar_lisp("undo-inhibit-record-point", Qnil);
+  defvar_lisp("undo-auto-current-boundary-timer", Qnil);
+  for (const char* h : {"before-change-functions", "after-change-functions", "first-change-hook"})
+    make_hook_buffer_local(intern(h));
+
+  DEFUN("undo-boundary", () -> Value {
+    Value l = undo_list();
+    if (l == Qt) return Qnil;
+    if (consp(l) && !nilp(XCAR(l))) set_undo_list(cons(Qnil, l));
+    last_boundary_buffer = current_buffer_value();
+    last_boundary_position = current_buffer()->pt;
+    return Qnil;
+  });
+  DEFUN("barf-if-buffer-read-only", (Opt<Value> pos) -> Value {
+    BufferObj* b = current_buffer();
+    barf_if_read_only(b);
+    if (pos) {
+      int64_t p = position_arg(*pos);
+      if (p >= 1 && p < b->z() && !nilp(textget(b->props.plist_at(p - 1), Q<"read-only">)) &&
+          !inhibit_read_only_for(textget(b->props.plist_at(p - 1), Q<"read-only">)))
+        xsignal0(Q<"text-read-only">);
+    }
+    return Qnil;
+  });
+  DEFUN("buffer-modified-tick", (Opt<Value> buf) -> int64_t {
+    return (buf && !nilp(*buf) ? as<BufferObj>(*buf).ptr() : current_buffer())->modiff;
+  });
+  DEFUN("buffer-chars-modified-tick", (Opt<Value> buf) -> int64_t {
+    return (buf && !nilp(*buf) ? as<BufferObj>(*buf).ptr() : current_buffer())->chars_modiff;
+  });
+  DEFUN("internal--set-buffer-modified-tick", (Int64 tick, Opt<Value> buf) -> Value {
+    (buf && !nilp(*buf) ? as<BufferObj>(*buf).ptr() : current_buffer())->modiff = tick.get();
+    return Qnil;
+  });
+  DEFUN("buffer-modified-p", (Opt<Value> buf) -> Value {
+    BufferObj* b = buf && !nilp(*buf) ? as<BufferObj>(*buf).ptr() : current_buffer();
+    if (b->save_modiff >= b->modiff) return Qnil;
+    return b->autosave_modiff >= b->modiff ? Q<"autosaved"> : Qt;
+  });
+  DEFUN("set-buffer-modified-p", (Value flag) -> Value {
+    BufferObj* b = current_buffer();
+    if (nilp(flag)) b->save_modiff = b->modiff;
+    else {
+      if (b->save_modiff >= b->modiff) ++b->modiff;
+      if (flag == Q<"autosaved">) b->autosave_modiff = b->modiff;
+    }
+    b->modified = !nilp(flag);
+    return flag;
+  });
+  DEFUN("restore-buffer-modified-p", (Value flag) -> Value {
+    BufferObj* b = current_buffer();
+    if (nilp(flag)) b->save_modiff = b->modiff;
+    else {
+      if (b->save_modiff >= b->modiff) ++b->modiff;
+      if (flag == Q<"autosaved">) b->autosave_modiff = b->modiff;
+    }
+    b->modified = !nilp(flag);
+    return flag;
+  });
+  DEFUN("buffer-enable-undo", (Opt<Value> buf) -> Value {
+    Value saved = current_buffer_value();
+    if (buf && !nilp(*buf)) funcall_lisp(Q<"set-buffer">, {funcall_lisp(Q<"get-buffer">, {*buf})});
+    if (undo_list() == Qt) set_undo_list(Qnil);
+    funcall_lisp(Q<"set-buffer">, {saved});
+    return Qnil;
+  });
+  DEFUN("buffer-disable-undo", (Opt<Value> buf) -> Value {
+    Value saved = current_buffer_value();
+    if (buf && !nilp(*buf)) funcall_lisp(Q<"set-buffer">, {funcall_lisp(Q<"get-buffer">, {*buf})});
+    set_undo_list(Qt);
+    funcall_lisp(Q<"set-buffer">, {saved});
+    return Qnil;
+  });
+}
+
+}  // namespace el

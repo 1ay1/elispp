@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "editor/buffer.hpp"
+#include "editor/insdel.hpp"
 #include "elispp/elispp.hpp"
 #include "gc/heap.hpp"
 #include "io/reader.hpp"
@@ -17,6 +18,13 @@ Value nconc_append(Value list, Value x);
 static BufferObj* cur() { return native_of<BufferObj>(current_buffer_v); }
 BufferObj* current_buffer() { return cur(); }
 Value current_buffer_value() { return current_buffer_v; }
+Value buffer_value_of(BufferObj* b) { return b->self; }
+Value marker_value_of(MarkerObj* m) { return m->self; }
+Value marker_object(MarkerObj* m) {
+  Value v = make_native(PVec::Marker, m);
+  m->self = v;
+  return v;
+}
 
 BufferObj::~BufferObj() {
   for (MarkerObj* m : markers) { m->buf = nullptr; m->bufv = Qnil; }
@@ -75,33 +83,43 @@ static void notify_change(BufferObj* b, int64_t start, int64_t old_end, int64_t 
 }
 
 static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false,
-                         bool inherit = false) {
+                         bool inherit = false, Value props_from = Qnil) {
   int64_t at = b->pt;
+  int64_t n = int64_t(cs.size());
+  if (n == 0) return;
+  modify_begin(b, at, at);
+  at = b->pt;   // hooks may move point
   std::u32string ins;
   ins.reserve(cs.size());
   for (int64_t c : cs) ins.push_back(char32_t(c));
   b->text.insert(size_t(at - 1), ins);
-  int64_t n = int64_t(cs.size());
   for (MarkerObj* m : b->markers)
     if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
   b->props.insert_gap(at - 1, n, inherit);
   if (!b->overlays.empty()) overlays_adjust_insert(b, at, n, before_markers);
   b->zv += n;
   b->pt += n;
-  b->modified = true;
-  if (n) notify_change(b, at, at, at + n);
+  record_insert(b, at, n);
+  if (stringp(props_from)) insert_string_props(b, props_from, at);
+  notify_change(b, at, at, at + n);
+  modify_end(b, at, at + n, 0);
 }
 
 // Insert a Lisp string (with its text properties) at point.
 static void insert_string(BufferObj* b, Value s, bool before_markers, bool inherit) {
-  int64_t at = b->pt;
-  insert_chars(b, string_to_chars(s), before_markers, inherit);
-  insert_string_props(b, s, at);
+  insert_chars(b, string_to_chars(s), before_markers, inherit, s);
 }
 
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   if (from > to) std::swap(from, to);
   if (from == to) return;
+  modify_begin(b, from, to);
+  from = std::clamp(from, b->begv, b->zv);
+  to = std::clamp(to, b->begv, b->zv);
+  if (from >= to) return;
+  Value text = text_to_string(b, from, to, true);
+  GcRoot keep(text);
+  record_delete(b, from, text);
   b->text.erase(size_t(from - 1), size_t(to - from));
   int64_t n = to - from;
   for (MarkerObj* m : b->markers) {
@@ -113,8 +131,8 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   b->props.delete_range(from - 1, to - 1);
   if (!b->overlays.empty()) overlays_adjust_delete(b, from, to);
   b->zv -= n;
-  b->modified = true;
   notify_change(b, from, to, from);
+  modify_end(b, from, from, n);
 }
 
 void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
@@ -130,8 +148,7 @@ void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
     Value s = make_string(text, multibyte);
     insert_chars(b, string_to_chars(s));
     m->pos = b->pt;
-    if (savept >= m->pos - 0) {}
-    b->pt = savept <= m->pos ? savept : savept;
+    b->pt = savept;
     return;
   }
   b = native_of<BufferObj>(dest);
@@ -183,6 +200,10 @@ void blv_set_default(Symbol* s, Value v) { blv_of(s)->default_value = v; }
 bool blv_has_local_binding(Symbol* s) { return !nilp(current_buffer_v) && !nilp(local_cell(cur(), s)); }
 bool blv_is_auto_local(Symbol* s) { return blv_of(s)->local_if_set; }
 
+static void make_localized(Value sym, bool local_if_set);
+// Hook variables: buffer-local capable (add-hook LOCAL), not auto-local.
+void make_hook_buffer_local(Value sym) { make_localized(sym, false); }
+
 static void make_localized(Value sym, bool local_if_set) {
   Symbol* s = xsymbol(indirect_variable(sym));
   if (s->trap == Trap::NoWrite) xsignal1(Qsetting_constant, sym);
@@ -210,7 +231,7 @@ Value save_state(int which) {
     m->bufv = current_buffer_v;
     m->pos = b->pt;
     b->markers.push_back(m);
-    return cons(current_buffer_v, make_native(PVec::Marker, m));
+    return cons(current_buffer_v, marker_object(m));
   }
   // save-restriction: (BUFFER BEGV-MARKER . ZV-MARKER), or BUFFER if not narrowed
   if (b->begv == 1 && b->zv == b->z()) return current_buffer_v;
@@ -221,7 +242,7 @@ Value save_state(int which) {
     m->pos = pos;
     m->insertion_type = ins;
     b->markers.push_back(m);
-    return make_native(PVec::Marker, m);
+    return marker_object(m);
   };
   return cons(current_buffer_v, cons(mk(b->begv, false), mk(b->zv, true)));
 }
@@ -270,8 +291,11 @@ static Value new_buffer(Value name) {
   auto* b = new BufferObj;
   b->name = name;
   Value v = make_native(PVec::Buffer, b);
-  b->self = Qnil;
+  b->self = v;
   buffer_list = nconc_append(buffer_list, v);
+  // Like Emacs: buffers whose names start with a space don't record undo.
+  if (stringp(name) && xstring(name)->nbytes() > 0 && xstring(name)->data[0] == ' ')
+    b->locals = cons(cons(Q<"buffer-undo-list">, Qt), b->locals);
   return v;
 }
 
@@ -408,14 +432,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     }
     return Qt;
   });
-  DEFUN("buffer-modified-p", (Opt<Value> b) -> bool { return native_of<BufferObj>(buffer_arg(b.value_or(Qnil)))->modified; });
-  DEFUN("set-buffer-modified-p", (Value flag) -> Value { cur()->modified = !nilp(flag); return flag; });
-  DEFUN("restore-buffer-modified-p", (Value flag) -> Value { cur()->modified = !nilp(flag); return flag; });
-  DEFUN("buffer-modified-tick", (Opt<Value> b) -> int64_t { return 1; });
-  DEFUN("buffer-chars-modified-tick", (Opt<Value> b) -> int64_t { return 1; });
   DEFUN("set-buffer-multibyte", (Value flag) -> Value { cur()->multibyte = !nilp(flag); return flag; });
-  DEFUN("buffer-enable-undo", (Opt<Value> b) -> Value { return Qnil; });
-  DEFUN("buffer-disable-undo", (Opt<Value> b) -> Value { return Qnil; });
   DEFUN("bury-buffer-internal", (Value b) -> Value { return Qnil; });
 
   // text
@@ -592,24 +609,24 @@ EL_INIT_PRIO(init_buffers, 30) {
 
   // markers
   DEFUN("markerp", (Value m) -> bool { return markerp(m); });
-  DEFUN("make-marker", () -> Value { return make_native(PVec::Marker, new MarkerObj); });
+  DEFUN("make-marker", () -> Value { return marker_object(new MarkerObj); });
   DEFUN("point-marker", () -> Value {
     auto* m = new MarkerObj;
     m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->pt;
     cur()->markers.push_back(m);
-    return make_native(PVec::Marker, m);
+    return marker_object(m);
   });
   DEFUN("point-min-marker", () -> Value {
     auto* m = new MarkerObj;
     m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->begv;
     cur()->markers.push_back(m);
-    return make_native(PVec::Marker, m);
+    return marker_object(m);
   });
   DEFUN("point-max-marker", () -> Value {
     auto* m = new MarkerObj;
     m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->zv;
     cur()->markers.push_back(m);
-    return make_native(PVec::Marker, m);
+    return marker_object(m);
   });
   DEFUN("set-marker", (Ref<MarkerObj> m, Value pos, Opt<Value> buf) -> Value {
     if (m->buf) std::erase(m->buf->markers, m.ptr());
@@ -630,7 +647,7 @@ EL_INIT_PRIO(init_buffers, 30) {
   DEFUN("set-marker-insertion-type", (Ref<MarkerObj> m, Value t) -> Value { m->insertion_type = !nilp(t); return t; });
   DEFUN("copy-marker", (Opt<Value> src, Opt<Value> type) -> Value {
     auto* m = new MarkerObj;
-    Value mv = make_native(PVec::Marker, m);
+    Value mv = marker_object(m);
     m->insertion_type = bool(type);
     if (!src) return mv;
     BufferObj* b = cur();
