@@ -452,6 +452,7 @@ static Value lambda_list_to_closure(Value fn) {
     return make_interpreted_closure(car(rest), body, Qnil, doc, Qnil);
   }
   Value rest = cdr(fn);
+  if (!consp(rest) || !consp(XCDR(rest))) xsignal1(Qinvalid_function, fn);
   Value env = car(rest);
   Value args = car(cdr(rest));
   Value body = cdr(cdr(rest));

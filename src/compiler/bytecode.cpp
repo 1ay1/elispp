@@ -669,13 +669,17 @@ static void parse_dynamic_arglist(Code* code, Value arglist) {
   int state = 0;
   for (Value l = arglist; consp(l); l = XCDR(l)) {
     Value a = XCAR(l);
-    if (a == Qand_optional) { state = 1; continue; }
-    if (a == Qand_rest) { state = 2; continue; }
+    if (a == Qand_optional) { if (state != 0) xsignal1(Qinvalid_function, arglist); state = 1; continue; }
+    if (a == Qand_rest) { if (state == 2) xsignal1(Qinvalid_function, arglist); state = 2; continue; }
     if (state == 0) ++code->nreq;
     else if (state == 1) ++code->nopt;
-    else code->rest = true;
+    else {
+      if (code->rest) xsignal1(Qinvalid_function, arglist);
+      code->rest = true;
+    }
     code->param_syms.push_back(a);
   }
+  if (state == 2 && !code->rest) xsignal1(Qinvalid_function, arglist);
   code->nparams = int32_t(code->param_syms.size());
   code->param_mode.assign(size_t(code->nparams), PMode::Special);
 }

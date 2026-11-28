@@ -187,7 +187,14 @@ struct Compiler {
     Value bodyf = cdr(args);
     std::vector<Value> syms;
     std::vector<Value> inits;
+    if (!nilp(bindings) && !consp(bindings)) wrong_type(Qlistp, bindings);
+    Value slow = bindings;
+    size_t cnt = 0;
     for (Value l = bindings; consp(l); l = XCDR(l)) {
+      if ((++cnt & 1) == 0) {
+        slow = XCDR(slow);
+        if (slow == XCDR(l)) xsignal1(intern("circular-list"), bindings);
+      }
       Value b = XCAR(l);
       if (symbolp(b)) { syms.push_back(b); inits.push_back(Qnil); }
       else if (consp(b)) {
@@ -347,7 +354,7 @@ struct Compiler {
       Value a = XCAR(l);
       if (!symbolp(a)) xsignal1(Qinvalid_function, arglist);
       if (a == Qand_optional) { if (state != 0) xsignal1(Qinvalid_function, arglist); state = 1; continue; }
-      if (a == Qand_rest) { state = 2; continue; }
+      if (a == Qand_rest) { if (state == 2) xsignal1(Qinvalid_function, arglist); state = 2; continue; }
       if (state == 0) ++code->nreq;
       else if (state == 1) ++code->nopt;
       else {
@@ -609,8 +616,17 @@ struct Compiler {
           std::copy(xs.begin(), xs.end(), arr);
           return A(c).make<NProgn>(NProgn{{NProgn::run}, int32_t(xs.size()), arr});
         }
-        if (head == S.let) return c_let(c, args, false);
-        if (head == S.letstar) return c_let(c, args, true);
+        if (head == S.let || head == S.letstar) {
+          if (c->ahead) {
+            Value b = car(args);
+            bool bad = !nilp(b) && !consp(b);
+            Value slow = b;
+            for (size_t k = 1; !bad && consp(b); b = XCDR(b), ++k)
+              if (!(k & 1) && (slow = XCDR(slow)) == XCDR(b)) bad = true;
+            if (bad) return deferred(c, form);
+          }
+          return c_let(c, args, head == S.letstar);
+        }
         if (head == S.cond) return c_cond(c, args);
         if (head == S.and_) {
           if (nilp(args)) return konst(c, Qt);
