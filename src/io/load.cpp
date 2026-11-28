@@ -508,32 +508,6 @@ EL_INIT(init_load) {
   DEFUN("garbage-collect-maybe", (Value f) -> Value { return Qnil; });
   DEFUN("memory-use-counts", () -> Value { return list({make_fixnum(0), make_fixnum(0), make_fixnum(0)}); });
   DEFUN("purecopy", (Value x) -> Value { return x; });
-  DEFUN("documentation", (Value f, Opt<Value> raw) -> Value {
-    Value fn = indirect_function(f);
-    if (symbolp(f)) {
-      Value d = get(f, Qfunction_documentation);
-      if (!nilp(d)) return stringp(d) ? d : eval_form(d, Qnil);
-    }
-    if (closurep(fn) && xclosure(fn)->size > CLOSURE_DOC_STRING) {
-      Value d = xclosure(fn)->slots()[CLOSURE_DOC_STRING];
-      if (stringp(d)) return d;
-      if (consp(d) && fixnump(XCDR(d))) {
-        extern Value read_lazy_docstring(Value, int64_t);
-        return read_lazy_docstring(XCAR(d), xfixnum(XCDR(d)));
-      }
-    }
-    if (consp(fn) && XCAR(fn) == Qmacro) fn = XCDR(fn);
-    if (consp(fn) && XCAR(fn) == Qlambda) {
-      Value b = cdr(cdr(fn));
-      if (consp(b) && stringp(XCAR(b))) return XCAR(b);
-    }
-    return Qnil;
-  });
-  DEFUN("documentation-property", (Value s, Value p, Opt<Value> raw) -> Value {
-    Value d = get(s, p);
-    return stringp(d) || nilp(d) ? d : eval_form(d, Qnil);
-  });
-  DEFUN("Snarf-documentation", (Value f) -> Value { return Qnil; });
   DEFUN("substitute-command-keys", (Value s, Opt<Value> nf, Opt<Value> nc) -> Value { return s; });
   DEFUN("internal--text-quoting-flag", () -> Value { return Qt; });
   DEFUN("set-buffer-major-mode", (Value b) -> Value { return Qnil; });

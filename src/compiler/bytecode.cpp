@@ -725,27 +725,8 @@ Code* compile_bytecode(Value fn) {
 
 // ------------------------------------------------------------ lazy docstrings
 // .elc files store docstrings as (FILE . POSITION) references into the file.
-Value read_lazy_docstring(Value file, int64_t pos) {
-  if (!stringp(file)) return Qnil;
-  std::string path(xstring(file)->sv());
-  FILE* fp = fopen(path.c_str(), "rb");
-  if (!fp) return Qnil;
-  std::string out;
-  if (fseek(fp, long(pos < 0 ? -pos : pos), SEEK_SET) == 0) {
-    int ch;
-    while ((ch = fgetc(fp)) != EOF && ch != 037) {
-      if (ch == 033 && (ch = fgetc(fp)) != EOF) {   // ^[ escapes in old doc files
-        out.push_back(ch == '1' ? char(033) : ch == '2' ? '\0' : ch == '3' ? char(037) : char(ch));
-        continue;
-      }
-      out.push_back(char(ch));
-    }
-  }
-  fclose(fp);
-  bool na;
-  std::string mb = bytes_to_multibyte(out, &na);
-  return make_string(mb, na);
-}
+Value get_doc_string(Value filepos);   // io/doc.cpp
+Value read_lazy_docstring(Value file, int64_t pos) { return get_doc_string(cons(file, make_fixnum(pos))); }
 
 EL_INIT_PRIO(init_bytecode, 950) {
   init_prim_table();

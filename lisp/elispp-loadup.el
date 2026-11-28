@@ -43,6 +43,11 @@
 
 (setq elispp-loadup-failures (nreverse elispp-loadup-failures))
 
+;; loadup.el: attach etc/DOC offsets to C primitives and variables.
+(condition-case err
+    (Snarf-documentation "DOC")
+  (error (push (cons "Snarf-documentation" err) elispp-loadup-failures)))
+
 ;; startup.el's `command-line' registers the default TTY colors.
 (when (fboundp 'tty-register-default-colors)
   (condition-case err (tty-register-default-colors)
