@@ -235,9 +235,14 @@ static Value replace_match(Value newtext, Value fixedcase, Value literal, Value 
 struct SkipSet {
   bool neg = false;
   std::vector<std::pair<int64_t, int64_t>> ranges;
+  uint32_t classes = 0;   // [:class:] bits (regex.cpp)
   bool test(int64_t c) const {
+    extern bool char_class_bit_test(uint32_t bit, int64_t c);
     bool in = false;
     for (auto& [a, b] : ranges) if (c >= a && c <= b) { in = true; break; }
+    if (!in && classes)
+      for (uint32_t m = classes; m; m &= m - 1)
+        if (char_class_bit_test(m & (~m + 1), c)) { in = true; break; }
     return in != neg;
   }
 };
@@ -255,18 +260,11 @@ static SkipSet parse_skip(Value spec) {
       if (j < s.size()) {
         std::string name;
         for (size_t k = i + 2; k < j; ++k) name.push_back(char(s[k]));
-        if (name == "alpha") { set.ranges.push_back({'a', 'z'}); set.ranges.push_back({'A', 'Z'}); set.ranges.push_back({0xC0, 0x3FFF7F}); }
-        else if (name == "alnum") { set.ranges.push_back({'a', 'z'}); set.ranges.push_back({'A', 'Z'}); set.ranges.push_back({'0', '9'}); set.ranges.push_back({0xC0, 0x3FFF7F}); }
-        else if (name == "digit") set.ranges.push_back({'0', '9'});
-        else if (name == "space") { set.ranges.push_back({' ', ' '}); set.ranges.push_back({'\t', '\r'}); }
-        else if (name == "blank") { set.ranges.push_back({' ', ' '}); set.ranges.push_back({'\t', '\t'}); }
-        else if (name == "upper") set.ranges.push_back({'A', 'Z'});
-        else if (name == "lower") set.ranges.push_back({'a', 'z'});
-        else if (name == "word") { set.ranges.push_back({'a', 'z'}); set.ranges.push_back({'A', 'Z'}); set.ranges.push_back({'0', '9'}); }
-        else if (name == "xdigit") { set.ranges.push_back({'0', '9'}); set.ranges.push_back({'a', 'f'}); set.ranges.push_back({'A', 'F'}); }
-        else if (name == "ascii") set.ranges.push_back({0, 127});
-        else if (name == "nonascii") set.ranges.push_back({128, 0x3FFFFF});
-        else if (name == "punct") { set.ranges.push_back({'!', '/'}); set.ranges.push_back({':', '@'}); set.ranges.push_back({'[', '`'}); set.ranges.push_back({'{', '~'}); }
+        // syntax.c skip_chars: classes are those of regex-emacs.c.
+        extern uint32_t char_class_bit(std::string_view name);
+        uint32_t bit = char_class_bit(name);
+        if (!bit) xsignal1(Qerror, make_string_auto("Invalid ISO C character class"));
+        set.classes |= bit;
         i = j + 2;
         continue;
       }

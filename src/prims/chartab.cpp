@@ -170,6 +170,9 @@ Value char_table_print_vector(Value ct) {
 
 using CT = Ref<CharTableObj>;
 
+// CHAR_TABLE_REF for C++ callers (with defaults and parents).
+Value char_table_ref_value(Value ct, int64_t c) { return xchartab(ct)->get(c); }
+
 EL_INIT(init_chartab) {
   DEFUN("make-char-table", (Value purpose, Opt<Value> init) -> Value {
     return make_char_table(purpose, init.value_or(Qnil));

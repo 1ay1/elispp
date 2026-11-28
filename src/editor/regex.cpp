@@ -38,32 +38,66 @@ enum Cls : uint32_t {
   C_ASCII = 8192, C_NONASCII = 16384, C_MULTIBYTE = 32768, C_UNIBYTE = 65536
 };
 
-static bool is_alpha(int64_t c) {
-  if (c < 0x80) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-  return syntax_class_of(c) == 2;
+// character.c: classification by Unicode general category (unidata indexes
+// in unicode-category-table: Lu 1 Ll 2 Lt 3 Lm 4 Lo 5 Mn 6 Mc 7 Me 8 Nd 9
+// Nl 10 ... Zs 23 Zl 24 Zp 25 Cc 26 Cf 27 Cs 28 Co 29 Cn 30).
+static int gen_cat(int64_t c) {
+  static Value tbl_sym = intern("unicode-category-table");
+  Value t = find_symbol_value(tbl_sym);
+  if (!pvecp(t, PVec::CharTable)) return -1;
+  extern Value char_table_ref_value(Value ct, int64_t c);
+  Value v = char_table_ref_value(t, c);
+  return fixnump(v) ? int(xfixnum(v)) : -1;
 }
-static bool is_upper(int64_t c) { return c != downcase_char(c); }
-static bool is_lower(int64_t c) { return c != upcase_char(c); }
+static bool alphabeticp(int64_t c) { int g = gen_cat(c); return (g >= 1 && g <= 8) || g == 10; }
+static bool alphanumericp(int64_t c) { int g = gen_cat(c); return (g >= 1 && g <= 10); }
+static bool graphicp(int64_t c) { int g = gen_cat(c); return g > 0 && !(g == 23 || g == 24 || g == 25 || g == 26 || g == 28 || g == 30); }
+static bool printablep(int64_t c) { int g = gen_cat(c); return g > 0 && !(g == 26 || g == 28 || g == 30); }
+static bool blankp(int64_t c) { return gen_cat(c) == 23; }
+static bool single_byte_char_p(int64_t c) { return c < 0x100; }
+
+// regex-emacs.c ISxxx macros, one class bit at a time.
+static bool class_bit_test(uint32_t bit, int64_t c) {
+  bool ascii = c < 0x80;
+  switch (bit) {
+    case C_ALPHA: return ascii ? ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) : alphabeticp(c);
+    case C_ALNUM: return ascii ? ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) : alphanumericp(c);
+    case C_DIGIT: return c >= '0' && c <= '9';
+    case C_XDIGIT: return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    case C_CNTRL: return c < ' ';
+    case C_BLANK: return ascii ? (c == ' ' || c == '\t') : blankp(c);
+    case C_GRAPH: return single_byte_char_p(c) ? (c > ' ' && !(c >= 0177 && c <= 0240)) : graphicp(c);
+    case C_PRINT: return single_byte_char_p(c) ? (c >= ' ' && !(c >= 0177 && c <= 0237)) : printablep(c);
+    case C_LOWER: return downcase_char(c) == c && upcase_char(c) != c;
+    case C_UPPER: return downcase_char(c) != c;
+    case C_PUNCT: return ascii ? (c > ' ' && c < 0177 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+                               : syntax_class_of(c) != 2;
+    case C_SPACE: return syntax_class_of(c) == 0;
+    case C_WORD: return syntax_class_of(c) == 2;
+    case C_ASCII: return ascii;
+    case C_NONASCII: return !ascii;
+    case C_UNIBYTE: return single_byte_char_p(c);
+    case C_MULTIBYTE: return !single_byte_char_p(c);
+  }
+  return false;
+}
+
+static const std::pair<const char*, uint32_t> class_names[] = {
+    {"alpha", C_ALPHA}, {"alnum", C_ALNUM}, {"digit", C_DIGIT}, {"xdigit", C_XDIGIT}, {"space", C_SPACE},
+    {"word", C_WORD}, {"punct", C_PUNCT}, {"upper", C_UPPER}, {"lower", C_LOWER}, {"blank", C_BLANK},
+    {"graph", C_GRAPH}, {"print", C_PRINT}, {"cntrl", C_CNTRL}, {"ascii", C_ASCII}, {"nonascii", C_NONASCII},
+    {"multibyte", C_MULTIBYTE}, {"unibyte", C_UNIBYTE}};
+
+// Class bit for a [:NAME:] name (0 if unknown).
+uint32_t char_class_bit(std::string_view name) {
+  for (auto& [n, bit] : class_names) if (name == n) return bit;
+  return 0;
+}
+bool char_class_bit_test(uint32_t bit, int64_t c) { return class_bit_test(bit, c); }
 
 static bool class_test(uint32_t cl, int64_t c) {
-  if ((cl & C_ALPHA) && is_alpha(c)) return true;
-  if ((cl & C_ALNUM) && (is_alpha(c) || (c >= '0' && c <= '9'))) return true;
-  if ((cl & C_DIGIT) && c >= '0' && c <= '9') return true;
-  if ((cl & C_XDIGIT) && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return true;
-  if ((cl & C_SPACE) && syntax_class_of(c) == 0) return true;
-  if ((cl & C_WORD) && syntax_class_of(c) == 2) return true;
-  if ((cl & C_PUNCT) && (c < 0x80 ? (c > 32 && c < 127 && !((c >= '0' && c <= '9') || is_alpha(c)))
-                                   : syntax_class_of(c) != 2)) return true;
-  if ((cl & C_UPPER) && is_upper(c)) return true;
-  if ((cl & C_LOWER) && is_lower(c)) return true;
-  if ((cl & C_BLANK) && (c == ' ' || c == '\t' || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A))) return true;
-  if ((cl & C_GRAPH) && (c < 0x80 ? (c > 32 && c < 127) : true)) return true;
-  if ((cl & C_PRINT) && (c < 0x80 ? (c >= 32 && c < 127) : true)) return true;
-  if ((cl & C_CNTRL) && c < 32) return true;
-  if ((cl & C_ASCII) && c < 0x80) return true;
-  if ((cl & C_NONASCII) && c >= 0x80) return true;
-  if ((cl & C_MULTIBYTE) && c >= 0x100) return true;
-  if ((cl & C_UNIBYTE) && c < 0x100) return true;
+  for (uint32_t m = cl; m; m &= m - 1)
+    if (class_bit_test(m & (~m + 1), c)) return true;
   return false;
 }
 
