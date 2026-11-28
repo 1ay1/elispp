@@ -1,0 +1,517 @@
+// editor/regex.cpp — Emacs regular expressions as a backtracking VM.
+//
+// Syntax follows Emacs exactly: \( \) \| \{m,n\} \N backrefs, shy and
+// explicitly-numbered groups, [[:class:]], \w \W \sC \SC \cC, \` \' \= \b
+// \B \< \> \_< \_>, greedy and lazy repetition, and the context rules for
+// when ^ $ * + ? are special. Matching is leftmost-first like Emacs, with
+// Emacs's empty-loop rule (one empty iteration is allowed, then exit).
+#include "editor/regex.hpp"
+#include <unordered_map>
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+namespace el {
+
+int syntax_class_of(int64_t c);   // editor/search.cpp: 0 ws,1 punct,2 word,3 symbol,4 open,5 close,...
+
+enum Op : uint8_t {
+  CHAR, ANY, SET, NSET, SPLIT, JMP, SAVE, MATCH, BOL, EOL, BUFBEG, BUFEND, POINT,
+  WORDB, NWORDB, WORDBEG, WORDEND, SYMBEG, SYMEND, SYNTAX, NSYNTAX, CATEGORY, NCATEGORY,
+  BACKREF, LOOP_MARK, LOOP_CHECK
+};
+
+struct Regex::Inst {
+  Op op;
+  int32_t a = 0, b = 0;   // SPLIT: a preferred, b alternate; JMP: a; SAVE: a=slot; CHAR: a=char
+};
+
+struct Regex::CharSet {
+  std::vector<std::pair<int64_t, int64_t>> ranges;
+  uint32_t classes = 0;   // bitmask of [:class:]
+  bool test(int64_t c, bool fold) const;
+};
+
+enum Cls : uint32_t {
+  C_ALPHA = 1, C_ALNUM = 2, C_DIGIT = 4, C_XDIGIT = 8, C_SPACE = 16, C_WORD = 32, C_PUNCT = 64,
+  C_UPPER = 128, C_LOWER = 256, C_BLANK = 512, C_GRAPH = 1024, C_PRINT = 2048, C_CNTRL = 4096,
+  C_ASCII = 8192, C_NONASCII = 16384, C_MULTIBYTE = 32768, C_UNIBYTE = 65536
+};
+
+static bool is_alpha(int64_t c) {
+  if (c < 0x80) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  return syntax_class_of(c) == 2;
+}
+static bool is_upper(int64_t c) { return c != downcase_char(c); }
+static bool is_lower(int64_t c) { return c != upcase_char(c); }
+
+static bool class_test(uint32_t cl, int64_t c) {
+  if ((cl & C_ALPHA) && is_alpha(c)) return true;
+  if ((cl & C_ALNUM) && (is_alpha(c) || (c >= '0' && c <= '9'))) return true;
+  if ((cl & C_DIGIT) && c >= '0' && c <= '9') return true;
+  if ((cl & C_XDIGIT) && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return true;
+  if ((cl & C_SPACE) && syntax_class_of(c) == 0) return true;
+  if ((cl & C_WORD) && syntax_class_of(c) == 2) return true;
+  if ((cl & C_PUNCT) && (c < 0x80 ? (c > 32 && c < 127 && !((c >= '0' && c <= '9') || is_alpha(c)))
+                                   : syntax_class_of(c) != 2)) return true;
+  if ((cl & C_UPPER) && is_upper(c)) return true;
+  if ((cl & C_LOWER) && is_lower(c)) return true;
+  if ((cl & C_BLANK) && (c == ' ' || c == '\t' || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A))) return true;
+  if ((cl & C_GRAPH) && (c < 0x80 ? (c > 32 && c < 127) : true)) return true;
+  if ((cl & C_PRINT) && (c < 0x80 ? (c >= 32 && c < 127) : true)) return true;
+  if ((cl & C_CNTRL) && c < 32) return true;
+  if ((cl & C_ASCII) && c < 0x80) return true;
+  if ((cl & C_NONASCII) && c >= 0x80) return true;
+  if ((cl & C_MULTIBYTE) && c >= 0x100) return true;
+  if ((cl & C_UNIBYTE) && c < 0x100) return true;
+  return false;
+}
+
+bool Regex::CharSet::test(int64_t c, bool fold) const {
+  auto in = [&](int64_t x) {
+    for (auto& [lo, hi] : ranges) if (x >= lo && x <= hi) return true;
+    return classes && class_test(classes, x);
+  };
+  if (in(c)) return true;
+  if (fold) {
+    int64_t d = downcase_char(c), u = upcase_char(c);
+    if (d != c && in(d)) return true;
+    if (u != c && in(u)) return true;
+  }
+  return false;
+}
+
+[[noreturn]] static void bad(const char* msg) { xsignal1(Qinvalid_regexp, make_string_auto(msg)); }
+
+// ------------------------------------------------------------ compiler
+struct RegexCompiler {
+  Regex& re;
+  const std::vector<int64_t>& p;
+  size_t i = 0;
+  int next_group = 1;
+
+  using Prog = std::vector<Regex::Inst>;
+
+  bool at(int64_t c) const { return i < p.size() && p[i] == c; }
+  bool at2(int64_t a, int64_t b) const { return i + 1 < p.size() && p[i] == a && p[i + 1] == b; }
+
+  // Alternation: a\|b → SPLIT L1 L2; L1: a; JMP end; L2: b
+  Prog alt(bool top) {
+    std::vector<Prog> branches;
+    branches.push_back(seq());
+    while (at2('\\', '|')) {
+      i += 2;
+      branches.push_back(seq());
+    }
+    if (!top && !at2('\\', ')')) bad("Unmatched ( or \\(");
+    if (branches.size() == 1) return std::move(branches[0]);
+    // Build right-nested alternation.
+    Prog out = std::move(branches.back());
+    for (size_t k = branches.size() - 1; k-- > 0;) {
+      Prog& b = branches[k];
+      Prog n;
+      n.push_back({SPLIT, 1, int32_t(b.size()) + 2});
+      relocate_append(n, b, 1);
+      n.push_back({JMP, int32_t(out.size()) + 1, 0});
+      relocate_append(n, out, int32_t(n.size()));
+      out = std::move(n);
+    }
+    return out;
+  }
+
+  // Append `src` (with relative jump targets) into `dst` at offset `base`.
+  // Jump targets inside programs are relative offsets from the instruction.
+  static void relocate_append(Prog& dst, const Prog& src, int32_t) { dst.insert(dst.end(), src.begin(), src.end()); }
+
+  Prog seq() {
+    Prog out;
+    bool start = true;   // context for ^ and * being special
+    while (i < p.size()) {
+      if (at2('\\', '|') || at2('\\', ')')) break;
+      size_t atom_start = out.size();
+      Prog atom;
+      int64_t c = p[i];
+      if (c == '^' && start) { ++i; atom.push_back({BOL}); out.insert(out.end(), atom.begin(), atom.end()); continue; }
+      if (c == '$' && dollar_special()) { ++i; atom.push_back({EOL}); out.insert(out.end(), atom.begin(), atom.end()); start = false; continue; }
+      if ((c == '*' || c == '+' || c == '?') && start) { ++i; atom.push_back({CHAR, int32_t(c)}); }
+      else if (!parse_atom(atom)) break;
+      start = false;
+      (void)atom_start;
+      // Postfix operators.
+      for (;;) {
+        if (at('*') || at('+') || at('?')) {
+          int64_t op = p[i++];
+          bool lazy = false;
+          if (at('?')) { ++i; lazy = true; }
+          atom = repeat(atom, op == '+' ? 1 : 0, op == '?' ? 1 : -1, lazy);
+          continue;
+        }
+        if (at2('\\', '{')) {
+          i += 2;
+          int64_t lo = 0, hi = -1;
+          bool have_lo = false;
+          while (at('0') || (i < p.size() && p[i] > '0' && p[i] <= '9')) { lo = lo * 10 + (p[i++] - '0'); have_lo = true; }
+          if (at(',')) {
+            ++i;
+            if (i < p.size() && p[i] >= '0' && p[i] <= '9') { hi = 0; while (i < p.size() && p[i] >= '0' && p[i] <= '9') hi = hi * 10 + (p[i++] - '0'); }
+          } else hi = have_lo ? lo : 0;
+          if (!at2('\\', '}')) bad("Invalid content of \\{\\}");
+          i += 2;
+          if (hi >= 0 && hi < lo) bad("Invalid content of \\{\\}");
+          if (lo > 65535 || hi > 65535) bad("Regular expression too big");
+          atom = repeat(atom, lo, hi, false);
+          continue;
+        }
+        break;
+      }
+      out.insert(out.end(), atom.begin(), atom.end());
+    }
+    return out;
+  }
+
+  bool dollar_special() const {
+    return i + 1 == p.size() || (i + 2 < p.size() + 0 && p[i + 1] == '\\' && i + 2 < p.size() && (p[i + 2] == ')' || p[i + 2] == '|'));
+  }
+
+  // Program jumps use relative offsets (target = pc + a), so fragments can be
+  // concatenated and duplicated freely.
+  Prog repeat(const Prog& body, int64_t lo, int64_t hi, bool lazy) {
+    Prog out;
+    for (int64_t k = 0; k < lo; ++k) out.insert(out.end(), body.begin(), body.end());
+    if (hi < 0) {
+      // L: SPLIT +1 / exit ; MARK ; body ; CHECK ; JMP L
+      int32_t blen = int32_t(body.size());
+      int32_t total = 1 + 1 + blen + 1 + 1;
+      int32_t reg = re.nregs_++;
+      out.push_back(lazy ? Regex::Inst{SPLIT, total, 1} : Regex::Inst{SPLIT, 1, total});
+      out.push_back({LOOP_MARK, reg, 0});
+      out.insert(out.end(), body.begin(), body.end());
+      out.push_back({LOOP_CHECK, reg, 2});     // if no progress: skip the back-jump (exit)
+      out.push_back({JMP, -(total - 1), 0});
+      return out;
+    }
+    for (int64_t k = lo; k < hi; ++k) {
+      int32_t blen = int32_t(body.size());
+      // Each optional copy: SPLIT body/skip. Nested so later copies only try after earlier match.
+      out.push_back(lazy ? Regex::Inst{SPLIT, blen + 1, 1} : Regex::Inst{SPLIT, 1, blen + 1});
+      out.insert(out.end(), body.begin(), body.end());
+    }
+    return out;
+  }
+
+  bool parse_atom(Prog& out) {
+    int64_t c = p[i];
+    if (c == '.') { ++i; out.push_back({ANY}); return true; }
+    if (c == '[') { ++i; parse_set(out); return true; }
+    if (c != '\\') { ++i; out.push_back({CHAR, int32_t(c)}); return true; }
+    if (i + 1 >= p.size()) bad("Trailing backslash");
+    int64_t d = p[i + 1];
+    i += 2;
+    switch (d) {
+      case '(': {
+        int group = 0;
+        bool shy = false;
+        if (at('?')) {
+          ++i;
+          if (at(':')) { ++i; shy = true; }
+          else {
+            int n = 0;
+            while (i < p.size() && p[i] >= '0' && p[i] <= '9') n = n * 10 + int(p[i++] - '0');
+            if (!at(':') || n == 0) bad("Invalid \\(? construct");
+            ++i;
+            group = n;
+            if (n >= next_group) next_group = n + 1;
+          }
+        }
+        if (!shy && group == 0) group = next_group++;
+        if (group >= re.ngroups_) re.ngroups_ = group + 1;
+        Prog inner = alt(false);
+        i += 2;   // skip \)
+        if (!shy) out.push_back({SAVE, 2 * group});
+        out.insert(out.end(), inner.begin(), inner.end());
+        if (!shy) out.push_back({SAVE, 2 * group + 1});
+        if (inner.empty() && shy) {}
+        return true;
+      }
+      case ')': bad("Unmatched ) or \\)");
+      case '`': out.push_back({BUFBEG}); return true;
+      case '\'': out.push_back({BUFEND}); return true;
+      case '=': out.push_back({POINT}); return true;
+      case 'b': out.push_back({WORDB}); return true;
+      case 'B': out.push_back({NWORDB}); return true;
+      case '<': out.push_back({WORDBEG}); return true;
+      case '>': out.push_back({WORDEND}); return true;
+      case '_':
+        if (at('<')) { ++i; out.push_back({SYMBEG}); return true; }
+        if (at('>')) { ++i; out.push_back({SYMEND}); return true; }
+        bad("Invalid \\_ construct");
+      case 'w': out.push_back({SYNTAX, 2}); return true;
+      case 'W': out.push_back({NSYNTAX, 2}); return true;
+      case 's':
+      case 'S': {
+        if (i >= p.size()) bad("Invalid syntax designator");
+        int cls = syntax_code(p[i++]);
+        out.push_back({d == 's' ? SYNTAX : NSYNTAX, cls});
+        return true;
+      }
+      case 'c':
+      case 'C': {
+        if (i >= p.size()) bad("Invalid category designator");
+        out.push_back({d == 'c' ? CATEGORY : NCATEGORY, int32_t(p[i++])});
+        return true;
+      }
+      default:
+        if (d >= '1' && d <= '9') {
+          int g = int(d - '0');
+          if (g >= next_group && g >= re.ngroups_) bad("Invalid back reference");
+          out.push_back({BACKREF, g});
+          return true;
+        }
+        out.push_back({CHAR, int32_t(d)});
+        return true;
+    }
+  }
+
+  static int syntax_code(int64_t c) {
+    switch (c) {
+      case '-': case ' ': return 0;
+      case '.': return 1;
+      case 'w': return 2;
+      case '_': return 3;
+      case '(': return 4;
+      case ')': return 5;
+      case '"': return 7;
+      case '\\': return 9;
+      case '<': return 11;
+      case '>': return 12;
+      case '\'': return 6;
+      case '$': return 8;
+      case '/': return 10;
+      case '@': return 13;
+      case '!': return 14;
+      case '|': return 15;
+      default: bad("Invalid syntax designator");
+    }
+  }
+
+  void parse_set(Prog& out) {
+    Regex::CharSet cs;
+    bool neg = false;
+    if (at('^')) { ++i; neg = true; }
+    bool first = true;
+    for (;;) {
+      if (i >= p.size()) bad("Unmatched [ or [^");
+      int64_t c = p[i];
+      if (c == ']' && !first) { ++i; break; }
+      first = false;
+      if (c == '[' && i + 1 < p.size() && p[i + 1] == ':') {
+        size_t j = i + 2;
+        std::string name;
+        while (j < p.size() && p[j] != ':') name.push_back(char(p[j++]));
+        if (j + 1 < p.size() && p[j + 1] == ']') {
+          static const std::pair<const char*, uint32_t> names[] = {
+              {"alpha", C_ALPHA}, {"alnum", C_ALNUM}, {"digit", C_DIGIT}, {"xdigit", C_XDIGIT},
+              {"space", C_SPACE}, {"word", C_WORD}, {"punct", C_PUNCT}, {"upper", C_UPPER},
+              {"lower", C_LOWER}, {"blank", C_BLANK}, {"graph", C_GRAPH}, {"print", C_PRINT},
+              {"cntrl", C_CNTRL}, {"ascii", C_ASCII}, {"nonascii", C_NONASCII},
+              {"multibyte", C_MULTIBYTE}, {"unibyte", C_UNIBYTE}};
+          bool ok = false;
+          for (auto& [n, bit] : names) if (name == n) { cs.classes |= bit; ok = true; }
+          if (!ok) bad("Invalid character class name");
+          i = j + 2;
+          continue;
+        }
+      }
+      ++i;
+      if (at('-') && i + 1 < p.size() && p[i + 1] != ']') {
+        int64_t hi = p[i + 1];
+        i += 2;
+        if (hi >= c) cs.ranges.push_back({c, hi});
+        continue;
+      }
+      cs.ranges.push_back({c, c});
+    }
+    re.sets_.push_back(std::move(cs));
+    out.push_back({neg ? NSET : SET, int32_t(re.sets_.size() - 1)});
+  }
+};
+
+std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
+  static std::unordered_map<std::string, std::shared_ptr<Regex>> cache[2];
+  std::string key(xstring(pattern)->sv());
+  auto& c = cache[fold ? 1 : 0];
+  if (auto it = c.find(key); it != c.end()) return it->second;
+  auto re = std::make_shared<Regex>();
+  re->fold_ = fold;
+  std::vector<int64_t> chars = string_to_chars(pattern);
+  RegexCompiler rc{*re, chars};
+  auto prog = rc.alt(true);
+  if (rc.i < chars.size()) bad("Unmatched ) or \\)");
+  re->prog_ = std::move(prog);
+  re->prog_.push_back({MATCH});
+  re->anchored_start_ = !re->prog_.empty() && re->prog_[0].op == BUFBEG;
+  if (c.size() > 4096) c.clear();
+  c.emplace(std::move(key), re);
+  return re;
+}
+
+// ------------------------------------------------------------ matcher
+static bool word_at(const Subject& s, int64_t i) {
+  return i >= 0 && i < int64_t(s.text.size()) && syntax_class_of(s.text[size_t(i)]) == 2;
+}
+static bool symc_at(const Subject& s, int64_t i) {
+  if (i < 0 || i >= int64_t(s.text.size())) return false;
+  int k = syntax_class_of(s.text[size_t(i)]);
+  return k == 2 || k == 3;
+}
+
+bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector<int64_t>& groups) const {
+  struct Choice { int32_t pc; int64_t pos; int32_t undo_reg; int64_t undo_val; };
+  // Registers: 2*ngroups capture slots, then loop marks.
+  int nreg = 2 * ngroups_ + nregs_;
+  std::vector<int64_t> regs(size_t(nreg), -1);
+  std::vector<Choice> stack;
+  stack.push_back({0, start, -1, 0});
+  const auto& text = s.text;
+  auto eqc = [&](int64_t a, int64_t b) {
+    return a == b || (fold_ && downcase_char(a) == downcase_char(b));
+  };
+  int64_t steps = 0;
+  while (!stack.empty()) {
+    Choice ch = stack.back();
+    stack.pop_back();
+    if (ch.pc < 0) {   // undo record
+      regs[size_t(ch.undo_reg)] = ch.undo_val;
+      continue;
+    }
+    int32_t pc = ch.pc;
+    int64_t pos = ch.pos;
+    for (;;) {
+      if (++steps > 200000000) xsignal1(Qerror, make_string_auto("Stack overflow in regexp matcher"));
+      const Inst& in = prog_[size_t(pc)];
+      bool ok = true;
+      switch (in.op) {
+        case CHAR:
+          if (pos < limit && eqc(text[size_t(pos)], in.a)) { ++pos; ++pc; } else ok = false;
+          break;
+        case ANY:
+          if (pos < limit && text[size_t(pos)] != U'\n') { ++pos; ++pc; } else ok = false;
+          break;
+        case SET:
+          if (pos < limit && sets_[size_t(in.a)].test(text[size_t(pos)], fold_)) { ++pos; ++pc; } else ok = false;
+          break;
+        case NSET:
+          if (pos < limit && !sets_[size_t(in.a)].test(text[size_t(pos)], fold_)) { ++pos; ++pc; } else ok = false;
+          break;
+        case SPLIT:
+          stack.push_back({pc + in.b, pos, -1, 0});
+          pc += in.a;
+          break;
+        case JMP: pc += in.a; break;
+        case SAVE:
+          stack.push_back({-1, 0, in.a, regs[size_t(in.a)]});
+          regs[size_t(in.a)] = pos;
+          ++pc;
+          break;
+        case LOOP_MARK: {
+          int r = 2 * ngroups_ + in.a;
+          stack.push_back({-1, 0, r, regs[size_t(r)]});
+          regs[size_t(r)] = pos;
+          ++pc;
+          break;
+        }
+        case LOOP_CHECK: {
+          int r = 2 * ngroups_ + in.a;
+          pc += regs[size_t(r)] == pos ? in.b : 1;   // empty iteration: leave the loop
+          break;
+        }
+        case BOL:
+          if (pos == 0 || text[size_t(pos - 1)] == U'\n') ++pc; else ok = false;
+          break;
+        case EOL:
+          if (pos == limit || pos == int64_t(text.size()) || text[size_t(pos)] == U'\n') ++pc; else ok = false;
+          break;
+        case BUFBEG: if (pos == 0) ++pc; else ok = false; break;
+        case BUFEND: if (pos == limit) ++pc; else ok = false; break;
+        case POINT: if (pos == s.point) ++pc; else ok = false; break;
+        case WORDB:
+          if (word_at(s, pos - 1) != word_at(s, pos)) ++pc; else ok = false;
+          break;
+        case NWORDB:
+          if (word_at(s, pos - 1) == word_at(s, pos)) ++pc; else ok = false;
+          break;
+        case WORDBEG:
+          if (!word_at(s, pos - 1) && word_at(s, pos)) ++pc; else ok = false;
+          break;
+        case WORDEND:
+          if (word_at(s, pos - 1) && !word_at(s, pos)) ++pc; else ok = false;
+          break;
+        case SYMBEG:
+          if (!symc_at(s, pos - 1) && symc_at(s, pos)) ++pc; else ok = false;
+          break;
+        case SYMEND:
+          if (symc_at(s, pos - 1) && !symc_at(s, pos)) ++pc; else ok = false;
+          break;
+        case SYNTAX:
+          if (pos < limit && syntax_class_of(text[size_t(pos)]) == in.a) { ++pos; ++pc; } else ok = false;
+          break;
+        case NSYNTAX:
+          if (pos < limit && syntax_class_of(text[size_t(pos)]) != in.a) { ++pos; ++pc; } else ok = false;
+          break;
+        case CATEGORY:
+        case NCATEGORY: {
+          if (pos >= limit) { ok = false; break; }
+          int64_t c = text[size_t(pos)];
+          bool hit;
+          switch (in.a) {
+            case 'a': hit = c < 0x80; break;
+            case 'l': hit = c >= 0x80 && c < 0x100; break;
+            case 'g': hit = c >= 0x370 && c < 0x400; break;
+            case 'y': hit = c >= 0x400 && c < 0x530; break;
+            case 'j': case 'C': case 'c': case 'h': hit = c >= 0x3000 && c < 0xA000; break;
+            case '^': hit = c >= 0x300 && c < 0x370; break;
+            case '|': hit = c >= 0x2E80; break;
+            default: hit = c >= 0x80; break;
+          }
+          if (hit == (in.op == CATEGORY)) { ++pos; ++pc; } else ok = false;
+          break;
+        }
+        case BACKREF: {
+          int64_t b = regs[size_t(2 * in.a)], e = regs[size_t(2 * in.a + 1)];
+          if (b < 0 || e < 0) { ok = false; break; }
+          int64_t len = e - b;
+          if (pos + len > limit) { ok = false; break; }
+          for (int64_t k = 0; k < len && ok; ++k) ok = eqc(text[size_t(b + k)], text[size_t(pos + k)]);
+          if (ok) { pos += len; ++pc; }
+          break;
+        }
+        case MATCH:
+          groups.assign(regs.begin(), regs.begin() + 2 * ngroups_);
+          groups[0] = start;
+          groups[1] = pos;
+          return true;
+      }
+      if (!ok) break;
+    }
+  }
+  return false;
+}
+
+int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64_t limit,
+                      std::vector<int64_t>& groups) const {
+  // Fast prefilter: literal first char.
+  int32_t first_char = -1;
+  if (!prog_.empty() && prog_[0].op == CHAR && !fold_) first_char = prog_[0].a;
+  if (start <= last_start) {
+    for (int64_t p = start; p <= last_start; ++p) {
+      if (first_char >= 0 && (p >= limit || int64_t(s.text[size_t(p)]) != first_char)) continue;
+      if (match_at(s, p, limit, groups)) return p;
+      if (anchored_start_) break;
+    }
+  } else {
+    for (int64_t p = start; p >= last_start; --p)
+      if (match_at(s, p, limit, groups)) return p;
+  }
+  return -1;
+}
+
+}  // namespace el

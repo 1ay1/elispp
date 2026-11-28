@@ -1,0 +1,46 @@
+#pragma once
+#include <string_view>
+#include "core/value.hpp"
+
+namespace el {
+
+// Reads Lisp objects from text in Emacs internal encoding.
+class Reader {
+ public:
+  Reader(std::string_view text, bool multibyte, size_t pos = 0) : s_(text), pos_(pos), multibyte_(multibyte) {}
+  // Returns false at end of input (after skipping whitespace/comments).
+  bool next(Value* out);
+  Value read_one();        // signals end-of-file if empty
+  size_t pos() const { return pos_; }
+  // Char index of current position (for read-from-string).
+  int64_t char_pos() const;
+  bool lexical_cookie() const;   // scans the first line for -*- lexical-binding: t -*-
+
+ private:
+  std::string_view s_;
+  size_t pos_;
+  bool multibyte_;
+  struct Label { int64_t n; Value placeholder; Value obj; bool done; };
+  std::vector<Label>* labels_ = nullptr;
+
+  int peek() const { return pos_ < s_.size() ? (unsigned char)s_[pos_] : -1; }
+  int get() { return pos_ < s_.size() ? (unsigned char)s_[pos_++] : -1; }
+  int64_t get_char();   // decodes one character
+  void skip_ws();
+  [[noreturn]] void invalid(std::string_view what);
+  [[noreturn]] void eof();
+  Value read0();
+  Value read_list(char close);
+  Value read_vector_items(char close);
+  Value read_string();
+  Value read_char_literal();
+  int64_t read_escape(bool in_string, bool* force_mb, bool* force_sb, bool* ignore);
+  Value read_atom(int first);
+  Value read_hash();
+  Value read_radix(int base);
+  Value substitute(Value tree, Value placeholder, Value obj, int depth);
+};
+
+Value parse_number(std::string_view s, int base, bool lax);
+
+}  // namespace el

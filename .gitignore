@@ -1,0 +1,6 @@
+/build/
+/build-*/
+compile_commands.json
+*.elc
+.cache/
+perf.data*

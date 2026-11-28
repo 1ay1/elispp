@@ -1,0 +1,484 @@
+// editor/search.cpp — string-match, buffer searches, match data, replace-match, syntax.
+#include <algorithm>
+#include "editor/buffer.hpp"
+#include "editor/regex.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+namespace el {
+
+// ------------------------------------------------------------ syntax
+// Standard syntax table for ASCII, exactly as GNU Emacs initializes it.
+static constexpr char kAsciiSyntax[] =
+    ".........  .  .................. .\".ww_.()__._._wwwwwwwwww..___..wwwwwwwwwwwwwwwwwwwwwwwwww(\\)._."
+    "wwwwwwwwwwwwwwwwwwwwwwwwww(_)..";
+static_assert(sizeof(kAsciiSyntax) == 129);
+
+static int code_of(char c) {
+  switch (c) {
+    case ' ': return 0;
+    case '.': return 1;
+    case 'w': return 2;
+    case '_': return 3;
+    case '(': return 4;
+    case ')': return 5;
+    case '"': return 7;
+    case '\\': return 9;
+    default: return 1;
+  }
+}
+
+int syntax_class_of(int64_t c) {
+  if (c < 128) return code_of(kAsciiSyntax[c]);
+  if (c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200B) || c == 0x202F || c == 0x205F) return 0;
+  if ((c >= 0xA1 && c <= 0xBF && c != 0xAA && c != 0xB5 && c != 0xBA) || c == 0xD7 || c == 0xF7) return 1;
+  if ((c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E) || (c >= 0x3001 && c <= 0x3003) ||
+      (c >= 0x3008 && c <= 0x3011) || (c >= 0xFF01 && c <= 0xFF0F))
+    return 1;
+  if (c > 0x3FFF7F) return 1;   // raw bytes
+  return 2;
+}
+
+static const char kClassChars[] = " .w_()'\"$\\/<>@!|";
+
+// ------------------------------------------------------------ match data
+static std::vector<int64_t> match_regs;   // -1 = unset
+static Value match_object = Qnil;         // string, buffer, or nil
+static Value match_buffer = Qnil;
+
+void mark_search_roots(Tracer& t) {
+  t.mark(match_object);
+  t.mark(match_buffer);
+}
+
+static bool case_fold() {
+  Value v = find_symbol_value(Q<"case-fold-search">);
+  return !nilp(v) && !(v == Qunbound);
+}
+
+static std::u32string to_u32(Value s) {
+  std::u32string out;
+  for (int64_t c : string_to_chars(s)) out.push_back(char32_t(c));
+  return out;
+}
+
+static void set_match(const std::vector<int64_t>& g, int64_t offset, Value obj) {
+  match_regs = g;
+  for (auto& x : match_regs)
+    if (x >= 0) x += offset;
+  match_object = obj;
+}
+
+static Value string_match(Value re, Value str, Value start, bool modify) {
+  check_string(re);
+  check_string(str);
+  auto rx = Regex::compile(re, case_fold());
+  std::u32string text = to_u32(str);
+  int64_t n = int64_t(text.size());
+  int64_t st = 0;
+  if (!nilp(start)) {
+    st = as<Fixnum>(start).get();
+    if (st < 0) st += n;
+    if (st < 0 || st > n) args_out_of_range(str, start);
+  }
+  Subject s{text};
+  std::vector<int64_t> g;
+  int64_t pos = rx->search(s, st, n, n, g);
+  if (pos < 0) return Qnil;
+  if (modify) set_match(g, 0, str);
+  return make_fixnum(pos);
+}
+
+// Search the accessible region of the current buffer.
+static Value buffer_search(Value re, Value bound, Value noerror, Value count, bool forward, bool regexp) {
+  BufferObj* b = current_buffer();
+  int64_t n = count.bits && !nilp(count) ? as<Fixnum>(count).get() : 1;
+  if (n < 0) { forward = !forward; n = -n; }
+  int64_t lim;
+  if (nilp(bound)) lim = forward ? b->zv : b->begv;
+  else {
+    lim = position_arg(bound);
+    if (forward ? lim < b->pt : lim > b->pt) error("Invalid search bound (wrong side of point)");
+    lim = std::clamp(lim, b->begv, b->zv);
+  }
+  Value pattern = re;
+  if (!regexp) pattern = funcall_lisp(Q<"regexp-quote">, {re});
+  auto rx = Regex::compile(pattern, case_fold());
+  std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
+  Subject s{view, b->pt - b->begv, true};
+  int64_t origin = b->begv;
+  std::vector<int64_t> g;
+  int64_t pt = b->pt;
+  for (int64_t k = 0; k < n; ++k) {
+    int64_t found;
+    if (forward) {
+      found = rx->search(s, pt - origin, lim - origin, lim - origin, g);
+      if (found >= 0) {
+        pt = g[1] + origin;
+        if (g[1] == g[0] && k + 1 < n) ++pt;
+      }
+    } else {
+      // Backward: find a match starting at or before pt that ends <= original pt.
+      found = -1;
+      for (int64_t p = pt - origin; p >= lim - origin; --p) {
+        if (rx->match_at(s, p, pt - origin, g)) { found = p; break; }
+      }
+      if (found >= 0) pt = g[0] + origin;
+    }
+    if (found < 0) {
+      if (nilp(noerror)) xsignal1(Q<"search-failed">, re);
+      if (!(noerror == Qt)) b->pt = lim;
+      return Qnil;
+    }
+  }
+  set_match(g, origin, current_buffer_value());
+  b->pt = pt;
+  return make_fixnum(pt);
+}
+
+static Value match_pos(Value n, bool end) {
+  int64_t k = as<Natnum>(n).get();
+  size_t idx = size_t(2 * k + (end ? 1 : 0));
+  if (idx >= match_regs.size() || match_regs[idx] < 0) return Qnil;
+  return make_fixnum(match_regs[idx]);
+}
+
+// ------------------------------------------------------------ replace-match
+static Value substitute_newtext(Value newtext, bool literal, const std::vector<int64_t>& chars_of_subject,
+                                bool subject_is_string, Value subject) {
+  if (literal) return newtext;
+  std::vector<int64_t> in = string_to_chars(newtext), out;
+  auto group_text = [&](int g) {
+    size_t i = size_t(2 * g);
+    if (i + 1 >= match_regs.size() || match_regs[i] < 0) return;
+    int64_t a = match_regs[i], e = match_regs[i + 1];
+    if (subject_is_string) {
+      for (int64_t k = a; k < e; ++k) out.push_back(chars_of_subject[size_t(k)]);
+    } else {
+      BufferObj* b = current_buffer();
+      for (int64_t k = a; k < e; ++k) out.push_back(int64_t(b->text[size_t(k - 1)]));
+    }
+  };
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] != '\\') { out.push_back(in[i]); continue; }
+    if (++i >= in.size()) error("Invalid use of `\\' in replacement text");
+    int64_t c = in[i];
+    if (c == '&') group_text(0);
+    else if (c >= '0' && c <= '9') group_text(int(c - '0'));
+    else if (c == '\\') out.push_back('\\');
+    else if (c == '?') error("(replace-match) \\? in replacement text");
+    else error("Invalid use of `\\' in replacement text");
+  }
+  (void)subject;
+  return chars_to_string(out);
+}
+
+static Value apply_case(Value text, const std::vector<int64_t>& matched) {
+  bool some_lower = false, some_upper = false, some_nonupper_initial = false, some_multi = false;
+  int64_t prev = '\n';
+  for (int64_t c : matched) {
+    bool prev_word = syntax_class_of(prev) == 2;
+    if (c != upcase_char(c)) {
+      some_lower = true;
+      if (!prev_word) some_nonupper_initial = true;
+      else some_multi = true;
+    } else if (c != downcase_char(c)) {
+      some_upper = true;
+      if (prev_word) some_multi = true;
+    } else if (!prev_word) {
+      some_nonupper_initial = true;
+    }
+    prev = c;
+  }
+  if (!some_lower && some_multi) return funcall_lisp(Q<"upcase">, {text});
+  if (!some_nonupper_initial && some_multi) return funcall_lisp(Q<"upcase-initials">, {text});
+  if (!some_nonupper_initial && some_upper) return funcall_lisp(Q<"upcase">, {text});
+  return text;
+}
+
+static Value replace_match(Value newtext, Value fixedcase, Value literal, Value string, Value subexp) {
+  check_string(newtext);
+  int sub = nilp(subexp) ? 0 : int(as<Natnum>(subexp).get());
+  size_t i = size_t(2 * sub);
+  if (i + 1 >= match_regs.size() || match_regs[i] < 0) {
+    if (sub == 0) error("replace-match called before any match found");
+    xsignal2(Qargs_out_of_range, subexp, make_fixnum(int64_t(match_regs.size() / 2)));
+  }
+  int64_t a = match_regs[i], e = match_regs[i + 1];
+  bool is_string = !nilp(string);
+  std::vector<int64_t> subj = is_string ? string_to_chars(string) : std::vector<int64_t>{};
+  if (is_string && (a > int64_t(subj.size()) || e > int64_t(subj.size()))) args_out_of_range(make_fixnum(a), make_fixnum(e));
+  Value rep = substitute_newtext(newtext, !nilp(literal), subj, is_string, string);
+  if (nilp(fixedcase)) {
+    std::vector<int64_t> matched;
+    if (is_string) matched.assign(subj.begin() + a, subj.begin() + e);
+    else {
+      BufferObj* b = current_buffer();
+      for (int64_t k = a; k < e; ++k) matched.push_back(int64_t(b->text[size_t(k - 1)]));
+    }
+    rep = apply_case(rep, matched);
+  }
+  if (is_string) {
+    std::vector<int64_t> out(subj.begin(), subj.begin() + a);
+    for (int64_t c : string_to_chars(rep)) out.push_back(c);
+    out.insert(out.end(), subj.begin() + e, subj.end());
+    return chars_to_string(out);
+  }
+  BufferObj* b = current_buffer();
+  int64_t delta = xstring(rep)->size - (e - a);
+  funcall_lisp(Q<"goto-char">, {make_fixnum(a)});
+  funcall_lisp(Q<"delete-region">, {make_fixnum(a), make_fixnum(e)});
+  funcall_lisp(Q<"insert">, {rep});
+  // Adjust match data like Emacs: positions after the replaced region shift.
+  for (size_t k = 0; k < match_regs.size(); ++k) {
+    if (match_regs[k] < 0) continue;
+    if (k == i + 1) match_regs[k] = a + xstring(rep)->size;
+    else if (match_regs[k] >= e) match_regs[k] += delta;
+  }
+  b->pt = a + xstring(rep)->size;
+  return Qnil;
+}
+
+// ------------------------------------------------------------ skip-chars
+struct SkipSet {
+  bool neg = false;
+  std::vector<std::pair<int64_t, int64_t>> ranges;
+  bool test(int64_t c) const {
+    bool in = false;
+    for (auto& [a, b] : ranges) if (c >= a && c <= b) { in = true; break; }
+    return in != neg;
+  }
+};
+
+static SkipSet parse_skip(Value spec) {
+  std::vector<int64_t> s = string_to_chars(spec);
+  SkipSet set;
+  size_t i = 0;
+  if (i < s.size() && s[i] == '^') { set.neg = true; ++i; }
+  while (i < s.size()) {
+    int64_t c = s[i];
+    if (c == '[' && i + 1 < s.size() && s[i + 1] == ':') {
+      size_t j = s.size();
+      for (size_t k = i + 2; k + 1 < s.size(); ++k) if (s[k] == ':' && s[k + 1] == ']') { j = k; break; }
+      if (j < s.size()) {
+        std::string name;
+        for (size_t k = i + 2; k < j; ++k) name.push_back(char(s[k]));
+        if (name == "alpha") { set.ranges.push_back({'a', 'z'}); set.ranges.push_back({'A', 'Z'}); set.ranges.push_back({0xC0, 0x3FFF7F}); }
+        else if (name == "alnum") { set.ranges.push_back({'a', 'z'}); set.ranges.push_back({'A', 'Z'}); set.ranges.push_back({'0', '9'}); set.ranges.push_back({0xC0, 0x3FFF7F}); }
+        else if (name == "digit") set.ranges.push_back({'0', '9'});
+        else if (name == "space") { set.ranges.push_back({' ', ' '}); set.ranges.push_back({'\t', '\r'}); }
+        else if (name == "blank") { set.ranges.push_back({' ', ' '}); set.ranges.push_back({'\t', '\t'}); }
+        else if (name == "upper") set.ranges.push_back({'A', 'Z'});
+        else if (name == "lower") set.ranges.push_back({'a', 'z'});
+        else if (name == "word") { set.ranges.push_back({'a', 'z'}); set.ranges.push_back({'A', 'Z'}); set.ranges.push_back({'0', '9'}); }
+        else if (name == "xdigit") { set.ranges.push_back({'0', '9'}); set.ranges.push_back({'a', 'f'}); set.ranges.push_back({'A', 'F'}); }
+        else if (name == "ascii") set.ranges.push_back({0, 127});
+        else if (name == "nonascii") set.ranges.push_back({128, 0x3FFFFF});
+        else if (name == "punct") { set.ranges.push_back({'!', '/'}); set.ranges.push_back({':', '@'}); set.ranges.push_back({'[', '`'}); set.ranges.push_back({'{', '~'}); }
+        i = j + 2;
+        continue;
+      }
+    }
+    if (c == '\\' && i + 1 < s.size()) { ++i; c = s[i]; }
+    if (i + 2 < s.size() && s[i + 1] == '-') {
+      int64_t hi = s[i + 2];
+      if (hi == '\\' && i + 3 < s.size()) { hi = s[i + 3]; ++i; }
+      if (hi >= c) set.ranges.push_back({c, hi});
+      i += 3;
+      continue;
+    }
+    set.ranges.push_back({c, c});
+    ++i;
+  }
+  return set;
+}
+
+static int64_t skip_chars(Value spec, Value lim, bool forward, bool syntax) {
+  BufferObj* b = current_buffer();
+  int64_t limit = nilp(lim) ? (forward ? b->zv : b->begv) : std::clamp(position_arg(lim), b->begv, b->zv);
+  auto ok = [&](int64_t c) {
+    if (!syntax) return false;
+    std::vector<int64_t> s = string_to_chars(spec);
+    bool neg = !s.empty() && s[0] == '^';
+    int cls = syntax_class_of(c);
+    bool in = false;
+    for (size_t i = neg ? 1 : 0; i < s.size(); ++i) {
+      const char* p = std::strchr(kClassChars, int(s[i] == '-' ? ' ' : s[i]));
+      if (p && int(p - kClassChars) == cls) in = true;
+    }
+    return in != neg;
+  };
+  SkipSet set;
+  if (!syntax) set = parse_skip(spec);
+  int64_t start = b->pt, p = b->pt;
+  if (forward) {
+    while (p < limit && (syntax ? ok(int64_t(b->text[size_t(p - 1)])) : set.test(int64_t(b->text[size_t(p - 1)])))) ++p;
+  } else {
+    while (p > limit && (syntax ? ok(int64_t(b->text[size_t(p - 2)])) : set.test(int64_t(b->text[size_t(p - 2)])))) --p;
+  }
+  b->pt = p;
+  return p - start;
+}
+
+// ------------------------------------------------------------ primitives
+EL_INIT(init_search) {
+  staticpro(&match_object);
+  staticpro(&match_buffer);
+  defvar_lisp("inhibit-changing-match-data", Qnil);
+  defvar_lisp("search-spaces-regexp", Qnil);
+  defvar_lisp("parse-sexp-ignore-comments", Qnil);
+  defvar_lisp("parse-sexp-lookup-properties", Qnil);
+  defvar_lisp("words-include-escapes", Qnil);
+  defvar_lisp("multibyte-syntax-as-symbol", Qnil);
+  defvar_lisp("comment-end-can-be-escaped", Qnil);
+  defvar_lisp("open-paren-in-column-0-is-defun-start", Qt);
+
+  DEFUN("string-match", (Value re, Value s, Opt<Value> start, Opt<Value> inhibit) -> Value {
+    return string_match(re, s, start.value_or(Qnil), !inhibit);
+  });
+  DEFUN("looking-at", (Str re, Opt<Value> inhibit) -> Value {
+    BufferObj* b = current_buffer();
+    auto rx = Regex::compile(re, case_fold());
+    std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
+    Subject s{view, b->pt - b->begv, true};
+    std::vector<int64_t> g;
+    if (!rx->match_at(s, b->pt - b->begv, b->zv - b->begv, g)) return Qnil;
+    if (!inhibit) set_match(g, b->begv, current_buffer_value());
+    return Qt;
+  });
+  DEFUN("re-search-forward", (Str re, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
+    return buffer_search(re, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), true, true);
+  });
+  DEFUN("re-search-backward", (Str re, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
+    return buffer_search(re, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), false, true);
+  });
+  DEFUN("search-forward", (Str s, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
+    return buffer_search(s, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), true, false);
+  });
+  DEFUN("search-backward", (Str s, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
+    return buffer_search(s, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), false, false);
+  });
+  DEFUN("match-beginning", (Value n) -> Value { return match_pos(n, false); });
+  DEFUN("match-end", (Value n) -> Value { return match_pos(n, true); });
+  DEFUN("match-data", (Opt<Value> integers, Opt<Value> reuse, Opt<Value> reseat) -> Value {
+    // Trailing unset groups are dropped; inner unset groups are nil.
+    size_t n = match_regs.size();
+    while (n >= 2 && match_regs[n - 2] < 0) n -= 2;
+    bool markers = !integers && pvecp(match_object, PVec::Buffer);
+    GcVec items;
+    for (size_t i = 0; i < n; ++i) {
+      if (match_regs[i] < 0) { items.push_back(Qnil); continue; }
+      if (markers) {
+        Value m = funcall_lisp(Q<"make-marker">, {});
+        funcall_lisp(Q<"set-marker">, {m, make_fixnum(match_regs[i]), match_object});
+        items.push_back(m);
+      } else items.push_back(make_fixnum(match_regs[i]));
+    }
+    Value r = Qnil;
+    if (integers && pvecp(match_object, PVec::Buffer)) r = list1(match_object);
+    for (size_t i = items.size(); i-- > 0;) r = cons(items[i], r);
+    return r;
+  });
+  DEFUN("set-match-data", (Value list, Opt<Value> reseat) -> Value {
+    match_regs.clear();
+    match_object = Qnil;
+    for (Value l = list; consp(l); l = XCDR(l)) {
+      Value x = XCAR(l);
+      if (pvecp(x, PVec::Buffer)) { match_object = x; break; }
+      if (nilp(x)) { match_regs.push_back(-1); continue; }
+      if (pvecp(x, PVec::Marker)) {
+        Value buf = funcall_lisp(Q<"marker-buffer">, {x});
+        if (nilp(buf)) { match_regs.clear(); break; }
+        match_object = buf;
+        match_regs.push_back(position_arg(x));
+        continue;
+      }
+      match_regs.push_back(as<Fixnum>(x).get());
+    }
+    if (match_regs.size() & 1) match_regs.push_back(-1);
+    return Qnil;
+  });
+  DEFUN("match-data--translate", (Int64 n) -> Value {
+    for (auto& x : match_regs) if (x >= 0) x += n;
+    return Qnil;
+  });
+  DEFUN("replace-match", (Value newtext, Opt<Value> fixedcase, Opt<Value> literal, Opt<Value> string, Opt<Value> subexp) -> Value {
+    return replace_match(newtext, fixedcase.value_or(Qnil), literal.value_or(Qnil), string.value_or(Qnil),
+                         subexp.value_or(Qnil));
+  });
+  DEFUN("regexp-quote", (Str s) -> Value {
+    std::vector<int64_t> out;
+    for (int64_t c : string_to_chars(s)) {
+      if (c == '[' || c == '*' || c == '.' || c == '\\' || c == '?' || c == '+' || c == '^' || c == '$')
+        out.push_back('\\');
+      out.push_back(c);
+    }
+    return chars_to_string(out);
+  });
+  DEFUN("skip-chars-forward", (Str s, Opt<Value> lim) -> int64_t { return skip_chars(s, lim.value_or(Qnil), true, false); });
+  DEFUN("skip-chars-backward", (Str s, Opt<Value> lim) -> int64_t { return skip_chars(s, lim.value_or(Qnil), false, false); });
+  DEFUN("skip-syntax-forward", (Str s, Opt<Value> lim) -> int64_t { return skip_chars(s, lim.value_or(Qnil), true, true); });
+  DEFUN("skip-syntax-backward", (Str s, Opt<Value> lim) -> int64_t { return skip_chars(s, lim.value_or(Qnil), false, true); });
+  DEFUN("char-syntax", (Char c) -> int64_t { return kClassChars[syntax_class_of(c)]; });
+  DEFUN("syntax-class-to-char", (Nat n) -> int64_t { return n < 16 ? kClassChars[n.get()] : ' '; });
+  DEFUN("string-to-syntax", (Str s) -> Value {
+    std::vector<int64_t> cs = string_to_chars(s);
+    if (cs.empty()) return Qnil;
+    const char* p = std::strchr(kClassChars, int(cs[0] == '-' ? ' ' : cs[0]));
+    if (!p) error("Invalid syntax description letter: %c", char(cs[0]));
+    int64_t code = p - kClassChars;
+    Value match = cs.size() > 1 && cs[1] != ' ' ? make_fixnum(cs[1]) : Qnil;
+    for (size_t i = 2; i < cs.size(); ++i) {
+      switch (cs[i]) {
+        case '1': code |= 1 << 16; break;
+        case '2': code |= 1 << 17; break;
+        case '3': code |= 1 << 18; break;
+        case '4': code |= 1 << 19; break;
+        case 'p': code |= 1 << 20; break;
+        case 'b': code |= 1 << 21; break;
+        case 'n': code |= 1 << 22; break;
+        case 'c': code |= 1 << 23; break;
+      }
+    }
+    return cons(make_fixnum(code), match);
+  });
+  DEFUN("standard-syntax-table", () -> Value {
+    static Value table = Qnil;
+    if (nilp(table)) {
+      staticpro(&table);
+      put(Q<"syntax-table">, Q<"char-table-extra-slots">, make_fixnum(1));
+      table = funcall_lisp(Q<"make-char-table">, {Q<"syntax-table">, Qnil});
+    }
+    return table;
+  });
+  DEFUN("syntax-table", () -> Value {
+    BufferObj* b = current_buffer();
+    if (nilp(b->syntax_table)) b->syntax_table = funcall_lisp(Q<"standard-syntax-table">, {});
+    return b->syntax_table;
+  });
+  DEFUN("set-syntax-table", (Value t) -> Value { current_buffer()->syntax_table = t; return t; });
+  DEFUN("syntax-table-p", (Value t) -> bool {
+    return pvecp(t, PVec::CharTable) && funcall_lisp(Q<"char-table-subtype">, {t}) == Q<"syntax-table">;
+  });
+  DEFUN("modify-syntax-entry", (Value c, Str newentry, Opt<Value> table) -> Value {
+    Value t = table ? *table : funcall_lisp(Q<"syntax-table">, {});
+    Value entry = funcall_lisp(Q<"string-to-syntax">, {newentry});
+    funcall_lisp(Q<"set-char-table-range">, {t, c, entry});
+    return Qnil;
+  });
+  DEFUN("matching-paren", (Char c) -> Value {
+    switch (c.get()) {
+      case '(': return make_fixnum(')');
+      case ')': return make_fixnum('(');
+      case '[': return make_fixnum(']');
+      case ']': return make_fixnum('[');
+      case '{': return make_fixnum('}');
+      case '}': return make_fixnum('{');
+      default: return Qnil;
+    }
+  });
+  DEFUN("internal-describe-syntax-value", (Value s) -> Value { return Qnil; });
+  DEFUN("syntax-ppss-flush-cache", (Value beg, Rest r) -> Value { return Qnil; });
+}
+
+}  // namespace el

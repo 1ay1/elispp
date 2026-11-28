@@ -1,0 +1,428 @@
+// gc.cpp — size-class block allocator and non-moving mark/sweep collector.
+//
+// Every heap object lives in a 64 KiB-aligned block. A block holds objects
+// of exactly one pool (kind + size class) and keeps alloc/mark bitmaps in its
+// header, so allocation is "find next zero bit" and interior pointers found
+// by the conservative stack scan resolve to object starts in O(1).
+#include "gc/heap.hpp"
+#include "runtime/runtime.hpp"
+#include <gmp.h>
+#include <algorithm>
+#include <csetjmp>
+#include <cstdlib>
+#include <unordered_set>
+
+namespace el {
+
+void mark_runtime_roots(Tracer&);   // eval.cpp
+void mark_obarray_roots(Tracer&);   // obarray.cpp
+void finalize_vec(VecLike* v);      // alloc.cpp
+
+namespace {
+
+constexpr uintptr_t BLOCK = 64 * 1024;
+constexpr size_t SMALL_HDR = 2048;
+constexpr size_t LARGE_HDR = 64;
+constexpr int WORDS = 64;  // up to 4096 objects per block
+
+enum Kind : uint8_t { K_CONS, K_FLOAT, K_SYMBOL, K_STRING, K_VEC, K_LARGE };
+
+struct BlockHdr {
+  uint8_t kind;
+  uint8_t pool;
+  uint8_t large_mark;
+  uint8_t pad;
+  uint32_t objsize;
+  uint32_t nobjs;
+  uint32_t nwords;
+  char* first;
+};
+struct Block : BlockHdr {
+  uint64_t alloc[WORDS];
+  uint64_t mark[WORDS];
+};
+static_assert(sizeof(Block) <= SMALL_HDR);
+static_assert(sizeof(BlockHdr) <= LARGE_HDR);
+
+constexpr uint32_t vec_classes[] = {16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256,
+                                    320, 384, 448, 512, 640, 768, 1024, 1280, 1536, 2048};
+constexpr int N_VEC_CLASSES = sizeof(vec_classes) / sizeof(vec_classes[0]);
+constexpr int N_POOLS = P_VEC_FIRST + N_VEC_CLASSES;
+
+struct PoolState {
+  Kind kind;
+  uint32_t objsize;
+  std::vector<Block*> blocks;
+  size_t cur = 0;   // index into blocks
+  uint32_t word = 0;
+};
+
+PoolState pools[N_POOLS];
+uint8_t vec_class_for16[2048 / 16 + 1];  // (bytes+15)/16 -> pool
+std::unordered_set<uintptr_t> all_blocks;
+std::vector<BlockHdr*> large_objects;
+uintptr_t heap_lo = UINTPTR_MAX, heap_hi = 0;
+void* stack_bottom = nullptr;
+std::vector<Value*> static_roots;
+GcVec* gcvec_head = nullptr;
+GcRoot* gcroot_head = nullptr;
+bool pools_ready = false;
+uint64_t live_bytes = 0;
+
+void init_pools() {
+  pools[P_CONS] = {K_CONS, sizeof(Cons), {}};
+  pools[P_FLOAT] = {K_FLOAT, sizeof(Float), {}};
+  pools[P_SYMBOL] = {K_SYMBOL, sizeof(Symbol), {}};
+  pools[P_STRING] = {K_STRING, sizeof(String), {}};
+  for (int i = 0; i < N_VEC_CLASSES; ++i) pools[P_VEC_FIRST + i] = {K_VEC, vec_classes[i], {}};
+  int c = 0;
+  for (int u = 0; u <= 2048 / 16; ++u) {
+    while (vec_classes[c] < uint32_t(u * 16)) ++c;
+    vec_class_for16[u] = uint8_t(P_VEC_FIRST + c);
+  }
+  pools_ready = true;
+}
+
+void note_range(uintptr_t a, size_t n) {
+  heap_lo = std::min(heap_lo, a);
+  heap_hi = std::max(heap_hi, a + n);
+}
+
+Block* new_block(int pool) {
+  PoolState& ps = pools[pool];
+  void* mem = std::aligned_alloc(BLOCK, BLOCK);
+  if (!mem) throw std::bad_alloc();
+  Block* b = static_cast<Block*>(mem);
+  std::memset(b, 0, sizeof(Block));
+  b->kind = ps.kind;
+  b->pool = uint8_t(pool);
+  b->objsize = ps.objsize;
+  b->nobjs = uint32_t((BLOCK - SMALL_HDR) / ps.objsize);
+  if (b->nobjs > WORDS * 64) b->nobjs = WORDS * 64;
+  b->nwords = (b->nobjs + 63) / 64;
+  b->first = reinterpret_cast<char*>(b) + SMALL_HDR;
+  // Bits past nobjs are permanently "allocated" so the allocator skips them.
+  if (b->nobjs % 64) b->alloc[b->nwords - 1] = ~uint64_t(0) << (b->nobjs % 64);
+  all_blocks.insert(reinterpret_cast<uintptr_t>(b));
+  note_range(reinterpret_cast<uintptr_t>(b), BLOCK);
+  ps.blocks.push_back(b);
+  return b;
+}
+
+inline uint64_t tail_mask(const Block* b, uint32_t w) {
+  if (w == b->nwords - 1 && (b->nobjs % 64)) return ~uint64_t(0) << (b->nobjs % 64);
+  return 0;
+}
+
+void* alloc_small(int pool) {
+  PoolState& ps = pools[pool];
+  for (;;) {
+    if (ps.cur >= ps.blocks.size()) {
+      new_block(pool);
+      ps.cur = ps.blocks.size() - 1;
+      ps.word = 0;
+    }
+    Block* b = ps.blocks[ps.cur];
+    while (ps.word < b->nwords) {
+      uint64_t free_bits = ~b->alloc[ps.word];
+      if (free_bits) {
+        int bit = __builtin_ctzll(free_bits);
+        b->alloc[ps.word] |= uint64_t(1) << bit;
+        char* p = b->first + size_t(ps.word * 64 + bit) * b->objsize;
+        std::memset(p, 0, b->objsize);
+        return p;
+      }
+      ++ps.word;
+    }
+    ++ps.cur;
+    ps.word = 0;
+  }
+}
+
+void* alloc_large(size_t bytes) {
+  size_t total = (LARGE_HDR + bytes + BLOCK - 1) & ~(BLOCK - 1);
+  void* mem = std::aligned_alloc(BLOCK, total);
+  if (!mem) throw std::bad_alloc();
+  BlockHdr* h = static_cast<BlockHdr*>(mem);
+  std::memset(h, 0, LARGE_HDR + bytes);
+  h->kind = K_LARGE;
+  h->objsize = uint32_t(std::min<size_t>(bytes, UINT32_MAX));
+  h->nobjs = 1;
+  h->first = reinterpret_cast<char*>(h) + LARGE_HDR;
+  all_blocks.insert(reinterpret_cast<uintptr_t>(h));
+  note_range(reinterpret_cast<uintptr_t>(h), total);
+  large_objects.push_back(h);
+  return h->first;
+}
+
+inline BlockHdr* block_of(uintptr_t p) { return reinterpret_cast<BlockHdr*>(p & ~(BLOCK - 1)); }
+
+inline Tag kind_tag(uint8_t kind) {
+  switch (kind) {
+    case K_CONS: return T_CONS;
+    case K_FLOAT: return T_FLOAT;
+    case K_SYMBOL: return T_SYMBOL;
+    case K_STRING: return T_STRING;
+    default: return T_VEC;
+  }
+}
+
+// Conservative: is `w` (possibly interior / tagged) a pointer to a live object?
+void mark_conservative(Tracer& t, uintptr_t w) {
+  if (w < heap_lo || w >= heap_hi) return;
+  uintptr_t bb = w & ~(BLOCK - 1);
+  if (!all_blocks.contains(bb)) {
+    return;
+  }
+  BlockHdr* h = reinterpret_cast<BlockHdr*>(bb);
+  if (h->kind == K_LARGE) {
+    if (w >= uintptr_t(h->first)) t.mark(Value{uintptr_t(h->first) + T_VEC});
+    return;
+  }
+  Block* b = static_cast<Block*>(h);
+  if (w < uintptr_t(b->first)) return;
+  size_t idx = (w - uintptr_t(b->first)) / b->objsize;
+  if (idx >= b->nobjs) return;
+  if (!(b->alloc[idx / 64] & (uint64_t(1) << (idx % 64)))) return;
+  t.mark(Value{uintptr_t(b->first + idx * b->objsize) + kind_tag(b->kind)});
+}
+
+__attribute__((noinline)) void scan_stack(Tracer& t) {
+  jmp_buf regs;
+  setjmp(regs);
+  __builtin_unwind_init();
+  for (size_t i = 0; i < sizeof(regs) / sizeof(uintptr_t); ++i)
+    mark_conservative(t, reinterpret_cast<uintptr_t*>(&regs)[i]);
+  uintptr_t* lo = reinterpret_cast<uintptr_t*>(__builtin_frame_address(0));
+  uintptr_t* hi = static_cast<uintptr_t*>(stack_bottom);
+  for (uintptr_t* p = lo; p < hi; ++p) mark_conservative(t, *p);
+}
+
+void trace_symbol(Tracer& t, Symbol* s) {
+  if (s->redirect == Redirect::Plain || s->redirect == Redirect::Varalias) t.mark(s->val);
+  t.mark(s->function);
+  t.mark(s->plist);
+  t.mark(s->name);
+}
+
+void trace_vec(Tracer& t, VecLike* v) {
+  switch (v->type) {
+    case PVec::Normal:
+    case PVec::Record:
+    case PVec::CharTable:
+    case PVec::SubCharTable:
+      t.mark_range(static_cast<Vector*>(v)->items(), v->size);
+      break;
+    case PVec::Closure: {
+      Closure* c = static_cast<Closure*>(v);
+      t.mark(c->code);
+      t.mark_range(c->slots(), v->size + v->extra);
+      break;
+    }
+    case PVec::Subr:
+      t.mark(static_cast<Subr*>(v)->sym);
+      break;
+    case PVec::Bignum:
+    case PVec::BoolVector:
+      break;
+    default: {
+      NativeObj* o = static_cast<NativeBox*>(v)->obj;
+      if (o) o->trace(t);
+      // Natives may also carry Lisp slots after the box.
+      break;
+    }
+  }
+}
+
+void drain(Tracer& t) {
+  while (!t.stack.empty()) {
+    Value v = t.stack.back();
+    t.stack.pop_back();
+    switch (v.bits & TAG_MASK) {
+      case T_CONS: {
+        Cons* c = xcons(v);
+        t.mark(c->car);
+        t.mark(c->cdr);
+        break;
+      }
+      case T_SYMBOL: trace_symbol(t, xsymbol(v)); break;
+      case T_STRING: t.mark(xstring(v)->plist); break;
+      case T_FLOAT: break;
+      case T_VEC: trace_vec(t, xvec(v)); break;
+    }
+  }
+}
+
+void finalize(uint8_t kind, char* obj) {
+  if (kind == K_STRING) {
+    String* s = reinterpret_cast<String*>(obj);
+    std::free(s->data);
+    s->data = nullptr;
+  } else if (kind == K_VEC || kind == K_LARGE) {
+    finalize_vec(reinterpret_cast<VecLike*>(obj));
+  }
+}
+
+void sweep() {
+  live_bytes = 0;
+  for (int p = 0; p < N_POOLS; ++p) {
+    PoolState& ps = pools[p];
+    std::vector<Block*> keep;
+    keep.reserve(ps.blocks.size());
+    for (Block* b : ps.blocks) {
+      uint32_t live = 0;
+      for (uint32_t w = 0; w < b->nwords; ++w) {
+        uint64_t tm = tail_mask(b, w);
+        uint64_t dead = b->alloc[w] & ~b->mark[w] & ~tm;
+        while (dead) {
+          int bit = __builtin_ctzll(dead);
+          dead &= dead - 1;
+          finalize(b->kind, b->first + size_t(w * 64 + bit) * b->objsize);
+        }
+        b->alloc[w] = b->mark[w] | tm;
+        live += __builtin_popcountll(b->mark[w] & ~tm);
+        b->mark[w] = 0;
+      }
+      live_bytes += uint64_t(live) * b->objsize;
+      if (live == 0 && keep.size() > 4) {
+        all_blocks.erase(reinterpret_cast<uintptr_t>(b));
+        std::free(b);
+      } else {
+        keep.push_back(b);
+      }
+    }
+    ps.blocks.swap(keep);
+    ps.cur = 0;
+    ps.word = 0;
+  }
+  std::vector<BlockHdr*> keep;
+  for (BlockHdr* h : large_objects) {
+    if (h->large_mark) {
+      h->large_mark = 0;
+      live_bytes += h->objsize;
+      keep.push_back(h);
+    } else {
+      finalize(K_LARGE, h->first);
+      all_blocks.erase(reinterpret_cast<uintptr_t>(h));
+      std::free(h);
+    }
+  }
+  large_objects.swap(keep);
+}
+
+}  // namespace
+
+uint64_t gc_threshold = 64ull << 20;
+uint64_t gc_bytes_since = 0;
+uint64_t gc_count = 0;
+bool gc_inhibit = false;
+FastPool fast_cons_pool, fast_float_pool;
+
+// Move the cursor to the next block with free slots (allocating one if needed).
+void* fast_alloc_slow(FastPool& fp) {
+  if (!pools_ready) init_pools();
+  int pool = &fp == &fast_cons_pool ? P_CONS : P_FLOAT;
+  PoolState& ps = pools[pool];
+  gc_bytes_since += BLOCK / 4;   // amortized accounting per block step
+  if (gc_bytes_since > gc_threshold && !gc_inhibit && stack_bottom) garbage_collect();
+  for (;;) {
+    if (ps.cur >= ps.blocks.size()) {
+      new_block(pool);
+      ps.cur = ps.blocks.size() - 1;
+    }
+    Block* b = ps.blocks[ps.cur++];
+    for (uint32_t w = 0; w < b->nwords; ++w) {
+      if (~b->alloc[w]) {
+        fp.word = &b->alloc[w];
+        fp.end = &b->alloc[b->nwords];
+        fp.objsize = b->objsize;
+        fp.base = b->first + size_t(w) * 64 * b->objsize;
+        return fast_alloc(fp);
+      }
+    }
+  }
+}
+
+static void reset_fast_pools() {
+  fast_cons_pool = FastPool{};
+  fast_float_pool = FastPool{};
+}
+
+void gc_mark_conservative(Tracer& t, uintptr_t w) { mark_conservative(t, w); }
+
+void Tracer::mark(Value v) {
+  if (fixnump(v)) return;
+  uint64_t tg = v.bits & TAG_MASK;
+  uintptr_t p = v.bits - tg;
+  if (tg == T_SYMBOL && (p == uintptr_t(&sym_nil) || p == uintptr_t(&sym_t))) return;
+  if (p < heap_lo || p >= heap_hi) return;   // static / foreign object
+  BlockHdr* h = block_of(p);
+  if (h->kind == K_LARGE) {
+    if (h->large_mark) return;
+    h->large_mark = 1;
+  } else {
+    Block* b = static_cast<Block*>(h);
+    size_t idx = (p - uintptr_t(b->first)) / b->objsize;
+    uint64_t bit = uint64_t(1) << (idx % 64);
+    if (b->mark[idx / 64] & bit) return;
+    b->mark[idx / 64] |= bit;
+  }
+  stack.push_back(v);
+}
+
+void* gc_alloc_pool(int pool, size_t bytes) {
+  if (!pools_ready) init_pools();
+  gc_bytes_since += bytes;
+  if (gc_bytes_since > gc_threshold && !gc_inhibit && stack_bottom) garbage_collect();
+  if (pool >= P_VEC_FIRST) {
+    if (bytes > 2048) return alloc_large(bytes);
+    pool = vec_class_for16[(bytes + 15) / 16];
+  }
+  return alloc_small(pool);
+}
+
+void* gc_alloc(size_t bytes) { return gc_alloc_pool(P_VEC_FIRST, bytes); }
+
+void staticpro(Value* p) { static_roots.push_back(p); }
+
+GcVec::GcVec() : prev(nullptr), next(gcvec_head) {
+  if (gcvec_head) gcvec_head->prev = this;
+  gcvec_head = this;
+}
+GcVec::~GcVec() {
+  if (prev) prev->next = next; else gcvec_head = next;
+  if (next) next->prev = prev;
+}
+GcRoot::GcRoot(Value x) : v(x), prev(gcroot_head) { gcroot_head = this; }
+GcRoot::~GcRoot() {
+  // Roots are strictly LIFO in practice; tolerate otherwise.
+  if (gcroot_head == this) { gcroot_head = prev; return; }
+  for (GcRoot* r = gcroot_head; r; r = r->prev)
+    if (r->prev == this) { r->prev = prev; return; }
+}
+
+void gc_set_stack_bottom(void* p) { stack_bottom = p; }
+
+void garbage_collect() {
+  if (gc_inhibit) return;
+  gc_inhibit = true;
+  Tracer t;
+  t.stack.reserve(4096);
+  for (Value* r : static_roots) t.mark(*r);
+  for (GcVec* g = gcvec_head; g; g = g->next) t.mark_range(g->data(), g->size());
+  for (GcRoot* r = gcroot_head; r; r = r->prev) t.mark(r->v);
+  trace_symbol(t, &sym_nil);
+  trace_symbol(t, &sym_t);
+  mark_obarray_roots(t);
+  mark_runtime_roots(t);
+  scan_stack(t);
+  drain(t);
+  sweep();
+  reset_fast_pools();
+  ++gc_count;
+  gc_bytes_since = 0;
+  gc_threshold = std::max<uint64_t>(64ull << 20, live_bytes);
+  gc_inhibit = false;
+}
+
+}  // namespace el

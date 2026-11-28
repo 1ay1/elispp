@@ -1,0 +1,531 @@
+// io/load.cpp — load/require, the read-eval loop, files, process environment.
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include "compiler/compiler.hpp"
+#include "io/print.hpp"
+#include "io/reader.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+namespace el {
+
+void flush_output();
+
+// ------------------------------------------------------------ files
+static bool read_file(const std::string& path, std::string* out) {
+  if (path.ends_with(".gz")) {
+    gzFile f = gzopen(path.c_str(), "rb");
+    if (!f) return false;
+    char buf[65536];
+    int n;
+    while ((n = gzread(f, buf, sizeof buf)) > 0) out->append(buf, size_t(n));
+    gzclose(f);
+    return true;
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  *out = ss.str();
+  return true;
+}
+
+static bool file_exists(const std::string& p) {
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
+}
+static bool dir_exists(const std::string& p) {
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static std::string str(Value s) { return std::string(xstring(s)->sv()); }
+
+static std::string cwd() {
+  char buf[4096];
+  if (!getcwd(buf, sizeof buf)) return "/";
+  return std::string(buf) + "/";
+}
+
+std::string expand_file_name(std::string name, std::string dir) {
+  if (name.starts_with("~")) {
+    const char* home = std::getenv("HOME");
+    name = std::string(home ? home : "") + name.substr(1);
+  }
+  if (!name.starts_with("/")) {
+    if (dir.empty()) {
+      Value dd = find_symbol_value(Q<"default-directory">);
+      dir = stringp(dd) ? str(dd) : cwd();
+    }
+    if (dir.starts_with("~")) {
+      const char* home = std::getenv("HOME");
+      dir = std::string(home ? home : "") + dir.substr(1);
+    }
+    if (!dir.starts_with("/")) dir = cwd() + dir;
+    if (!dir.ends_with("/")) dir += "/";
+    name = dir + name;
+  }
+  // Normalize . and .. and //
+  std::vector<std::string> parts;
+  bool trailing = name.ends_with("/") && name.size() > 1;
+  size_t i = 0;
+  while (i < name.size()) {
+    size_t j = name.find('/', i);
+    if (j == std::string::npos) j = name.size();
+    std::string seg = name.substr(i, j - i);
+    if (seg.empty() || seg == ".") {}
+    else if (seg == "..") { if (!parts.empty()) parts.pop_back(); }
+    else parts.push_back(seg);
+    i = j + 1;
+  }
+  std::string out;
+  for (auto& p : parts) out += "/" + p;
+  if (out.empty()) out = "/";
+  if (trailing && out != "/") out += "/";
+  return out;
+}
+
+// Locate FILE along load-path trying SUFFIXES; returns "" if not found.
+static std::string locate(const std::string& file, bool nosuffix, bool must_suffix) {
+  std::vector<std::string> sufs;
+  if (!nosuffix) {
+    // No bytecode VM is wired in yet, so prefer sources.
+    sufs = {".el", ".el.gz", ".elc"};
+    if (file.ends_with(".el") || file.ends_with(".elc") || file.ends_with(".gz")) sufs.insert(sufs.begin(), "");
+    else if (!must_suffix) sufs.push_back("");
+  } else sufs = {""};
+  std::vector<std::string> dirs;
+  if (file.starts_with("/") || file.starts_with("~") || file.starts_with("./") || file.starts_with("../")) dirs = {""};
+  else {
+    for (Value l = find_symbol_value(Qload_path); consp(l); l = XCDR(l))
+      if (stringp(XCAR(l))) dirs.push_back(str(XCAR(l)));
+      else if (nilp(XCAR(l))) dirs.push_back(cwd());
+  }
+  for (auto& d : dirs) {
+    std::string base = d.empty() ? expand_file_name(file, "") : expand_file_name(file, d);
+    for (auto& s : sufs) {
+      std::string p = base + s;
+      if (file_exists(p)) return p;
+    }
+  }
+  return "";
+}
+
+// ------------------------------------------------------------ read-eval loop
+static void eager_eval(Value form, Value lexical, int depth) {
+  Value expander = xsymbol(Q<"internal-macroexpand-for-load">)->function;
+  if (!nilp(expander) && depth < 100) {
+    Value one = funcall_lisp(Q<"internal-macroexpand-for-load">, {form, Qnil});
+    GcRoot keep(one);
+    if (consp(one) && XCAR(one) == Q<"progn">) {
+      for (Value l = XCDR(one); consp(l); l = XCDR(l)) eager_eval(XCAR(l), lexical, depth + 1);
+      return;
+    }
+    Value full = funcall_lisp(Q<"internal-macroexpand-for-load">, {one, Qt});
+    GcRoot keep2(full);
+    eval_form(full, lexical);
+    return;
+  }
+  // No macroexp yet: split top-level progn after expanding the head.
+  Value ex = macroexpand(form, Qnil);
+  GcRoot keep(ex);
+  if (consp(ex) && XCAR(ex) == Q<"progn"> && depth < 100) {
+    for (Value l = XCDR(ex); consp(l); l = XCDR(l)) eager_eval(XCAR(l), lexical, depth + 1);
+    return;
+  }
+  eval_form(ex, lexical);
+}
+
+void eval_text(std::string_view text, Value filename, bool lexical_default) {
+  bool na;
+  std::string mb = bytes_to_multibyte(text, &na);
+  Reader r(mb, true);
+  bool lexical = r.lexical_cookie() || lexical_default;
+  size_t depth = specpdl.size();
+  specbind(Qlexical_binding, boolv(lexical));
+  extern Value Vtoplevel_specials;
+  Value saved_specials = Vtoplevel_specials;
+  Vtoplevel_specials = Qnil;
+  try {
+    Value form;
+    while (r.next(&form)) {
+      GcRoot keep(form);
+      Value lex = find_symbol_value(Qlexical_binding);
+      eager_eval(form, nilp(lex) ? Qnil : Qt, 0);
+    }
+  } catch (...) {
+    Vtoplevel_specials = saved_specials;
+    unbind_to(depth);
+    throw;
+  }
+  Vtoplevel_specials = saved_specials;
+  unbind_to(depth);
+}
+
+static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, bool must_suffix) {
+  extern int expansion_load_block;
+  if (expansion_load_block > 0) xsignal1(Q<"elispp--load-blocked">, file);
+  std::string path = locate(str(file), nosuffix, must_suffix);
+  if (path.empty()) {
+    if (noerror) return Qnil;
+    xsignal3(Qfile_missing, make_string_auto("Cannot open load file"),
+             make_string_auto("No such file or directory"), file);
+  }
+  if (path.ends_with(".elc")) {
+    // Fall back to a sibling source file if present.
+    std::string base = path.substr(0, path.size() - 1);
+    if (file_exists(base)) path = base;
+    else if (file_exists(base + ".gz")) path = base + ".gz";
+  }
+  std::string text;
+  if (!read_file(path, &text)) {
+    if (noerror) return Qnil;
+    xsignal2(Qfile_error, make_string_auto("Opening input file"), make_string_auto(path));
+  }
+  Value pathv = make_string_auto(path);
+  GcRoot keep(pathv);
+  static const bool trace = std::getenv("ELISPP_TRACE_LOAD") != nullptr;
+  if (trace) fprintf(stderr, "[load] %s (depth %lld)\n", path.c_str(), (long long)lisp_eval_depth);
+  size_t depth = specpdl.size();
+  specbind(Qload_file_name, pathv);
+  specbind(Qload_true_file_name, pathv);
+  specbind(Qload_in_progress, Qt);
+  specbind(Qcurrent_load_list, Qnil);
+  specbind(Q<"standard-input">, Qt);
+  try {
+    eval_text(text, pathv, false);
+  } catch (...) {
+    unbind_to(depth);
+    throw;
+  }
+  Value cll = find_symbol_value(Qcurrent_load_list);
+  unbind_to(depth);
+  // load-history: (FILE . ENTRIES)
+  std::string hist = path;
+  if (hist.ends_with(".gz")) hist.resize(hist.size() - 3);
+  Value entry = cons(make_string_auto(hist), nreverse_list(cll));
+  set_default(Qload_history, cons(entry, default_value(Qload_history)));
+  if (!nilp(xsymbol(Q<"do-after-load-evaluation">)->function))
+    funcall_lisp(Q<"do-after-load-evaluation">, {make_string_auto(hist)});
+  return Qt;
+}
+
+void load_file_for_autoload(Value file) {
+  size_t depth = specpdl.size();
+  load_file(file, false, true, false, false);
+  unbind_to(depth);
+}
+
+Value read_stdin_line() {
+  std::string line;
+  if (!std::getline(std::cin, line)) return Qnil;
+  return make_string_auto(line);
+}
+
+[[noreturn]] void kill_emacs(int code) {
+  flush_output();
+  fflush(stderr);
+  std::_Exit(code);
+}
+
+static Value message_impl(Rest r) {
+  if (r.n == 0 || nilp(r[0])) return Qnil;
+  Value s = Fformat(r.p, r.n, true);
+  flush_output();
+  std::string out(xstring(s)->sv());
+  out.push_back('\n');
+  fwrite(out.data(), 1, out.size(), stderr);
+  return s;
+}
+
+EL_INIT(init_load) {
+  put(Q<"elispp--load-blocked">, Qerror_conditions, list2(Q<"elispp--load-blocked">, Qerror));
+  put(Q<"elispp--load-blocked">, Qerror_message, make_string_auto("Load during ahead-of-time macro expansion"));
+  defvar_lisp("load-path", Qnil);
+  defvar_lisp("load-file-name", Qnil);
+  defvar_lisp("load-true-file-name", Qnil);
+  defvar_lisp("load-in-progress", Qnil);
+  defvar_lisp("load-suffixes", list2(make_string_auto(".elc"), make_string_auto(".el")));
+  defvar_lisp("load-file-rep-suffixes", list2(make_string_auto(""), make_string_auto(".gz")));
+  defvar_lisp("load-prefer-newer", Qnil);
+  defvar_lisp("load-force-doc-strings", Qnil);
+  defvar_lisp("load-dangerous-libraries", Qnil);
+  defvar_lisp("load-convert-to-unibyte", Qnil);
+  defvar_lisp("load-no-native", Qt);
+  defvar_lisp("after-load-alist", Qnil);
+  defvar_lisp("load-source-file-function", Qnil);
+  defvar_lisp("byte-boolean-vars", Qnil);
+  defvar_lisp("values", Qnil);
+  defvar_lisp("noninteractive", Qt);
+  defvar_lisp("command-line-args", Qnil);
+  defvar_lisp("command-line-args-left", Qnil);
+  defvar_lisp("emacs-version", make_string_auto("31.1"));
+  defvar_lisp("emacs-major-version", make_fixnum(31));
+  defvar_lisp("emacs-minor-version", make_fixnum(1));
+  defvar_lisp("emacs-build-number", make_fixnum(1));
+  defvar_lisp("system-type", Q<"gnu/linux">);
+  defvar_lisp("system-configuration", make_string_auto("x86_64-pc-linux-gnu"));
+  defvar_lisp("system-configuration-options", make_string_auto(""));
+  defvar_lisp("system-configuration-features", make_string_auto("GMP ZLIB"));
+  defvar_lisp("system-name", make_string_auto("localhost"));
+  defvar_lisp("window-system", Qnil);
+  defvar_lisp("initial-window-system", Qnil);
+  defvar_lisp("invocation-name", make_string_auto("elispp"));
+  defvar_lisp("invocation-directory", make_string_auto(cwd()));
+  defvar_lisp("installation-directory", Qnil);
+  defvar_lisp("data-directory", make_string_auto("/usr/share/emacs/31.1/etc/"));
+  defvar_lisp("doc-directory", make_string_auto("/usr/share/emacs/31.1/etc/"));
+  defvar_lisp("exec-directory", make_string_auto("/usr/lib/emacs/31.1/"));
+  defvar_lisp("source-directory", make_string_auto("/usr/share/emacs/31.1/"));
+  defvar_lisp("purify-flag", Qnil);
+  defvar_lisp("default-directory", make_string_auto(cwd()));
+  defvar_lisp("process-environment", Qnil);
+  defvar_lisp("exec-path", Qnil);
+  defvar_lisp("shell-file-name", make_string_auto("/bin/sh"));
+  defvar_lisp("kill-emacs-hook", Qnil);
+  defvar_lisp("user-full-name", make_string_auto(""));
+  defvar_lisp("user-login-name", make_string_auto(std::getenv("USER") ? std::getenv("USER") : "user"));
+  defvar_lisp("user-emacs-directory", make_string_auto("~/.emacs.d/"));
+  defvar_lisp("file-name-handler-alist", Qnil);
+  defvar_lisp("inhibit-file-name-handlers", Qnil);
+  defvar_lisp("inhibit-file-name-operation", Qnil);
+  defvar_lisp("coding-system-for-read", Qnil);
+  defvar_lisp("coding-system-for-write", Qnil);
+  defvar_lisp("inhibit-message", Qnil);
+  defvar_lisp("message-log-max", Qt);
+  defvar_lisp("gc-cons-threshold", make_fixnum(800000));
+  defvar_lisp("gc-cons-percentage", make_float(0.1));
+  defvar_lisp("gcs-done", make_fixnum(0));
+  defvar_lisp("gc-elapsed", make_float(0));
+  defvar_lisp("pure-space-overflow", Qnil);
+  defvar_lisp("text-quoting-style", Qnil);
+  defvar_lisp("enable-character-translation", Qt);
+
+  // process-environment from environ
+  {
+    Value env = Qnil;
+    for (char** e = ::environ; *e; ++e) env = cons(make_string_auto(*e), env);
+    set_default(Q<"process-environment">, nreverse_list(env));
+  }
+
+  DEFUN("load", (Str file, Opt<Value> noerror, Opt<Value> nomessage, Opt<Value> nosuffix, Opt<Value> must) -> Value {
+    return load_file(file, bool(noerror), bool(nomessage), bool(nosuffix), bool(must));
+  });
+  DEFUN("locate-file-internal", (Str file, Value path, Opt<Value> suffixes, Opt<Value> pred) -> Value {
+    std::vector<std::string> sufs;
+    for (Value l = suffixes.value_or(Qnil); consp(l); l = XCDR(l)) sufs.push_back(str(XCAR(l)));
+    if (sufs.empty()) sufs.push_back("");
+    for (Value l = path; consp(l); l = XCDR(l)) {
+      std::string d = stringp(XCAR(l)) ? str(XCAR(l)) : cwd();
+      for (auto& s : sufs) {
+        std::string p = expand_file_name(str(file) + s, d);
+        if (file_exists(p) || (pred && dir_exists(p))) return make_string_auto(p);
+      }
+    }
+    return Qnil;
+  });
+  DEFUN("require", (Sym feature, Opt<Value> filename, Opt<Value> noerror) -> Value {
+    if (!nilp(memq_value(feature, find_symbol_value(Qfeatures)))) return feature;
+    Value file = filename ? *filename : feature->name;
+    Value r = load_file(file, bool(noerror), true, false, false);
+    if (nilp(r)) return Qnil;
+    if (nilp(memq_value(feature, find_symbol_value(Qfeatures)))) {
+      if (noerror) return Qnil;
+      error("Loading file %s failed to provide feature ‘%s’", str(file).c_str(),
+            std::string(symbol_name(feature)).c_str());
+    }
+    return feature;
+  });
+  DEFUN("eval-buffer", (Opt<Value> buf, Opt<Value> printflag, Opt<Value> filename, Opt<Value> unibyte, Opt<Value> doall) -> Value {
+    Value s = funcall_lisp(Q<"buffer-string">, {});
+    eval_text(xstring(s)->sv(), Qnil, false);
+    return Qnil;
+  });
+  DEFUN("eval-region", (Value a, Value b, Opt<Value> pf, Opt<Value> rf) -> Value {
+    Value s = funcall_lisp(Q<"buffer-substring">, {a, b});
+    eval_text(xstring(s)->sv(), Qnil, !nilp(find_symbol_value(Qlexical_binding)));
+    return Qnil;
+  });
+  DEFUN("message", (Rest r) -> Value { return message_impl(r); });
+  DEFUN("current-message", () -> Value { return Qnil; });
+  DEFUN("ding", (Opt<Value> arg) -> Value { return Qnil; });
+  DEFUN("kill-emacs", (Opt<Value> arg, Opt<Value> restart) -> Value {
+    if (!nilp(xsymbol(Q<"run-hooks">)->function)) {
+      try { funcall_lisp(Q<"run-hooks">, {Q<"kill-emacs-hook">}); } catch (...) {}
+    }
+    if (arg && stringp(*arg)) {
+      fwrite(xstring(*arg)->data, 1, size_t(xstring(*arg)->nbytes()), stderr);
+      kill_emacs(0);
+    }
+    kill_emacs(arg && fixnump(*arg) ? int(xfixnum(*arg)) : 0);
+  });
+  DEFUN("getenv-internal", (Str var, Opt<Value> env) -> Value {
+    std::string v = str(var);
+    for (Value l = env ? *env : find_symbol_value(Q<"process-environment">); consp(l); l = XCDR(l)) {
+      if (!stringp(XCAR(l))) continue;
+      std::string e = str(XCAR(l));
+      if (e.starts_with(v) && (e.size() == v.size() || e[v.size()] == '=')) {
+        if (e.size() == v.size()) return Qnil;
+        return make_string_auto(e.substr(v.size() + 1));
+      }
+    }
+    return Qnil;
+  });
+  DEFUN("expand-file-name", (Str name, Opt<Value> dir) -> Value {
+    return make_string_auto(expand_file_name(str(name), dir && stringp(*dir) ? str(*dir) : ""));
+  });
+  DEFUN("file-name-directory", (Str f) -> Value {
+    std::string s = str(f);
+    size_t p = s.rfind('/');
+    if (p == std::string::npos) return Qnil;
+    return make_string_auto(s.substr(0, p + 1));
+  });
+  DEFUN("file-name-nondirectory", (Str f) -> Value {
+    std::string s = str(f);
+    size_t p = s.rfind('/');
+    return make_string_auto(p == std::string::npos ? s : s.substr(p + 1));
+  });
+  DEFUN("file-name-as-directory", (Str f) -> Value {
+    std::string s = str(f);
+    if (s.empty()) return make_string_auto("./");
+    if (!s.ends_with("/")) s += "/";
+    return make_string_auto(s);
+  });
+  DEFUN("directory-file-name", (Str f) -> Value {
+    std::string s = str(f);
+    while (s.size() > 1 && s.ends_with("/")) s.pop_back();
+    return make_string_auto(s);
+  });
+  DEFUN("file-name-absolute-p", (Str f) -> bool { auto s = sv(f); return s.starts_with("/") || s.starts_with("~"); });
+  DEFUN("file-exists-p", (Str f) -> bool {
+    struct stat st;
+    return stat(expand_file_name(str(f), "").c_str(), &st) == 0;
+  });
+  DEFUN("file-readable-p", (Str f) -> bool { return access(expand_file_name(str(f), "").c_str(), R_OK) == 0; });
+  DEFUN("file-executable-p", (Str f) -> bool { return access(expand_file_name(str(f), "").c_str(), X_OK) == 0; });
+  DEFUN("file-writable-p", (Str f) -> bool { return access(expand_file_name(str(f), "").c_str(), W_OK) == 0; });
+  DEFUN("file-directory-p", (Str f) -> bool { return dir_exists(expand_file_name(str(f), "")); });
+  DEFUN("file-regular-p", (Str f) -> bool { return file_exists(expand_file_name(str(f), "")); });
+  DEFUN("file-symlink-p", (Str f) -> Value { return Qnil; });
+  DEFUN("file-truename", (Str f, Opt<Value> c, Opt<Value> p) -> Value {
+    char buf[PATH_MAX];
+    std::string e = expand_file_name(str(f), "");
+    if (realpath(e.c_str(), buf)) return make_string_auto(buf);
+    return make_string_auto(e);
+  });
+  DEFUN("find-file-name-handler", (Value f, Value op) -> Value { return Qnil; });
+  DEFUN("substitute-in-file-name", (Str f) -> Value { return f; });
+  DEFUN("insert-file-contents", (Str f, Opt<Value> visit, Opt<Value> beg, Opt<Value> end, Opt<Value> replace) -> Value {
+    std::string text;
+    std::string p = expand_file_name(str(f), "");
+    if (!read_file(p, &text))
+      xsignal3(Qfile_missing, make_string_auto("Opening input file"), make_string_auto("No such file or directory"), f);
+    bool na;
+    std::string mb = bytes_to_multibyte(text, &na);
+    Value s = make_string(mb, true);
+    Value pt = funcall_lisp(Q<"point">, {});
+    funcall_lisp(Q<"insert">, {s});
+    funcall_lisp(Q<"goto-char">, {pt});
+    return list2(make_string_auto(p), make_fixnum(xstring(s)->size));
+  });
+  DEFUN("write-region", (Value start, Value end, Str file, Opt<Value> append, Opt<Value> visit, Opt<Value> lockname, Opt<Value> mustbenew) -> Value {
+    Value s = stringp(start) ? start
+              : nilp(start) ? funcall_lisp(Q<"buffer-string">, {})
+                            : funcall_lisp(Q<"buffer-substring">, {start, end});
+    std::string p = expand_file_name(str(file), "");
+    FILE* fp = fopen(p.c_str(), append ? "ab" : "wb");
+    if (!fp) xsignal2(Qfile_error, make_string_auto("Opening output file"), file);
+    std::string out;
+    for (int64_t c : string_to_chars(s)) {
+      if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
+      else append_char(out, c);
+    }
+    fwrite(out.data(), 1, out.size(), fp);
+    fclose(fp);
+    return Qnil;
+  });
+  DEFUN("delete-file-internal", (Str f) -> Value { unlink(expand_file_name(str(f), "").c_str()); return Qnil; });
+  DEFUN("make-directory-internal", (Str d) -> Value { mkdir(expand_file_name(str(d), "").c_str(), 0777); return Qnil; });
+  DEFUN("directory-files", (Str d, Opt<Value> full, Opt<Value> match, Opt<Value> nosort, Opt<Value> count) -> Value {
+    return Qnil;
+  });
+  DEFUN("file-attributes", (Str f, Opt<Value> idfmt) -> Value {
+    struct stat st;
+    if (stat(expand_file_name(str(f), "").c_str(), &st) != 0) return Qnil;
+    return list({boolv(S_ISDIR(st.st_mode)), make_fixnum(int64_t(st.st_nlink)), make_fixnum(st.st_uid),
+                 make_fixnum(st.st_gid), Qnil, Qnil, Qnil, make_fixnum(int64_t(st.st_size)),
+                 make_string_auto("-rw-r--r--"), Qt, make_fixnum(int64_t(st.st_ino)), make_fixnum(int64_t(st.st_dev))});
+  });
+  DEFUN("file-newer-than-file-p", (Str a, Str b) -> bool {
+    struct stat sa, sb;
+    if (stat(expand_file_name(str(a), "").c_str(), &sa) != 0) return false;
+    if (stat(expand_file_name(str(b), "").c_str(), &sb) != 0) return true;
+    return sa.st_mtime > sb.st_mtime;
+  });
+  DEFUN("current-time", () -> Value {
+    using namespace std::chrono;
+    auto ns = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+    int64_t s = ns / 1000000000, us = (ns / 1000) % 1000000;
+    return list({make_fixnum(s >> 16), make_fixnum(s & 0xFFFF), make_fixnum(us), make_fixnum(0)});
+  });
+  DEFUN("float-time", (Opt<Value> t) -> double {
+    using namespace std::chrono;
+    if (t && consp(*t)) {
+      Value l = *t;
+      double hi = double(xfixnum(car(l))), lo = double(xfixnum(car(cdr(l))));
+      double us = consp(cdr(cdr(l))) ? double(xfixnum(car(cdr(cdr(l))))) : 0;
+      return hi * 65536 + lo + us / 1e6;
+    }
+    if (t && numberp(*t)) return fixnump(*t) ? double(xfixnum(*t)) : xfloat(*t);
+    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() / 1e9;
+  });
+  DEFUN("time-convert", (Value t, Opt<Value> form) -> Value { return t; });
+  DEFUN("emacs-pid", () -> int64_t { return getpid(); });
+  DEFUN("garbage-collect", () -> Value { garbage_collect(); return Qnil; });
+  DEFUN("garbage-collect-maybe", (Value f) -> Value { return Qnil; });
+  DEFUN("memory-use-counts", () -> Value { return list({make_fixnum(0), make_fixnum(0), make_fixnum(0)}); });
+  DEFUN("purecopy", (Value x) -> Value { return x; });
+  DEFUN("documentation", (Value f, Opt<Value> raw) -> Value {
+    Value fn = indirect_function(f);
+    if (symbolp(f)) {
+      Value d = get(f, Qfunction_documentation);
+      if (!nilp(d)) return stringp(d) ? d : eval_form(d, Qnil);
+    }
+    if (closurep(fn) && xclosure(fn)->size > CLOSURE_DOC_STRING) {
+      Value d = xclosure(fn)->slots()[CLOSURE_DOC_STRING];
+      if (stringp(d)) return d;
+    }
+    if (consp(fn) && XCAR(fn) == Qmacro) fn = XCDR(fn);
+    if (consp(fn) && XCAR(fn) == Qlambda) {
+      Value b = cdr(cdr(fn));
+      if (consp(b) && stringp(XCAR(b))) return XCAR(b);
+    }
+    return Qnil;
+  });
+  DEFUN("documentation-property", (Value s, Value p, Opt<Value> raw) -> Value {
+    Value d = get(s, p);
+    return stringp(d) || nilp(d) ? d : eval_form(d, Qnil);
+  });
+  DEFUN("Snarf-documentation", (Value f) -> Value { return Qnil; });
+  DEFUN("substitute-command-keys", (Value s, Opt<Value> nf, Opt<Value> nc) -> Value { return s; });
+  DEFUN("internal--text-quoting-flag", () -> Value { return Qt; });
+  DEFUN("set-buffer-major-mode", (Value b) -> Value { return Qnil; });
+  DEFUN("terminal-name", (Opt<Value> t) -> Value { return make_string_auto("initial_terminal"); });
+  DEFUN("frame-list", () -> Value { return Qnil; });
+  DEFUN("selected-frame", () -> Value { return Qnil; });
+  DEFUN("selected-window", () -> Value { return Qnil; });
+  DEFUN("user-uid", () -> int64_t { return getuid(); });
+  DEFUN("user-real-uid", () -> int64_t { return getuid(); });
+  DEFUN("user-login-name", (Opt<Value> uid) -> Value { return find_symbol_value(Q<"user-login-name">); });
+  DEFUN("user-full-name", (Opt<Value> uid) -> Value { return find_symbol_value(Q<"user-full-name">); });
+  DEFUN("system-name", () -> Value { return find_symbol_value(Q<"system-name">); });
+}
+
+}  // namespace el

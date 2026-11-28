@@ -1,0 +1,430 @@
+// runtime/control.cpp — registries and Lisp-visible control primitives.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include "compiler/compiler.hpp"
+#include "prims/defun.hpp"
+
+namespace el {
+
+void load_file_for_autoload(Value file);   // io/load.cpp
+
+// ------------------------------------------------------------ registries
+static InitReg* init_head = nullptr;
+InitReg::InitReg(void (*f)(), int prio) : fn(f), priority(prio), next(init_head) { init_head = this; }
+
+void run_initializers() {
+  std::vector<InitReg*> all;
+  for (InitReg* r = init_head; r; r = r->next) all.push_back(r);
+  std::stable_sort(all.begin(), all.end(), [](InitReg* a, InitReg* b) { return a->priority < b->priority; });
+  for (InitReg* r : all) r->fn();
+}
+
+Value register_subr(const char* name, SubrFn fn, int16_t min_args, int16_t max_args) {
+  Subr* s = static_cast<Subr*>(gc_alloc(sizeof(Subr)));
+  s->type = PVec::Subr;
+  s->size = 0;
+  s->fn = fn;
+  s->name = name;
+  s->min_args = min_args;
+  s->max_args = max_args;
+  Value sym = intern(name);
+  s->sym = sym;
+  Value v = make_vec_value(s);
+  xsymbol(sym)->function = v;
+  return v;
+}
+
+void defalias_internal(const char* alias, const char* target) { xsymbol(intern(alias))->function = intern(target); }
+
+void detail::match_failure(Value v) { xsignal1(Qwrong_type_argument, v); }
+
+// ------------------------------------------------------------ errors
+static void define_error(Value sym, const char* msg, std::initializer_list<Value> parents) {
+  Value conds = list1(sym);
+  Value tail = conds;
+  for (Value p : parents) {
+    for (Value l = get(p, Qerror_conditions); consp(l); l = XCDR(l)) {
+      if (!nilp(memq_value(XCAR(l), conds))) continue;
+      Value cell = list1(XCAR(l));
+      xcons(tail)->cdr = cell;
+      tail = cell;
+    }
+  }
+  put(sym, Qerror_conditions, conds);
+  put(sym, Qerror_message, make_string_auto(msg));
+}
+
+static void define_errors() {
+  put(Qerror, Qerror_conditions, list1(Qerror));
+  put(Qerror, Qerror_message, make_string_auto("error"));
+  put(Qquit, Qerror_conditions, list1(Qquit));
+  put(Qquit, Qerror_message, make_string_auto("Quit"));
+  put(Q<"minibuffer-quit">, Qerror_conditions, list2(Q<"minibuffer-quit">, Qquit));
+  put(Q<"minibuffer-quit">, Qerror_message, make_string_auto("Quit"));
+  Value E = Qerror;
+  define_error(Quser_error, "", {E});
+  define_error(Qwrong_length_argument, "Wrong length argument", {E});
+  define_error(Qwrong_type_argument, "Wrong type argument", {E});
+  define_error(Qargs_out_of_range, "Args out of range", {E});
+  define_error(Qvoid_function, "Symbol’s function definition is void", {E});
+  define_error(Qcyclic_function_indirection, "Symbol’s chain of function indirections contains a loop", {E});
+  define_error(Qcyclic_variable_indirection, "Symbol’s chain of variable indirections contains a loop", {E});
+  define_error(Qcircular_list, "List contains a loop", {E});
+  define_error(Qvoid_variable, "Symbol’s value as variable is void", {E});
+  define_error(Qsetting_constant, "Attempt to set a constant symbol", {E});
+  define_error(Q<"trapping-constant">, "Attempt to trap writes to a constant symbol", {E});
+  define_error(Qinvalid_read_syntax, "Invalid read syntax", {E});
+  define_error(Qinvalid_function, "Invalid function", {E});
+  define_error(Qwrong_number_of_arguments, "Wrong number of arguments", {E});
+  define_error(Qno_catch, "No catch for tag", {E});
+  define_error(Qend_of_file, "End of file during parsing", {E});
+  define_error(Qarith_error, "Arithmetic error", {E});
+  define_error(Q<"beginning-of-buffer">, "Beginning of buffer", {E});
+  define_error(Q<"end-of-buffer">, "End of buffer", {E});
+  define_error(Q<"buffer-read-only">, "Buffer is read-only", {E});
+  define_error(Q<"text-read-only">, "Text is read-only", {Q<"buffer-read-only">});
+  define_error(Q<"inhibited-interaction">, "User interaction while inhibited", {E});
+  define_error(Qinvalid_regexp, "Invalid regexp", {E});
+  define_error(Q<"search-failed">, "Search failed", {E});
+  define_error(Q<"mark-inactive">, "The mark is not active now", {E});
+  define_error(Q<"scan-error">, "Scan error", {E});
+  define_error(Q<"recursion-error">, "Excessive recursive calling error", {E});
+  define_error(Qexcessive_lisp_nesting, "Lisp nesting exceeds ‘max-lisp-eval-depth’", {Q<"recursion-error">});
+  define_error(Qexcessive_variable_binding, "Variable binding depth exceeds max-specpdl-size",
+               {Q<"recursion-error">});
+  define_error(Qrange_error, "Arithmetic range error", {Qarith_error});
+  define_error(Qdomain_error, "Arithmetic domain error", {Qarith_error});
+  define_error(Q<"singularity-error">, "Arithmetic singularity error", {Qdomain_error});
+  define_error(Qoverflow_error, "Arithmetic overflow error", {Qrange_error});
+  define_error(Q<"underflow-error">, "Arithmetic underflow error", {Qrange_error});
+  define_error(Qfile_error, "File error", {E});
+  define_error(Qfile_missing, "File is missing", {Qfile_error});
+  define_error(Q<"file-already-exists">, "File already exists", {Qfile_error});
+  define_error(Q<"file-date-error">, "Cannot set file date", {Qfile_error});
+  define_error(Q<"permission-denied">, "Cannot access file or directory", {Qfile_error});
+  define_error(Q<"file-notify-error">, "File notification error", {Qfile_error});
+  define_error(Q<"remote-file-error">, "Remote file error", {Qfile_error});
+  define_error(Q<"coding-system-error">, "Invalid coding system", {E});
+  define_error(Q<"json-error">, "generic json error", {E});
+  define_error(Q<"json-parse-error">, "could not parse JSON stream", {Q<"json-error">});
+  define_error(Q<"json-end-of-file">, "end of JSON stream", {Q<"json-parse-error">});
+  define_error(Q<"json-trailing-content">, "trailing content after JSON stream", {Q<"json-parse-error">});
+  define_error(Q<"json-object-too-deep">, "object cyclic or Lisp evaluation too deep", {Q<"json-error">});
+  define_error(Q<"json-unavailable">, "JSON support unavailable", {E});
+}
+
+// ------------------------------------------------------------ helpers
+static Value arity_of_arglist(Value args) {
+  int64_t req = 0, opt = 0;
+  int state = 0;
+  for (Value l = args; consp(l); l = XCDR(l)) {
+    Value a = XCAR(l);
+    if (a == Qand_optional) { state = 1; continue; }
+    if (a == Qand_rest) return cons(make_fixnum(req), Q<"many">);
+    if (state == 0) ++req;
+    else ++opt;
+  }
+  return cons(make_fixnum(req), make_fixnum(req + opt));
+}
+
+static Value func_arity(Value f) {
+  Value orig = f;
+  f = indirect_function(f);
+  if (nilp(f)) xsignal1(Qvoid_function, orig);
+  if (subrp(f)) {
+    Subr* s = xsubr(f);
+    Value mx = s->max_args == MANY ? Q<"many"> : s->max_args == UNEVALLED ? Q<"unevalled"> : make_fixnum(s->max_args);
+    return cons(make_fixnum(s->min_args), mx);
+  }
+  if (closurep(f)) {
+    Value a = xclosure(f)->slots()[CLOSURE_ARGLIST];
+    if (fixnump(a)) {
+      int64_t d = xfixnum(a);
+      int64_t mn = d & 127, mx = (d >> 8) & 127;
+      if (d & 128) return cons(make_fixnum(mn), Q<"many">);
+      return cons(make_fixnum(mn), make_fixnum(mx));
+    }
+    return arity_of_arglist(a);
+  }
+  if (consp(f)) {
+    if (XCAR(f) == Qmacro) return func_arity(XCDR(f));
+    if (XCAR(f) == Qlambda) return arity_of_arglist(car(XCDR(f)));
+    if (XCAR(f) == Qclosure) return arity_of_arglist(car(cdr(XCDR(f))));
+    if (XCAR(f) == Qautoload) {
+      funcall_lisp(Q<"autoload-do-load">, {f, orig});
+      return func_arity(orig);
+    }
+  }
+  xsignal1(Qinvalid_function, orig);
+}
+
+static bool functionp(Value f) {
+  if (symbolp(f) && !nilp(f)) {
+    f = indirect_function(f);
+    if (consp(f) && XCAR(f) == Qautoload) {
+      Value kind = car(cdr(cdr(cdr(cdr(f)))));
+      return nilp(kind);
+    }
+  }
+  if (subrp(f)) return xsubr(f)->max_args != UNEVALLED;
+  if (closurep(f)) return true;
+  if (consp(f)) return XCAR(f) == Qlambda || XCAR(f) == Qclosure;
+  return false;
+}
+
+static Value interactive_form(Value cmd) {
+  Value f = indirect_function(cmd);
+  if (closurep(f)) {
+    Closure* c = xclosure(f);
+    if (c->size > CLOSURE_INTERACTIVE) {
+      Value spec = c->slots()[CLOSURE_INTERACTIVE];
+      if (vectorp(spec)) spec = xvector(spec)->items()[0];
+      return list2(Qinteractive, spec);
+    }
+    return Qnil;
+  }
+  if (consp(f)) {
+    if (XCAR(f) == Qautoload) return nilp(car(cdr(cdr(cdr(f))))) ? Qnil : list1(Qinteractive);
+    if (XCAR(f) == Qlambda || XCAR(f) == Qclosure) {
+      Value body = XCAR(f) == Qlambda ? cdr(cdr(f)) : cdr(cdr(cdr(f)));
+      if (consp(body) && stringp(XCAR(body))) body = XCDR(body);
+      if (consp(body) && consp(XCAR(body)) && XCAR(XCAR(body)) == Qdeclare) body = XCDR(body);
+      if (consp(body) && consp(XCAR(body)) && XCAR(XCAR(body)) == Qinteractive) return XCAR(body);
+    }
+  }
+  Value spec = symbolp(cmd) ? get(cmd, Q<"interactive-form">) : Qnil;
+  return spec;
+}
+
+static Value run_hook(Value hook, Value* args, int64_t n, int mode) {
+  // mode 0: run all; 1: until success; 2: until failure.
+  Value val = find_symbol_value(hook);
+  if (val == Qunbound || nilp(val)) return mode == 2 ? Qt : Qnil;
+  auto call = [&](Value fn) -> Value {
+    Value* base = vm_sp;
+    vm_reserve(size_t(n));
+    for (int64_t i = 0; i < n; ++i) base[i] = args[i];
+    vm_sp = base + n;
+    Value r = funcall(fn, base, n);
+    vm_sp = base;
+    return r;
+  };
+  if (functionp(val) || (consp(val) && XCAR(val) == Qlambda)) {
+    Value r = call(val);
+    return mode == 2 ? boolv(!nilp(r)) : (mode == 1 ? r : Qnil);
+  }
+  GcRoot keep(val);
+  for (Value l = val; consp(l); l = XCDR(l)) {
+    Value fn = XCAR(l);
+    if (fn == Qt) {
+      Value g = default_value(hook);
+      if (g == Qunbound) continue;
+      if (functionp(g)) g = list1(g);
+      for (Value gl = g; consp(gl); gl = XCDR(gl)) {
+        if (XCAR(gl) == Qt) continue;
+        Value r = call(XCAR(gl));
+        if (mode == 1 && !nilp(r)) return r;
+        if (mode == 2 && nilp(r)) return Qnil;
+      }
+      continue;
+    }
+    Value r = call(fn);
+    if (mode == 1 && !nilp(r)) return r;
+    if (mode == 2 && nilp(r)) return Qnil;
+  }
+  return mode == 2 ? Qt : Qnil;
+}
+
+Value Fdefalias_value(Value sym, Value def, Value doc) {
+  check_symbol(sym);
+  Value hook = get(sym, Qdefalias_fset_function);
+  if (!nilp(hook)) funcall_lisp(hook, {sym, def});
+  else {
+    for (Value f = def; symbolp(f) && !nilp(f); f = xsymbol(f)->function)
+      if (f == sym) xsignal1(Qcyclic_function_indirection, sym);
+    xsymbol(sym)->function = def;
+  }
+  if (!nilp(doc)) put(sym, Qfunction_documentation, doc);
+  // Record in load-history.
+  Value cll = find_symbol_value(Qcurrent_load_list);
+  if (!(cll == Qunbound) && !nilp(find_symbol_value(Qload_file_name)))
+    set_internal(Qcurrent_load_list, cons(cons(Q<"defun">, sym), cll));
+  return sym;
+}
+
+// Special forms: registered as UNEVALLED subrs for introspection. Calling
+// one through `funcall`/`apply` is an error; eval reaches them via the compiler.
+static Value special_form_trampoline(Value* args, int64_t n) { xsignal1(Qinvalid_function, Qnil); }
+
+EL_INIT_PRIO(init_control, 20) {
+  define_errors();
+  for (const char* sf : {"and", "catch", "cond", "condition-case", "defconst", "defvar", "function", "if",
+                         "inline", "interactive", "let", "let*", "or", "prog1", "progn", "quote",
+                         "save-current-buffer", "save-excursion", "save-restriction", "setq", "unwind-protect",
+                         "while"})
+    register_subr(sf, special_form_trampoline, 0, UNEVALLED);
+
+  defvar_int("max-lisp-eval-depth", &max_lisp_eval_depth);
+  defvar_lisp("max-specpdl-size", make_fixnum(2500));
+  defvar_lisp("debug-on-error", Qnil);
+  defvar_lisp("debug-on-signal", Qnil);
+  defvar_lisp("debug-on-quit", Qnil);
+  defvar_lisp("debug-ignored-errors", Qnil);
+  defvar_lisp("debugger", Q<"debug">);
+  defvar_lisp("debugger-may-continue", Qt);
+  defvar_lisp("debugger-stack-frame-as-list", Qnil);
+  defvar_lisp("inhibit-debugger", Qnil);
+  defvar_lisp("signal-hook-function", Qnil);
+  defvar_lisp("quit-flag", Qnil);
+  defvar_lisp("inhibit-quit", Qnil);
+  defvar_lisp("throw-on-input", Qnil);
+  defvar_lisp("lexical-binding", Qnil);
+  defvar_lisp("internal-make-interpreted-closure-function", Qnil);
+  defvar_lisp("macroexp--dynvars", Qnil);
+  defvar_lisp("internal-interpreter-environment", Qnil);
+  defvar_lisp("load-history", Qnil);
+  defvar_lisp("current-load-list", Qnil);
+  defvar_lisp("macroexpand-all-environment", Qnil);
+  defvar_lisp("backtrace-on-error-noninteractive", Qt);
+  defvar_lisp("backtrace-on-redisplay-error", Qnil);
+  defvar_lisp("debug-early--handler", Qnil);
+
+  DEFUN("signal", (Value sym, Value data) -> Value { xsignal(sym, data); });
+  DEFUN("throw", (Value tag, Value v) -> Value { lisp_throw(tag, v); });
+  DEFUN("funcall", (Value fn, Rest r) -> Value { return funcall(fn, r.p, r.n); });
+  DEFUN("apply", (Value fn, Rest r) -> Value {
+    if (r.n == 0) {
+      // (apply '(f . args))
+      return apply_lisp(car(fn), cdr(fn));
+    }
+    Value last = r[r.n - 1];
+    int64_t nl = list_length(last);
+    int64_t total = r.n - 1 + nl;
+    Value* base = vm_sp;
+    vm_reserve(size_t(total));
+    for (int64_t i = 0; i < r.n - 1; ++i) base[i] = r[i];
+    int64_t k = r.n - 1;
+    for (Value l = last; consp(l); l = XCDR(l)) base[k++] = XCAR(l);
+    vm_sp = base + total;
+    Value res = funcall(fn, base, total);
+    vm_sp = base;
+    return res;
+  });
+  DEFUN("eval", (Value form, Opt<Value> lex) -> Value { return eval_form(form, lex.value_or(Qnil)); });
+  DEFUN("macroexpand", (Value form, Opt<Value> env) -> Value { return macroexpand(form, env.value_or(Qnil)); });
+  DEFUN("functionp", (Value f) -> bool { return functionp(f); });
+  DEFUN("func-arity", (Value f) -> Value { return func_arity(f); });
+  DEFUN("interactive-form", (Value f) -> Value { return interactive_form(f); });
+  DEFUN("commandp", (Value f, Opt<Value> forcall) -> bool {
+    Value g = indirect_function(f);
+    if (!functionp(g) && !(consp(g) && XCAR(g) == Qautoload)) {
+      return stringp(g) || vectorp(g);   // keyboard macros
+    }
+    return !nilp(interactive_form(f));
+  });
+  DEFUN("make-interpreted-closure", (Value args, Value body, Value env, Opt<Value> doc, Opt<Value> iform) -> Value {
+    Value spec = Qnil;
+    if (iform) spec = *iform;
+    Value c = make_interpreted_closure(args, body, env, doc.value_or(Qnil), Qnil);
+    if (iform) {
+      Value c2 = make_closure(6, 0);
+      Value* s = xclosure(c2)->slots();
+      for (int i = 0; i < 3; ++i) s[i] = xclosure(c)->slots()[i];
+      s[4] = doc.value_or(Qnil);
+      Value sp = cdr(spec);
+      s[5] = nilp(cdr(sp)) ? car(sp) : spec;
+      return c2;
+    }
+    return c;
+  });
+  DEFUN("make-byte-code", (Value args, Value code, Value consts, Value depth, Rest more) -> Value {
+    Value c = make_closure(4 + more.n, 0);
+    Value* s = xclosure(c)->slots();
+    s[0] = args; s[1] = code; s[2] = consts; s[3] = depth;
+    for (int64_t i = 0; i < more.n; ++i) s[4 + i] = more[i];
+    return c;
+  });
+  DEFUN("make-closure", (Value proto, Rest vals) -> Value {
+    if (!closurep(proto)) wrong_type(Q<"byte-code-function-p">, proto);
+    Closure* p = xclosure(proto);
+    Value c = make_closure(int64_t(p->size), 0);
+    Value* s = xclosure(c)->slots();
+    for (uint64_t i = 0; i < p->size; ++i) s[i] = p->slots()[i];
+    Value consts = s[CLOSURE_CONSTANTS];
+    if (vectorp(consts)) {
+      Value nc = make_vector(int64_t(xvector(consts)->size), Qnil);
+      for (uint64_t i = 0; i < xvector(consts)->size; ++i)
+        xvector(nc)->items()[i] = int64_t(i) < vals.n ? vals[int64_t(i)] : xvector(consts)->items()[i];
+      s[CLOSURE_CONSTANTS] = nc;
+    }
+    return c;
+  });
+  DEFUN("handler-bind-1", (Value bodyfun, Rest r) -> Value {
+    HandlerState st;
+    for (int64_t i = r.n - 2; i >= 0; i -= 2)
+      handlers.push_back({Handler::HandlerBind, r[i], r[i + 1]});
+    Value v = funcall(bodyfun, nullptr, 0);
+    handlers.resize(st.hand);
+    return v;
+  });
+  DEFUN("run-hooks", (Rest r) -> Value {
+    for (Value h : r) run_hook(h, nullptr, 0, 0);
+    return Qnil;
+  });
+  DEFUN("run-hook-with-args", (Value h, Rest r) -> Value { return run_hook(h, r.p, r.n, 0); });
+  DEFUN("run-hook-with-args-until-success", (Value h, Rest r) -> Value { return run_hook(h, r.p, r.n, 1); });
+  DEFUN("run-hook-with-args-until-failure", (Value h, Rest r) -> Value { return run_hook(h, r.p, r.n, 2); });
+  DEFUN("run-hook-wrapped", (Value h, Value wrap, Rest r) -> Value {
+    Value val = find_symbol_value(h);
+    if (val == Qunbound || nilp(val)) return Qnil;
+    if (functionp(val)) val = list1(val);
+    GcRoot keep(val);
+    for (Value l = val; consp(l); l = XCDR(l)) {
+      Value fn = XCAR(l);
+      if (fn == Qt) continue;
+      Value* base = vm_sp;
+      vm_reserve(size_t(r.n + 1));
+      base[0] = fn;
+      for (int64_t i = 0; i < r.n; ++i) base[i + 1] = r[i];
+      vm_sp = base + r.n + 1;
+      Value res = funcall(wrap, base, r.n + 1);
+      vm_sp = base;
+      if (!nilp(res)) return res;
+    }
+    return Qnil;
+  });
+  DEFUN("autoload", (Sym fn, Value file, Opt<Value> doc, Opt<Value> inter, Opt<Value> type) -> Value {
+    Value cur = fn->function;
+    if (!nilp(cur) && !(consp(cur) && XCAR(cur) == Qautoload)) return Qnil;
+    fn->function = list({Qautoload, file, doc.value_or(Qnil), inter.value_or(Qnil), type.value_or(Qnil)});
+    return fn.value();
+  });
+  DEFUN("autoload-do-load", (Value fundef, Opt<Value> name, Opt<Value> macro_only) -> Value {
+    if (!consp(fundef) || !(XCAR(fundef) == Qautoload)) return fundef;
+    Value kind = car(cdr(cdr(cdr(cdr(fundef)))));
+    if (macro_only && *macro_only == Qmacro && !(kind == Qt || kind == Qmacro)) return fundef;
+    static const bool trace = std::getenv("ELISPP_TRACE_LOAD") != nullptr;
+    if (trace && name) fprintf(stderr, "[autoload] %.*s\n", int(symbol_name(*name).size()), symbol_name(*name).data());
+    load_file_for_autoload(car(cdr(fundef)));
+    if (!name) return Qnil;
+    Value f = indirect_function(*name);
+    if (nilp(f) || (consp(f) && XCAR(f) == Qautoload))
+      error("Autoloading file %s failed to define function %s",
+            std::string(xstring(car(cdr(fundef)))->sv()).c_str(), std::string(symbol_name(*name)).c_str());
+    return f;
+  });
+  DEFUN("backtrace-frame--internal", (Value fn, Value nframes, Value base) -> Value { return Qnil; });
+  DEFUN("backtrace--frames-from-thread", (Value thread) -> Value { return Qnil; });
+  DEFUN("backtrace--locals", (Value n, Opt<Value> base) -> Value { return Qnil; });
+  DEFUN("backtrace-debug", (Value level, Value flag, Opt<Value> base) -> Value { return Qnil; });
+  DEFUN("backtrace-eval", (Value exp, Value n, Opt<Value> base) -> Value { return eval_form(exp, Qnil); });
+  DEFUN("mapbacktrace", (Value fn, Opt<Value> base) -> Value { return Qnil; });
+  DEFUN("internal--lisp-eval-depth", () -> int64_t { return lisp_eval_depth; });
+  DEFUN("internal-interpreter-environment", () -> Value { return Qnil; });
+  DEFUN("special-variable-p", (Sym s) -> bool { return s->special; });
+  DEFUN("internal--before-save-selected-window", () -> Value { return Qnil; });
+  DEFUN("internal--after-save-selected-window", (Value s) -> Value { return Qnil; });
+}
+
+}  // namespace el

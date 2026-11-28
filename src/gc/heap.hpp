@@ -1,0 +1,77 @@
+// gc.hpp — allocator + mark/sweep collector.
+#pragma once
+#include "core/value.hpp"
+#include <vector>
+
+namespace el {
+
+struct Tracer {
+  std::vector<Value> stack;
+  void mark(Value v);
+  void mark_range(const Value* p, size_t n) { for (size_t i = 0; i < n; ++i) mark(p[i]); }
+};
+
+// Polymorphic C++ objects owned by the Lisp heap (compiled code, hash
+// tables, obarrays ...). Wrapped by a VecLike of type `type`.
+struct NativeObj {
+  virtual ~NativeObj() = default;
+  virtual void trace(Tracer&) {}
+};
+struct NativeBox : VecLike { NativeObj* obj; };
+Value make_native(PVec type, NativeObj* obj);
+template <class T> inline T* native_of(Value v) { return static_cast<T*>(static_cast<NativeBox*>(xvec(v))->obj); }
+
+// Roots.
+void staticpro(Value* p);
+// A std::vector<Value> visible to the collector (for C++-side temporaries).
+struct GcVec : std::vector<Value> {
+  GcVec* prev; GcVec* next;
+  GcVec();
+  GcVec(const GcVec&) = delete;
+  ~GcVec();
+};
+// Single rooted value with RAII.
+struct GcRoot {
+  Value v; GcRoot* prev;
+  explicit GcRoot(Value x);
+  ~GcRoot();
+};
+
+void gc_set_stack_bottom(void* p);
+void garbage_collect();
+extern uint64_t gc_threshold;
+extern uint64_t gc_bytes_since;
+extern uint64_t gc_count;
+extern bool gc_inhibit;
+
+enum Pool : uint8_t { P_CONS, P_FLOAT, P_SYMBOL, P_STRING, P_VEC_FIRST };
+void* gc_alloc_pool(int pool_kind, size_t bytes);
+
+// Inline allocation cursor over one block's alloc bitmap. The fast path is a
+// load, a ctz and an or; the slow path (next block, GC trigger) is out of line.
+// Objects come back uninitialized: callers must write every field.
+struct FastPool {
+  uint64_t* word = nullptr;
+  uint64_t* end = nullptr;
+  char* base = nullptr;        // address of object 0 of *word
+  uint32_t objsize = 0;
+  uint8_t pool = 0;
+};
+extern FastPool fast_cons_pool, fast_float_pool;
+void* fast_alloc_slow(FastPool& fp);
+
+[[gnu::always_inline]] inline void* fast_alloc(FastPool& fp) {
+  while (fp.word < fp.end) [[likely]] {
+    uint64_t free_bits = ~*fp.word;
+    if (free_bits) [[likely]] {
+      int bit = __builtin_ctzll(free_bits);
+      *fp.word |= uint64_t(1) << bit;
+      return fp.base + size_t(bit) * fp.objsize;
+    }
+    ++fp.word;
+    fp.base += size_t(64) * fp.objsize;
+  }
+  return fast_alloc_slow(fp);
+}
+
+}  // namespace el

@@ -1,0 +1,44 @@
+;;; elispp-loadup.el --- load Emacs's preloaded Lisp in loadup.el order  -*- lexical-binding: t -*-
+
+;; Mirrors the order of lisp/loadup.el in GNU Emacs 31. Each file is loaded
+;; with errors caught so the bootstrap degrades gracefully while primitives
+;; are still being filled in; set `elispp-loadup-verbose' to see failures.
+
+(defvar elispp-loadup-verbose (getenv-internal "ELISPP_LOADUP_VERBOSE"))
+(defvar elispp-loadup-failures nil)
+
+(defvar elispp-loadup-files
+  '("emacs-lisp/debug-early" "emacs-lisp/byte-run" "emacs-lisp/backquote" "subr"
+    "keymap" "version" "widget" "custom" "emacs-lisp/map-ynp"
+    "international/mule" "international/mule-conf" "env" "format" "bindings"
+    "window" "files" "emacs-lisp/macroexp" "emacs-lisp/pcase" "emacs-lisp/macroexp"
+    "cus-face" "faces" "loaddefs" "button" "emacs-lisp/cl-preloaded"
+    "emacs-lisp/oclosure" "obarray" "abbrev" "help" "jka-cmpr-hook" "epa-hook"
+    "international/mule-cmds" "case-table" "international/characters" "composite"
+    "indent" "emacs-lisp/cl-generic" "simple" "emacs-lisp/seq" "emacs-lisp/nadvice"
+    "minibuffer" "frame" "startup" "term/tty-colors" "font-core"
+    "emacs-lisp/syntax" "font-lock" "jit-lock" "mouse" "select" "emacs-lisp/timer"
+    "emacs-lisp/easymenu" "isearch" "rfn-eshadow" "menu-bar" "tab-bar"
+    "emacs-lisp/lisp" "textmodes/page" "register" "textmodes/paragraphs"
+    "progmodes/prog-mode" "emacs-lisp/lisp-mode" "textmodes/text-mode"
+    "textmodes/fill" "newcomment" "replace" "emacs-lisp/tabulated-list" "buff-menu"
+    "progmodes/elisp-mode" "emacs-lisp/float-sup" "vc/vc-hooks" "vc/ediff-hook"
+    "uniquify" "electric" "paren" "emacs-lisp/shorthands" "emacs-lisp/eldoc"
+    "emacs-lisp/cconv" "tooltip" "international/iso-transl" "emacs-lisp/rmc"))
+
+(defvar macroexp--pending-eager-loads)
+
+;; Loading sources (not .elc) means `eval-when-compile' bodies run at load
+;; time and can pull in macroexp before pcase exists. loadup.el's own answer
+;; for source bootstraps is to skip eager expansion; elispp's compiler
+;; expands macros itself, so nothing is lost.
+(let ((macroexp--pending-eager-loads '(skip)))
+  (dolist (f elispp-loadup-files)
+    (condition-case err
+        (load f nil t)
+      (error
+       (push (cons f err) elispp-loadup-failures)
+       (when elispp-loadup-verbose
+         (message "loadup: %s: %s" f (error-message-string err)))))))
+
+(setq elispp-loadup-failures (nreverse elispp-loadup-failures))

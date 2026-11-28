@@ -1,0 +1,685 @@
+// strings.cpp — string primitives and `format`.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include "core/bignum.hpp"
+#include "io/print.hpp"
+#include "prims/strings.hpp"
+#include "prims/defun.hpp"
+
+namespace el {
+
+void wrong_length_signal(Value v);
+
+std::vector<int64_t> string_to_chars(Value v) {
+  String* s = xstring(v);
+  std::vector<int64_t> out;
+  out.reserve(size_t(s->size));
+  if (!s->multibyte()) {
+    for (int64_t i = 0; i < s->size; ++i) out.push_back(s->data[i]);
+    return out;
+  }
+  for (int64_t b = 0; b < s->size_byte;) {
+    int len;
+    out.push_back(string_char(s->data + b, &len));
+    b += len;
+  }
+  return out;
+}
+
+Value chars_to_string(const std::vector<int64_t>& cs) {
+  bool mb = false;
+  for (int64_t c : cs) if (c >= 0x80) { mb = true; break; }
+  std::string out;
+  out.reserve(cs.size());
+  if (!mb) { for (int64_t c : cs) out.push_back(char(c)); return make_string(out, false); }
+  for (int64_t c : cs) append_char(out, c);
+  return make_string(out, true);
+}
+
+Value char_to_string(int64_t c) {
+  if (c < 0x80) { char ch = char(c); return make_string({&ch, 1}, false); }
+  std::string s;
+  append_char(s, c);
+  return make_string(s, true);
+}
+
+// Byte offset of char index, with a one-entry cache for sequential access.
+static struct { String* s = nullptr; int64_t ci = 0, bi = 0; } pos_cache;
+
+int64_t string_char_to_byte(Value v, int64_t idx) {
+  String* s = xstring(v);
+  if (!s->multibyte() || s->size == s->size_byte) return idx;
+  int64_t ci = 0, bi = 0;
+  if (pos_cache.s == s && pos_cache.ci <= idx) { ci = pos_cache.ci; bi = pos_cache.bi; }
+  while (ci < idx) { bi += head_len(s->data[bi]); ++ci; }
+  pos_cache = {s, ci, bi};
+  return bi;
+}
+
+int64_t string_char_at(Value v, int64_t idx) {
+  String* s = xstring(v);
+  if (!s->multibyte()) return s->data[idx];
+  int64_t b = string_char_to_byte(v, idx);
+  int len;
+  return string_char(s->data + b, &len);
+}
+
+void string_set_char(Value v, int64_t idx, int64_t c) {
+  String* s = xstring(v);
+  pos_cache.s = nullptr;
+  if (!s->multibyte()) {
+    if (c < 0x100 && (c < 0x80 || true) && c < 256) { s->data[idx] = uint8_t(c); return; }
+    // Convert to multibyte.
+    std::vector<int64_t> cs = string_to_chars(v);
+    cs[size_t(idx)] = c;
+    std::string out;
+    for (int64_t ch : cs) append_char(out, ch < 0x80 ? ch : (ch < 0x100 ? byte8_to_char(int(ch)) : ch));
+    std::free(s->data);
+    s->data = static_cast<uint8_t*>(std::malloc(out.size() + 1));
+    std::memcpy(s->data, out.data(), out.size() + 1);
+    s->size_byte = int64_t(out.size());
+    return;
+  }
+  int64_t b = string_char_to_byte(v, idx);
+  int oldlen = head_len(s->data[b]);
+  uint8_t buf[5];
+  int newlen = char_string(c, buf);
+  if (oldlen == newlen) { std::memcpy(s->data + b, buf, size_t(newlen)); return; }
+  std::string out(reinterpret_cast<char*>(s->data), size_t(b));
+  out.append(reinterpret_cast<char*>(buf), size_t(newlen));
+  out.append(reinterpret_cast<char*>(s->data + b + oldlen), size_t(s->size_byte - b - oldlen));
+  std::free(s->data);
+  s->data = static_cast<uint8_t*>(std::malloc(out.size() + 1));
+  std::memcpy(s->data, out.data(), out.size() + 1);
+  s->size_byte = int64_t(out.size());
+}
+
+void append_as_multibyte(std::string& out, Value v) {
+  String* s = xstring(v);
+  if (s->multibyte()) { out.append(s->sv()); return; }
+  for (int64_t i = 0; i < s->size; ++i) {
+    uint8_t c = s->data[i];
+    if (c < 0x80) out.push_back(char(c));
+    else append_char(out, byte8_to_char(c));
+  }
+}
+
+Value build_string(std::string_view bytes, bool multibyte) { return make_string(bytes, multibyte); }
+std::string to_std(Value s) { return std::string(xstring(s)->sv()); }
+
+int64_t downcase_char(int64_t c) {
+  if (c >= 'A' && c <= 'Z') return c + 32;
+  if (c < 0x80) return c;
+  extern int64_t unicode_lower(int64_t);
+  return unicode_lower(c);
+}
+int64_t upcase_char(int64_t c) {
+  if (c >= 'a' && c <= 'z') return c - 32;
+  if (c < 0x80) return c;
+  extern int64_t unicode_upper(int64_t);
+  return unicode_upper(c);
+}
+
+// Simple case tables for Latin-1, Latin Extended-A, Greek, Cyrillic.
+int64_t unicode_lower(int64_t c) {
+  if ((c >= 0xC0 && c <= 0xDE && c != 0xD7)) return c + 32;
+  if (c >= 0x100 && c <= 0x17F && c != 0x130 && c != 0x131 && c != 0x138 && c != 0x149 && c != 0x17F) {
+    if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c + 1 : c;
+    return (c & 1) ? c : c + 1;
+  }
+  if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) return c + 32;
+  if (c >= 0x410 && c <= 0x42F) return c + 32;
+  if (c >= 0x400 && c <= 0x40F) return c + 80;
+  return c;
+}
+int64_t unicode_upper(int64_t c) {
+  if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;
+  if (c == 0xFF) return 0x178;
+  if (c >= 0x100 && c <= 0x17F && c != 0x130 && c != 0x131 && c != 0x138 && c != 0x149 && c != 0x17F) {
+    if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c : c - 1;
+    return (c & 1) ? c - 1 : c;
+  }
+  if (c >= 0x3B1 && c <= 0x3CB && c != 0x3C2) return c - 32;
+  if (c >= 0x430 && c <= 0x44F) return c - 32;
+  if (c >= 0x450 && c <= 0x45F) return c - 80;
+  return c;
+}
+
+// ---------------------------------------------------------------- concat / substring
+static void append_seq_chars(std::string& out, bool& mb, Value x) {
+  if (stringp(x)) {
+    if (xstring(x)->multibyte()) mb = true;
+    return;
+  }
+  (void)out;
+}
+
+Value Fconcat(Value* args, int64_t n) {
+  bool mb = false;
+  for (int64_t i = 0; i < n; ++i) {
+    Value a = args[i];
+    if (stringp(a)) { if (xstring(a)->multibyte()) mb = true; }
+    else if (consp(a) || vectorp(a)) {
+      auto chk = [&](Value c) {
+        if (!fixnump(c) || xfixnum(c) < 0 || xfixnum(c) > MAX_CHAR) wrong_type(Qcharacterp, c);
+        if (xfixnum(c) >= 0x80) mb = true;
+      };
+      if (consp(a)) for (Value l = a; consp(l); l = XCDR(l)) chk(XCAR(l));
+      else for (uint64_t k = 0; k < xvector(a)->size; ++k) chk(xvector(a)->items()[k]);
+    } else if (!nilp(a)) wrong_type(Qsequencep, a);
+  }
+  std::string out;
+  Value props = Qnil;
+  int64_t charpos = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    Value a = args[i];
+    if (stringp(a)) {
+      String* s = xstring(a);
+      if (!nilp(s->plist)) {
+        // Shift text properties: plist is (START END PLIST ...)
+        for (Value l = s->plist; consp(l); l = XCDR(XCDR(XCDR(l))))
+          props = cons(list3(make_fixnum(xfixnum(XCAR(l)) + charpos),
+                             make_fixnum(xfixnum(XCAR(XCDR(l))) + charpos), XCAR(XCDR(XCDR(l)))), props);
+      }
+      if (mb) append_as_multibyte(out, a);
+      else out.append(s->sv());
+      charpos += s->size;
+    } else {
+      auto put = [&](Value c) {
+        if (mb) append_char(out, xfixnum(c));
+        else out.push_back(char(xfixnum(c)));
+        ++charpos;
+      };
+      if (consp(a)) for (Value l = a; consp(l); l = XCDR(l)) put(XCAR(l));
+      else if (vectorp(a)) for (uint64_t k = 0; k < xvector(a)->size; ++k) put(xvector(a)->items()[k]);
+    }
+  }
+  Value r = make_string(out, mb);
+  if (!nilp(props)) {
+    Value flat = Qnil;
+    for (Value l = props; consp(l); l = XCDR(l)) {
+      Value e = XCAR(l);
+      flat = cons(XCAR(e), cons(XCAR(XCDR(e)), cons(XCAR(XCDR(XCDR(e))), flat)));
+    }
+    xstring(r)->plist = flat;
+  }
+  return r;
+}
+
+static int64_t clip_index(Value seq, Value idx, int64_t len, int64_t dflt) {
+  if (nilp(idx)) return dflt;
+  if (!fixnump(idx)) wrong_type(Qintegerp, idx);
+  int64_t i = xfixnum(idx);
+  if (i < 0) i += len;
+  return i;
+}
+
+Value Fsubstring(Value s, Value from, Value to) {
+  int64_t len;
+  if (stringp(s)) len = xstring(s)->size;
+  else if (vectorp(s)) len = int64_t(xvector(s)->size);
+  else wrong_type(Qarrayp, s);
+  int64_t a = clip_index(s, from, len, 0), b = clip_index(s, to, len, len);
+  if (a < 0 || b > len || a > b) xsignal3(Qargs_out_of_range, s, from.bits ? from : Qnil, to);
+  if (vectorp(s)) {
+    Value v = make_vector(b - a, Qnil);
+    for (int64_t i = a; i < b; ++i) xvector(v)->items()[i - a] = xvector(s)->items()[i];
+    return v;
+  }
+  String* str = xstring(s);
+  int64_t ba = string_char_to_byte(s, a), bb = string_char_to_byte(s, b);
+  Value r = make_string({reinterpret_cast<char*>(str->data) + ba, size_t(bb - ba)}, str->multibyte());
+  if (!nilp(str->plist)) {
+    Value out = Qnil;
+    for (Value l = str->plist; consp(l); l = XCDR(XCDR(XCDR(l)))) {
+      int64_t st = xfixnum(XCAR(l)), en = xfixnum(XCAR(XCDR(l)));
+      st = std::max(st, a); en = std::min(en, b);
+      if (st < en) out = cons(make_fixnum(st - a), cons(make_fixnum(en - a), cons(XCAR(XCDR(XCDR(l))), out)));
+    }
+    xstring(r)->plist = out;
+  }
+  return r;
+}
+
+// ---------------------------------------------------------------- format
+static void pad_field(std::string& out, const std::string& body, int64_t body_chars, int64_t width, bool minus,
+                      bool zero) {
+  int64_t pad = width - body_chars;
+  if (pad <= 0) { out += body; return; }
+  if (minus) { out += body; out.append(size_t(pad), ' '); return; }
+  if (zero) {
+    size_t signpos = (!body.empty() && (body[0] == '-' || body[0] == '+' || body[0] == ' ')) ? 1 : 0;
+    out += body.substr(0, signpos);
+    out.append(size_t(pad), '0');
+    out += body.substr(signpos);
+    return;
+  }
+  out.append(size_t(pad), ' ');
+  out += body;
+}
+
+Value Fformat(Value* args, int64_t n, bool message) {
+  if (n < 1) xsignal2(Qwrong_number_of_arguments, intern("format"), make_fixnum(n));
+  Value fmt = args[0];
+  check_string(fmt);
+  String* fs = xstring(fmt);
+  std::vector<int64_t> fc = string_to_chars(fmt);
+  std::string out;
+  bool mb = fs->multibyte();
+  int64_t argi = 1;
+  int64_t out_chars = 0;
+  auto emit_str = [&](Value s) {
+    if (xstring(s)->multibyte() && !mb) {
+      // Convert existing output to multibyte (it is ASCII or raw bytes).
+      std::string conv;
+      for (unsigned char c : out) {
+        if (c < 0x80) conv.push_back(char(c));
+        else append_char(conv, byte8_to_char(c));
+      }
+      out.swap(conv);
+      mb = true;
+    }
+    if (mb) append_as_multibyte(out, s);
+    else out.append(xstring(s)->sv());
+    out_chars += xstring(s)->size;
+  };
+  for (size_t i = 0; i < fc.size(); ++i) {
+    int64_t c = fc[i];
+    if (message && (c == '`' || c == '\'')) {
+      // text-quoting-style `curve' (the default): ` → ‘ and ' → ’
+      Value style = find_symbol_value(Q<"text-quoting-style">);
+      if (nilp(style) || style == Qunbound || style == Q<"curve">) {
+        std::string q;
+        append_char(q, c == '`' ? 0x2018 : 0x2019);
+        emit_str(make_string(q, true));
+        continue;
+      }
+      if (style == Q<"straight"> && c == '`') c = '\'';
+    }
+    if (c != '%') {
+      if (mb) append_char(out, c);
+      else out.push_back(char(c));
+      ++out_chars;
+      continue;
+    }
+    ++i;
+    if (i >= fc.size()) error("Format string ends in middle of format specifier");
+    // %N$
+    size_t save = i;
+    int64_t field = 0;
+    while (i < fc.size() && fc[i] >= '0' && fc[i] <= '9') field = field * 10 + (fc[i++] - '0');
+    if (i < fc.size() && fc[i] == '$' && field > 0) { argi = field; ++i; }
+    else i = save;
+    bool minus = false, plus = false, space = false, zero = false, sharp = false;
+    for (; i < fc.size(); ++i) {
+      if (fc[i] == '-') minus = true;
+      else if (fc[i] == '+') plus = true;
+      else if (fc[i] == ' ') space = true;
+      else if (fc[i] == '0') zero = true;
+      else if (fc[i] == '#') sharp = true;
+      else break;
+    }
+    int64_t width = 0;
+    while (i < fc.size() && fc[i] >= '0' && fc[i] <= '9') width = width * 10 + (fc[i++] - '0');
+    int64_t prec = -1;
+    if (i < fc.size() && fc[i] == '.') {
+      ++i;
+      prec = 0;
+      while (i < fc.size() && fc[i] >= '0' && fc[i] <= '9') prec = prec * 10 + (fc[i++] - '0');
+    }
+    if (i >= fc.size()) error("Format string ends in middle of format specifier");
+    int64_t conv = fc[i];
+    if (conv == '%') {
+      out.push_back('%');
+      ++out_chars;
+      continue;
+    }
+    if (argi >= n) error("Not enough arguments for format string");
+    Value arg = args[argi++];
+    std::string body;
+    switch (conv) {
+      case 's':
+      case 'S': {
+        Value s = (conv == 's' && stringp(arg)) ? arg : prin1_to_string(arg, conv == 's');
+        if (prec >= 0 && prec < xstring(s)->size) s = Fsubstring(s, make_fixnum(0), make_fixnum(prec));
+        int64_t w = xstring(s)->size;
+        if (width > w && !minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
+        emit_str(s);
+        if (width > w && minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
+        continue;
+      }
+      case 'c': {
+        if (!fixnump(arg)) wrong_type(Qcharacterp, arg);
+        Value s = char_to_string(xfixnum(arg));
+        if (width > 1 && !minus) out.append(size_t(width - 1), ' '), out_chars += width - 1;
+        emit_str(s);
+        if (width > 1 && minus) out.append(size_t(width - 1), ' '), out_chars += width - 1;
+        continue;
+      }
+      case 'd':
+      case 'i':
+      case 'o':
+      case 'x':
+      case 'X': {
+        extern bool markerp(Value);
+        extern Value marker_position_value(Value);
+        if (markerp(arg)) arg = marker_position_value(arg);
+        if (floatp(arg)) arg = double_to_integer(xfloat(arg));
+        if (!integerp(arg)) error("Format specifier doesn’t match argument type");
+        int base = conv == 'o' ? 8 : (conv == 'x' || conv == 'X') ? 16 : 10;
+        std::string digits;
+        bool neg;
+        if (fixnump(arg)) {
+          int64_t v = xfixnum(arg);
+          neg = v < 0;
+          uint64_t u = neg ? uint64_t(-v) : uint64_t(v);
+          char buf[32];
+          snprintf(buf, sizeof buf, base == 8 ? "%llo" : base == 16 ? "%llx" : "%llu", (unsigned long long)u);
+          digits = buf;
+        } else {
+          neg = mpz_sgn(xbignum(arg)->z) < 0;
+          mpz_t a;
+          mpz_init(a);
+          mpz_abs(a, xbignum(arg)->z);
+          char* s = mpz_get_str(nullptr, base, a);
+          digits = s;
+          std::free(s);
+          mpz_clear(a);
+        }
+        if (conv == 'X') for (char& ch : digits) ch = char(std::toupper(ch));
+        if (prec >= 0 && int64_t(digits.size()) < prec) digits.insert(0, size_t(prec - int64_t(digits.size())), '0');
+        if (sharp && base != 10 && !(digits == "0")) digits.insert(0, base == 8 ? "0" : conv == 'X' ? "0X" : "0x");
+        body = (neg ? "-" : plus ? "+" : space ? " " : "") + digits;
+        break;
+      }
+      case 'e':
+      case 'f':
+      case 'g': {
+        extern bool markerp(Value);
+        if (!numberp(arg)) error("Format specifier doesn’t match argument type");
+        double d = fixnump(arg) ? double(xfixnum(arg)) : floatp(arg) ? xfloat(arg) : integer_to_double(arg);
+        char spec[16], buf[512];
+        snprintf(spec, sizeof spec, "%%%s%s%s%s.*%c", plus ? "+" : "", space ? " " : "", sharp ? "#" : "", "",
+                 char(conv));
+        if (std::isnan(d)) body = std::signbit(d) ? "-nan" : (plus ? "+nan" : "nan");
+        else if (std::isinf(d)) body = d < 0 ? "-inf" : (plus ? "+inf" : "inf");
+        else {
+          snprintf(buf, sizeof buf, spec, int(prec < 0 ? 6 : prec), d);
+          body = buf;
+        }
+        break;
+      }
+      default: error("Invalid format operation %%%c", char(conv));
+    }
+    int64_t before = int64_t(out.size());
+    pad_field(out, body, int64_t(body.size()), width, minus, zero && !minus && conv != 's');
+    out_chars += int64_t(out.size()) - before;
+  }
+  (void)message;
+  return make_string(out, mb);
+}
+
+// ---------------------------------------------------------------- primitives
+static int compare_strings(Value a, Value b) {
+  std::vector<int64_t> x = string_to_chars(a), y = string_to_chars(b);
+  size_t n = std::min(x.size(), y.size());
+  for (size_t i = 0; i < n; ++i)
+    if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+  return x.size() < y.size() ? -1 : x.size() > y.size() ? 1 : 0;
+}
+
+static Value string_or_symbol(Value v) {
+  if (symbolp(v)) return xsymbol(v)->name;
+  check_string(v);
+  return v;
+}
+
+static Value case_convert(Value obj, int mode) {  // 0 down, 1 up, 2 capitalize, 3 upcase-initials
+  if (fixnump(obj)) {
+    int64_t c = xfixnum(obj);
+    int64_t flags = c & ~int64_t(0x3FFFFF);
+    int64_t b = c & 0x3FFFFF;
+    return make_fixnum(flags | (mode == 0 ? downcase_char(b) : upcase_char(b)));
+  }
+  check_string(obj);
+  std::vector<int64_t> cs = string_to_chars(obj);
+  bool inword = false;
+  auto wordc = [](int64_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0xC0; };
+  for (int64_t& c : cs) {
+    if (mode == 0) c = downcase_char(c);
+    else if (mode == 1) c = upcase_char(c);
+    else {
+      if (!inword) c = upcase_char(c);
+      else if (mode == 2) c = downcase_char(c);
+      inword = wordc(c);
+    }
+  }
+  if (!xstring(obj)->multibyte()) {
+    std::string s;
+    for (int64_t c : cs) s.push_back(char(c));
+    return make_string(s, false);
+  }
+  std::string s;
+  for (int64_t c : cs) append_char(s, c);
+  return make_string(s, true);
+}
+
+EL_INIT(init_strings) {
+  DEFUN("char-equal", (Char a, Char b) -> bool {
+    if (a.get() == b.get()) return true;
+    Value cfs = find_symbol_value(Q<"case-fold-search">);
+    if (nilp(cfs) || cfs == Qunbound) return false;
+    return downcase_char(a.get()) == downcase_char(b.get());
+  });
+  DEFUN("concat", (Rest r) -> Value { return Fconcat(r.p, r.n); });
+  DEFUN("substring", (Value s, Opt<Value> a, Opt<Value> b) -> Value {
+    return Fsubstring(s, a.value_or(Qnil), b.value_or(Qnil));
+  });
+  DEFUN("substring-no-properties", (Value s, Opt<Value> a, Opt<Value> b) -> Value {
+    Value r = Fsubstring(s, a.value_or(Qnil), b.value_or(Qnil));
+    if (stringp(r)) {
+      if (r == s) r = make_string(xstring(s)->sv(), xstring(s)->multibyte());
+      xstring(r)->plist = Qnil;
+    }
+    return r;
+  });
+  DEFUN("format", (Rest r) -> Value { return Fformat(r.p, r.n, false); });
+  DEFUN("format-message", (Rest r) -> Value { return Fformat(r.p, r.n, true); });
+  DEFUN("string-equal", (Value a, Value b) -> bool {
+    a = string_or_symbol(a);
+    b = string_or_symbol(b);
+    return equal(a, b) || (xstring(a)->size == xstring(b)->size && compare_strings(a, b) == 0);
+  });
+  DEFALIAS("string=", "string-equal");
+  DEFUN("string-lessp", (Value a, Value b) -> bool { return compare_strings(string_or_symbol(a), string_or_symbol(b)) < 0; });
+  DEFALIAS("string<", "string-lessp");
+  DEFUN("string-greaterp", (Value a, Value b) -> bool { return compare_strings(string_or_symbol(a), string_or_symbol(b)) > 0; });
+  DEFALIAS("string>", "string-greaterp");
+  DEFUN("string-version-lessp", (Value a, Value b) -> bool {
+    std::vector<int64_t> x = string_to_chars(string_or_symbol(a)), y = string_to_chars(string_or_symbol(b));
+    size_t i = 0, j = 0;
+    while (i < x.size() && j < y.size()) {
+      if (x[i] >= '0' && x[i] <= '9' && y[j] >= '0' && y[j] <= '9') {
+        size_t i2 = i, j2 = j;
+        while (i2 < x.size() && x[i2] >= '0' && x[i2] <= '9') ++i2;
+        while (j2 < y.size() && y[j2] >= '0' && y[j2] <= '9') ++j2;
+        // Compare numerically.
+        size_t si = i, sj = j;
+        while (si < i2 && x[si] == '0') ++si;
+        while (sj < j2 && y[sj] == '0') ++sj;
+        if (i2 - si != j2 - sj) return i2 - si < j2 - sj;
+        for (; si < i2; ++si, ++sj) if (x[si] != y[sj]) return x[si] < y[sj];
+        i = i2; j = j2;
+        continue;
+      }
+      if (x[i] != y[j]) return x[i] < y[j];
+      ++i; ++j;
+    }
+    return x.size() - i < y.size() - j;
+  });
+  DEFUN("string-prefix-p", (Str p, Str s, Opt<Value> ic) -> bool {
+    std::vector<int64_t> a = string_to_chars(p.value()), b = string_to_chars(s.value());
+    if (a.size() > b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      int64_t x = a[i], y = b[i];
+      if (ic) { x = downcase_char(x); y = downcase_char(y); }
+      if (x != y) return false;
+    }
+    return true;
+  });
+  DEFUN("compare-strings", (Str a, Value s1, Value e1, Str b, Value s2, Value e2, Opt<Value> ic) -> Value {
+    std::vector<int64_t> x = string_to_chars(a.value()), y = string_to_chars(b.value());
+    int64_t a0 = nilp(s1) ? 0 : xfixnum(s1), a1 = nilp(e1) ? int64_t(x.size()) : std::min<int64_t>(xfixnum(e1), int64_t(x.size()));
+    int64_t b0 = nilp(s2) ? 0 : xfixnum(s2), b1 = nilp(e2) ? int64_t(y.size()) : std::min<int64_t>(xfixnum(e2), int64_t(y.size()));
+    if (a0 < 0) a0 += int64_t(x.size());
+    if (b0 < 0) b0 += int64_t(y.size());
+    if (a1 < 0) a1 += int64_t(x.size());
+    if (b1 < 0) b1 += int64_t(y.size());
+    if (a0 > a1 || a0 < 0) args_out_of_range(a.value(), s1);
+    if (b0 > b1 || b0 < 0) args_out_of_range(b.value(), s2);
+    int64_t i = a0, j = b0;
+    while (i < a1 && j < b1) {
+      int64_t p = x[size_t(i)], q = y[size_t(j)];
+      if (ic) { p = upcase_char(p); q = upcase_char(q); }
+      if (p != q) return make_fixnum(p < q ? -(i - a0 + 1) : (i - a0 + 1));
+      ++i; ++j;
+    }
+    if (i < a1) return make_fixnum(i - a0 + 1);
+    if (j < b1) return make_fixnum(-(i - a0 + 1));
+    return Qt;
+  });
+  DEFUN("string-distance", (Str a, Str b, Opt<Value> bytecomp) -> int64_t {
+    std::vector<int64_t> x = string_to_chars(a.value()), y = string_to_chars(b.value());
+    std::vector<int64_t> prev(y.size() + 1), cur(y.size() + 1);
+    for (size_t j = 0; j <= y.size(); ++j) prev[j] = int64_t(j);
+    for (size_t i = 1; i <= x.size(); ++i) {
+      cur[0] = int64_t(i);
+      for (size_t j = 1; j <= y.size(); ++j)
+        cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + int64_t(x[i - 1] != y[j - 1])});
+      std::swap(prev, cur);
+    }
+    return prev[y.size()];
+  });
+  DEFUN("string-bytes", (Str s) -> int64_t { return s->nbytes(); });
+  DEFUN("multibyte-string-p", (Value s) -> bool { return stringp(s) && xstring(s)->multibyte(); });
+  DEFUN("string-to-multibyte", (Str s) -> Value {
+    if (s->multibyte()) return s.value();
+    std::string out;
+    append_as_multibyte(out, s.value());
+    return make_string(out, true);
+  });
+  DEFUN("string-to-unibyte", (Str s) -> Value {
+    if (!s->multibyte()) return s.value();
+    std::string out;
+    for (int64_t c : string_to_chars(s.value())) {
+      if (c < 0x80) out.push_back(char(c));
+      else if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
+      else error("Cannot convert character to unibyte");
+    }
+    return make_string(out, false);
+  });
+  DEFUN("string-as-unibyte", (Str s) -> Value { return make_string(s->sv(), false); });
+  DEFUN("string-as-multibyte", (Str s) -> Value {
+    if (s->multibyte()) return s.value();
+    bool na;
+    std::string m = bytes_to_multibyte(s->sv(), &na);
+    return make_string(m, true);
+  });
+  DEFUN("string-make-unibyte", (Str s) -> Value {
+    if (!s->multibyte()) return s.value();
+    std::string out;
+    for (int64_t c : string_to_chars(s.value())) out.push_back(char(char_byte8_p(c) ? char_to_byte8(c) : c & 0xFF));
+    return make_string(out, false);
+  });
+  DEFUN("string-make-multibyte", (Str s) -> Value {
+    if (s->multibyte()) return s.value();
+    std::string out;
+    for (int64_t i = 0; i < s->size; ++i) append_char(out, s->data[i]);
+    return make_string(out, true);
+  });
+  DEFUN("unibyte-char-to-multibyte", (Char c) -> int64_t { return c.get() >= 0x80 && c.get() < 0x100 ? byte8_to_char(int(c.get())) : c.get(); });
+  DEFUN("multibyte-char-to-unibyte", (Char c) -> int64_t {
+    if (c.get() < 0x80) return c.get();
+    if (char_byte8_p(c.get())) return char_to_byte8(c.get());
+    return -1;
+  });
+  DEFUN("char-to-string", (Char c) -> Value { return char_to_string(c.get()); });
+  DEFUN("string-to-char", (Str s) -> int64_t { return s->size ? string_char_at(s.value(), 0) : 0; });
+  DEFUN("string", (Rest r) -> Value {
+    std::vector<int64_t> cs;
+    for (Value c : r) cs.push_back(as<Character>(c).get());
+    return chars_to_string(cs);
+  });
+  DEFUN("unibyte-string", (Rest r) -> Value {
+    std::string s;
+    for (Value c : r) {
+      if (!fixnump(c) || xfixnum(c) < 0 || xfixnum(c) > 255) args_out_of_range(c, make_fixnum(255));
+      s.push_back(char(xfixnum(c)));
+    }
+    return make_string(s, false);
+  });
+  DEFUN("make-string", (Nat n, Char c, Opt<Value> mb) -> Value {
+    if (c.get() < 0x80 && !mb) return make_string(std::string(size_t(n.get()), char(c.get())), false);
+    std::string one;
+    append_char(one, c.get());
+    std::string s;
+    s.reserve(one.size() * size_t(n.get()));
+    for (int64_t i = 0; i < n.get(); ++i) s += one;
+    return make_string(s, true);
+  });
+  DEFUN("downcase", (Value x) -> Value { return case_convert(x, 0); });
+  DEFUN("upcase", (Value x) -> Value { return case_convert(x, 1); });
+  DEFUN("capitalize", (Value x) -> Value {
+    if (fixnump(x)) return case_convert(x, 1);
+    return case_convert(x, 2);
+  });
+  DEFUN("upcase-initials", (Value x) -> Value {
+    if (fixnump(x)) return case_convert(x, 1);
+    return case_convert(x, 3);
+  });
+  DEFUN("string-to-number", (Str s, Opt<Value> base) -> Value {
+    extern Value parse_number(std::string_view s, int base, bool lax);
+    int b = base ? int(xfixnum(*base)) : 10;
+    std::string_view v = s->sv();
+    size_t i = 0;
+    while (i < v.size() && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' || v[i] == '\r' || v[i] == '\f')) ++i;
+    return parse_number(v.substr(i), b, true);
+  });
+  DEFUN("number-to-string", (Num n) -> Value { return prin1_to_string(n.value(), false); });
+  DEFUN("string-search", (Str needle, Str hay, Opt<Value> start) -> Value {
+    int64_t st = start ? as<Fixnum>(*start).get() : 0;
+    if (st < 0 || st > hay->size) args_out_of_range(hay, *start);
+    std::vector<int64_t> n = string_to_chars(needle), h = string_to_chars(hay);
+    auto it = std::search(h.begin() + st, h.end(), n.begin(), n.end());
+    if (it == h.end() && !n.empty()) return Qnil;
+    return make_fixnum(int64_t(it - h.begin()));
+  });
+  DEFUN("clear-string", (Str s) -> Value {
+    std::memset(s->data, 0, size_t(s->nbytes()));
+    return Qnil;
+  });
+  DEFUN("string-replace", (Str from, Str to, Str in) -> Value {
+    if (from->size == 0) wrong_length_signal(from.value());
+    std::string f, t, s;
+    append_as_multibyte(f, from.value());
+    append_as_multibyte(t, to.value());
+    append_as_multibyte(s, in.value());
+    std::string out;
+    size_t pos = 0;
+    for (;;) {
+      size_t p = s.find(f, pos);
+      if (p == std::string::npos) { out.append(s, pos); break; }
+      out.append(s, pos, p - pos);
+      out += t;
+      pos = p + f.size();
+    }
+    bool mb = from->multibyte() || to->multibyte() || in->multibyte();
+    if (!mb) return make_string(out, false);
+    return make_string(out, true);
+  });
+}
+
+void wrong_length_signal(Value v) { xsignal1(Qwrong_length_argument, v); }
+
+}  // namespace el

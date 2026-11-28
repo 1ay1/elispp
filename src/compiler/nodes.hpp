@@ -1,0 +1,643 @@
+// nodes.hpp — executable node types. Included only by compiler.cpp.
+#pragma once
+#include "prims/arith.hpp"
+#include "compiler/compiler.hpp"
+
+namespace el {
+
+Value eval_lazy_call(struct NCallSym* n, Frame* f, Value fn);   // compiler.cpp
+Value call_generic(Value fn, Value sym, Value* args, int64_t n);
+Value nth_value(Value n, Value list);
+Value nthcdr_value(Value n, Value list);
+Value aref_value(Value a, Value i);
+Value aset_value(Value a, Value i, Value v);
+Value length_value(Value s);
+Value memq_value(Value x, Value l);
+Value assq_value(Value x, Value l);
+Value get(Value sym, Value prop);
+
+#define NODE_EV(T) static Value run(Node* n_, Frame* f) { auto* n = static_cast<T*>(n_); (void)n; (void)f;
+#define END_EV }
+
+struct NConst : Node {
+  Value v;
+  NODE_EV(NConst) return n->v; END_EV
+};
+
+// ---------------------------------------------------------------- variables
+enum AK : uint8_t { AK_LocalRaw, AK_LocalBox, AK_CapRaw, AK_CapBox };
+
+struct NVar : Node {
+  int32_t idx;
+  static Value ev_local(Node* n, Frame* f) { return f->slots[static_cast<NVar*>(n)->idx]; }
+  static Value ev_local_box(Node* n, Frame* f) { return XCDR(f->slots[static_cast<NVar*>(n)->idx]); }
+  static Value ev_cap(Node* n, Frame* f) { return f->caps[static_cast<NVar*>(n)->idx]; }
+  static Value ev_cap_box(Node* n, Frame* f) { return XCDR(f->caps[static_cast<NVar*>(n)->idx]); }
+  static Fn for_kind(uint8_t k) {
+    switch (k) {
+      case AK_LocalRaw: return ev_local;
+      case AK_LocalBox: return ev_local_box;
+      case AK_CapRaw: return ev_cap;
+      default: return ev_cap_box;
+    }
+  }
+};
+
+struct NSetVar : Node {
+  int32_t idx;
+  Node* val;
+  static Value ev_local(Node* n_, Frame* f) {
+    auto* n = static_cast<NSetVar*>(n_);
+    Value v = EV(n->val, f);
+    f->slots[n->idx] = v;
+    return v;
+  }
+  // First execution: detect (setq x (1+ x)) / (setq x (1- x)) on a raw local.
+  static Value ev_local_first(Node* n_, Frame* f);
+  static Value ev_incr(Node* n_, Frame* f) {
+    auto* n = static_cast<NSetVar*>(n_);
+    Value& slot = f->slots[n->idx];
+    Value v = slot;
+    if (fixnump(v) && v.bits != (uint64_t(MOST_POSITIVE_FIXNUM) << 2)) [[likely]] return slot = Value{v.bits + 4};
+    return slot = EV(n->val, f);
+  }
+  static Value ev_decr(Node* n_, Frame* f) {
+    auto* n = static_cast<NSetVar*>(n_);
+    Value& slot = f->slots[n->idx];
+    Value v = slot;
+    if (fixnump(v) && v.bits != (uint64_t(MOST_NEGATIVE_FIXNUM) << 2)) [[likely]] return slot = Value{v.bits - 4};
+    return slot = EV(n->val, f);
+  }
+  static Value ev_local_box(Node* n_, Frame* f) {
+    auto* n = static_cast<NSetVar*>(n_);
+    Value v = EV(n->val, f);
+    xcons(f->slots[n->idx])->cdr = v;
+    return v;
+  }
+  static Value ev_cap_box(Node* n_, Frame* f) {
+    auto* n = static_cast<NSetVar*>(n_);
+    Value v = EV(n->val, f);
+    xcons(f->caps[n->idx])->cdr = v;
+    return v;
+  }
+  static Fn for_kind(uint8_t k) {
+    switch (k) {
+      case AK_LocalRaw: return ev_local_first;
+      case AK_LocalBox: return ev_local_box;
+      default: return ev_cap_box;
+    }
+  }
+};
+
+struct NDyn : Node {
+  Value sym;
+  NODE_EV(NDyn)
+    Symbol* s = xsymbol(n->sym);
+    if (s->redirect == Redirect::Plain) [[likely]] {
+      Value v = s->val;
+      if (v == Qunbound) [[unlikely]] xsignal1(Qvoid_variable, n->sym);
+      return v;
+    }
+    return symbol_value(n->sym);
+  END_EV
+};
+
+struct NSetDyn : Node {
+  Value sym;
+  Node* val;
+  NODE_EV(NSetDyn)
+    Value v = EV(n->val, f);
+    Symbol* s = xsymbol(n->sym);
+    if (s->redirect == Redirect::Plain && s->trap == Trap::None) [[likely]] s->val = v;
+    else set_internal(n->sym, v);
+    return v;
+  END_EV
+};
+
+// ---------------------------------------------------------------- control
+struct NProgn : Node {
+  int32_t n;
+  Node** xs;
+  NODE_EV(NProgn)
+    int32_t last = n->n - 1;
+    for (int32_t i = 0; i < last; ++i) EV(n->xs[i], f);
+    return EV(n->xs[last], f);
+  END_EV
+};
+
+struct NProg1 : Node {
+  Node* first;
+  Node* rest;
+  NODE_EV(NProg1)
+    Value v = EV(n->first, f);
+    EV(n->rest, f);
+    return v;
+  END_EV
+};
+
+struct NIf : Node {
+  Node *c, *t, *e;
+  NODE_EV(NIf) return !nilp(EV(n->c, f)) ? EV(n->t, f) : EV(n->e, f); END_EV
+};
+
+struct NAnd : Node {
+  int32_t n;
+  Node** xs;
+  NODE_EV(NAnd)
+    Value v = Qt;
+    for (int32_t i = 0; i < n->n; ++i) {
+      v = EV(n->xs[i], f);
+      if (nilp(v)) return v;
+    }
+    return v;
+  END_EV
+};
+
+struct NOr : Node {
+  int32_t n;
+  Node** xs;
+  NODE_EV(NOr)
+    for (int32_t i = 0; i < n->n; ++i) {
+      Value v = EV(n->xs[i], f);
+      if (!nilp(v)) return v;
+    }
+    return Qnil;
+  END_EV
+};
+
+struct NCond : Node {
+  int32_t n;
+  Node** tests;
+  Node** bodies;   // nullptr: clause value is the test value
+  NODE_EV(NCond)
+    for (int32_t i = 0; i < n->n; ++i) {
+      Value v = EV(n->tests[i], f);
+      if (!nilp(v)) return n->bodies[i] ? EV(n->bodies[i], f) : v;
+    }
+    return Qnil;
+  END_EV
+};
+
+struct NWhile : Node {
+  Node* c;
+  Node* body;
+  NODE_EV(NWhile)
+    while (!nilp(EV(n->c, f))) EV(n->body, f);
+    return Qnil;
+  END_EV
+};
+
+// ---------------------------------------------------------------- binding
+struct NLet : Node {
+  int32_t n;
+  bool sequential;
+  bool any_special;
+  Node** vals;
+  int32_t* slots;
+  PMode* mode;
+  Value* syms;
+  Node* body;
+  NODE_EV(NLet)
+    size_t depth = specpdl.size();
+    if (n->sequential) {
+      for (int32_t i = 0; i < n->n; ++i) {
+        Value v = EV(n->vals[i], f);
+        switch (n->mode[i]) {
+          case PMode::Raw: f->slots[n->slots[i]] = v; break;
+          case PMode::Box: f->slots[n->slots[i]] = cons(n->syms[i], v); break;
+          case PMode::Special: specbind(n->syms[i], v); break;
+        }
+      }
+    } else {
+      for (int32_t i = 0; i < n->n; ++i) f->slots[n->slots[i]] = EV(n->vals[i], f);
+      for (int32_t i = 0; i < n->n; ++i) {
+        switch (n->mode[i]) {
+          case PMode::Raw: break;
+          case PMode::Box: f->slots[n->slots[i]] = cons(n->syms[i], f->slots[n->slots[i]]); break;
+          case PMode::Special: specbind(n->syms[i], f->slots[n->slots[i]]); break;
+        }
+      }
+    }
+    Value r = EV(n->body, f);
+    if (n->any_special) unbind_to(depth);
+    return r;
+  END_EV
+};
+
+// (let ((x v)) body) with a raw lexical x: the commonest binding form.
+struct NLet1 : Node {
+  int32_t slot;
+  Node* val;
+  Node* body;
+  NODE_EV(NLet1)
+    f->slots[n->slot] = EV(n->val, f);
+    return EV(n->body, f);
+  END_EV
+};
+
+struct NCatch : Node {
+  Node* tag;
+  Node* body;
+  NODE_EV(NCatch)
+    Value tag = EV(n->tag, f);
+    HandlerState st;
+    handlers.push_back({Handler::Catch, tag, Qnil});
+    try {
+      Value v = EV(n->body, f);
+      handlers.resize(st.hand);
+      return v;
+    } catch (LispThrow& t) {
+      if (!(t.tag == tag)) throw;
+      st.restore();
+      return t.value;
+    }
+  END_EV
+};
+
+struct NUnwind : Node {
+  Node* body;
+  Node* unwind;
+  NODE_EV(NUnwind)
+    HandlerState st;
+    Value v;
+    try {
+      v = EV(n->body, f);
+    } catch (...) {
+      st.restore();
+      EV(n->unwind, f);
+      throw;
+    }
+    GcRoot keep(v);
+    EV(n->unwind, f);
+    return v;
+  END_EV
+};
+
+struct NCondCase : Node {
+  Node* body;
+  Value specs;       // list of handler condition specs (for xsignal's walk)
+  int32_t nh;
+  Value* conds;      // per handler: condition spec
+  Node** hbodies;
+  Node* success;     // nullable
+  int32_t slot;      // -1 if no var
+  PMode mode;
+  Value var;
+  void bind(Frame* f, Value v) {
+    switch (mode) {
+      case PMode::Raw: f->slots[slot] = v; break;
+      case PMode::Box: f->slots[slot] = cons(var, v); break;
+      case PMode::Special: specbind(var, v); break;
+    }
+  }
+  NODE_EV(NCondCase)
+    HandlerState st;
+    handlers.push_back({Handler::CondCase, n->specs, Qnil});
+    Value v;
+    try {
+      v = EV(n->body, f);
+    } catch (LispSignal& e) {
+      Value conditions = get(e.sym, Qerror_conditions);
+      int32_t which = -1;
+      for (int32_t i = 0; i < n->nh; ++i)
+        if (error_matches(conditions, n->conds[i])) { which = i; break; }
+      if (which < 0) throw;
+      Value err = cons(e.sym, e.data);
+      st.restore();
+      if (n->slot >= 0) n->bind(f, err);
+      Value r = EV(n->hbodies[which], f);
+      unbind_to(st.spec);
+      return r;
+    }
+    handlers.resize(st.hand);
+    if (n->success) {
+      if (n->slot >= 0) n->bind(f, v);
+      Value r = EV(n->success, f);
+      unbind_to(st.spec);
+      return r;
+    }
+    return v;
+  END_EV
+};
+
+struct NDefvar : Node {
+  Value sym;
+  Node* val;     // nullptr: (defvar x) at top level
+  Node* doc;     // nullable
+  bool is_const;
+  NODE_EV(NDefvar)
+    Symbol* s = xsymbol(n->sym);
+    if (!n->val) {
+      return n->sym;
+    }
+    if (n->is_const) {
+      defvar_runtime(n->sym, EV(n->val, f), true);
+      put(n->sym, Qrisky_local_variable, Qt);
+    } else {
+      s->special = true;
+      if (default_toplevel_value(n->sym) == Qunbound) set_default_toplevel_value(n->sym, EV(n->val, f));
+    }
+    if (n->doc) {
+      Value d = EV(n->doc, f);
+      if (!nilp(d)) put(n->sym, Qvariable_documentation, d);
+    }
+    return n->sym;
+  END_EV
+};
+
+struct NMakeClosure : Node {
+  Value code;       // Code native
+  int32_t ncap;
+  uint8_t* src_cap;
+  int32_t* src_idx;
+  Value arglist, body, doc, iform;
+  Node* docform;
+  bool lexical;
+  NODE_EV(NMakeClosure)
+    Value doc = n->docform ? EV(n->docform, f) : n->doc;
+    int64_t nslots = !nilp(n->iform) ? 6 : !nilp(doc) ? 5 : 3;
+    Value cv = make_closure(nslots, n->ncap);
+    Closure* c = xclosure(cv);
+    Value* s = c->slots();
+    s[0] = n->arglist;
+    s[1] = n->body;
+    s[2] = !n->lexical ? Qnil : nilp(n->code) ? list1(Qt) : Qunbound;
+    if (nslots > 3) s[4] = doc;
+    if (nslots > 5) {
+      Value spec = XCDR(n->iform);
+      s[5] = nilp(cdr(spec)) ? car(spec) : make_vector(2, Qnil);
+      if (vectorp(s[5])) { xvector(s[5])->items()[0] = XCAR(spec); xvector(s[5])->items()[1] = XCDR(spec); }
+    }
+    Value* caps = c->caps();
+    for (int32_t j = 0; j < n->ncap; ++j) caps[j] = n->src_cap[j] ? f->caps[n->src_idx[j]] : f->slots[n->src_idx[j]];
+    c->code = n->code;
+    return cv;
+  END_EV
+};
+
+// ---------------------------------------------------------------- calls
+struct SnapEntry { Value sym; uint8_t kind; int32_t idx; };
+
+Value eval_form(Value form, Value lexical);
+
+struct NCallSym : Node {
+  Value sym;
+  int32_t n;
+  Node** args;
+  Value form;          // original form, for late macro expansion
+  int32_t nsnap;
+  SnapEntry* snap;
+  bool lexical;
+  NODE_EV(NCallSym)
+    Value fn = xsymbol(n->sym)->function;
+    if (subrp(fn)) {
+      Subr* s = xsubr(fn);
+      int32_t na = n->n;
+      if (s->max_args >= 0) {
+        if (na < s->min_args || na > s->max_args) [[unlikely]]
+          xsignal2(Qwrong_number_of_arguments, n->sym, make_fixnum(na));
+        Value buf[8];
+        for (int32_t i = 0; i < na; ++i) buf[i] = EV(n->args[i], f);
+        for (int32_t i = na; i < s->max_args; ++i) buf[i] = Qnil;
+        return s->fn(buf, na);
+      }
+      if (s->max_args == MANY) {
+        if (na < s->min_args) [[unlikely]] xsignal2(Qwrong_number_of_arguments, n->sym, make_fixnum(na));
+        Value* base = vm_sp;
+        vm_reserve(na);
+        for (int32_t i = 0; i < na; ++i) {
+          Value v = EV(n->args[i], f);
+          base[i] = v;
+          vm_sp = base + i + 1;
+        }
+        Value r = s->fn(base, na);
+        vm_sp = base;
+        return r;
+      }
+    } else if (closurep(fn) && !nilp(xclosure(fn)->code)) [[likely]] {
+      Closure* c = xclosure(fn);
+      Code* code = xcode(c->code);
+      int32_t na = n->n;
+      Value* base = vm_sp;
+      vm_reserve(na);
+      for (int32_t i = 0; i < na; ++i) {
+        Value v = EV(n->args[i], f);
+        base[i] = v;
+        vm_sp = base + i + 1;
+      }
+      Value r = code->simple ? invoke_simple(code, c->ncaps() ? c->caps() : code->own_caps.data(), base, na, fn)
+                             : invoke_code(code, c->ncaps() ? c->caps() : code->own_caps.data(), base, na, fn, true);
+      vm_sp = base;
+      return r;
+    }
+    return eval_lazy_call(n, f, fn);
+  END_EV
+};
+
+// (funcall F ARGS...) with F evaluated.
+struct NFuncall : Node {
+  Node* fn;
+  int32_t n;
+  Node** args;
+  NODE_EV(NFuncall)
+    Value fn = EV(n->fn, f);
+    Value* base = vm_sp;
+    vm_reserve(n->n + 1);
+    base[0] = fn;
+    vm_sp = base + 1;
+    for (int32_t i = 0; i < n->n; ++i) {
+      Value v = EV(n->args[i], f);
+      base[i + 1] = v;
+      vm_sp = base + i + 2;
+    }
+    Value r;
+    if (closurep(fn) && !nilp(xclosure(fn)->code) && xcode(xclosure(fn)->code)->simple) {
+      Closure* c = xclosure(fn);
+      Code* code = xcode(c->code);
+      r = invoke_simple(code, c->ncaps() ? c->caps() : code->own_caps.data(), base + 1, n->n, fn);
+    } else {
+      r = closurep(fn) ? call_closure(fn, base + 1, n->n, true) : funcall(fn, base + 1, n->n);
+    }
+    vm_sp = base;
+    return r;
+  END_EV
+};
+
+struct NSignalInvalid : Node {
+  Value what;
+  NODE_EV(NSignalInvalid) xsignal1(Qinvalid_function, n->what); END_EV
+};
+
+// A form whose expansion must wait until it executes (its macro errors or
+// would load files when expanded ahead of time). On first execution it is
+// compiled against the live variables — every visible lexical was forced
+// into a shared cell, passed here as captures — and the result is cached.
+Value compile_deferred(struct NDeferred* n);   // compiler.cpp
+struct NDeferred : Node {
+  Value form;
+  int32_t nsnap;
+  SnapEntry* snap;
+  bool lexical;
+  Value code;
+  NODE_EV(NDeferred)
+    if (nilp(n->code)) n->code = compile_deferred(n);
+    Value* caps = static_cast<Value*>(__builtin_alloca(sizeof(Value) * size_t(n->nsnap + 1)));
+    for (int32_t i = 0; i < n->nsnap; ++i) {
+      SnapEntry& e = n->snap[i];
+      caps[i] = e.kind == AK_CapBox ? f->caps[e.idx] : f->slots[e.idx];
+    }
+    return invoke_code(xcode(n->code), caps, nullptr, 0, Qnil, false);
+  END_EV
+};
+
+// ---------------------------------------------------------------- inlined primitives
+// Operand kinds for self-specialization: a generic child node, a raw local
+// slot, or a constant. Each primitive node starts with a `run` that inspects
+// its (already finalized) children on first execution and rewrites its own
+// `ev` to the matching template instance — so `(< i n)` becomes two slot
+// loads and a compare, with no child dispatch at all.
+enum OpKind { OK_NODE = 0, OK_LOCAL = 1, OK_CONST = 2 };
+inline int op_kind(Node* c) {
+  if (c->ev == NVar::ev_local) return OK_LOCAL;
+  if (c->ev == NConst::run) return OK_CONST;
+  return OK_NODE;
+}
+template <int K>
+[[gnu::always_inline]] inline Value operand(Node* c, Frame* f) {
+  if constexpr (K == OK_LOCAL) return f->slots[static_cast<NVar*>(c)->idx];
+  else if constexpr (K == OK_CONST) return static_cast<NConst*>(c)->v;
+  else return EV(c, f);
+}
+
+template <Value (*F)(Value)>
+struct NP1 : Node {
+  Node* a;
+  template <int KA>
+  static Value spec(Node* n_, Frame* f) {
+    auto* n = static_cast<NP1*>(n_);
+    return F(operand<KA>(n->a, f));
+  }
+  static Value run(Node* n_, Frame* f) {
+    auto* n = static_cast<NP1*>(n_);
+    static constexpr Fn table[] = {spec<0>, spec<1>, spec<2>};
+    n->ev = table[op_kind(n->a)];
+    return n->ev(n_, f);
+  }
+};
+template <Value (*F)(Value, Value)>
+struct NP2 : Node {
+  Node *a, *b;
+  template <int KA, int KB>
+  static Value spec(Node* n_, Frame* f) {
+    auto* n = static_cast<NP2*>(n_);
+    Value x = operand<KA>(n->a, f);
+    Value y = operand<KB>(n->b, f);
+    return F(x, y);
+  }
+  static Value run(Node* n_, Frame* f) {
+    auto* n = static_cast<NP2*>(n_);
+    static constexpr Fn table[3][3] = {{spec<0, 0>, spec<0, 1>, spec<0, 2>},
+                                       {spec<1, 0>, spec<1, 1>, spec<1, 2>},
+                                       {spec<2, 0>, spec<2, 1>, spec<2, 2>}};
+    n->ev = table[op_kind(n->a)][op_kind(n->b)];
+    return n->ev(n_, f);
+  }
+};
+template <Value (*F)(Value, Value, Value)>
+struct NP3 : Node {
+  Node *a, *b, *c;
+  NODE_EV(NP3)
+    Value x = EV(n->a, f);
+    Value y = EV(n->b, f);
+    Value z = EV(n->c, f);
+    return F(x, y, z);
+  END_EV
+};
+
+namespace inl {
+inline Value car(Value x) {
+  if (consp(x)) [[likely]] return XCAR(x);
+  if (nilp(x)) return Qnil;
+  wrong_type(Qlistp, x);
+}
+inline Value cdr(Value x) {
+  if (consp(x)) [[likely]] return XCDR(x);
+  if (nilp(x)) return Qnil;
+  wrong_type(Qlistp, x);
+}
+inline Value car_safe(Value x) { return consp(x) ? XCAR(x) : Qnil; }
+inline Value cdr_safe(Value x) { return consp(x) ? XCDR(x) : Qnil; }
+inline Value cons_(Value a, Value b) { return el::cons(a, b); }
+inline Value eq(Value a, Value b) { return boolv(a == b); }
+inline Value eql_(Value a, Value b) { return boolv(a == b || el::eql(a, b)); }
+inline Value equal_(Value a, Value b) { return boolv(a == b || el::equal(a, b)); }
+inline Value not_(Value a) { return boolv(nilp(a)); }
+inline Value consp_(Value a) { return boolv(consp(a)); }
+inline Value atom_(Value a) { return boolv(!consp(a)); }
+inline Value listp_(Value a) { return boolv(listp(a)); }
+inline Value symbolp_(Value a) { return boolv(symbolp(a)); }
+inline Value stringp_(Value a) { return boolv(stringp(a)); }
+inline Value integerp_(Value a) { return boolv(integerp(a)); }
+inline Value numberp_(Value a) { return boolv(numberp(a)); }
+inline Value add2(Value a, Value b) { return fast_add2(a, b); }
+inline Value sub2(Value a, Value b) { return fast_sub2(a, b); }
+inline Value mul2(Value a, Value b) { return arith_mul2(a, b); }
+inline Value neg(Value a) { return arith_neg(a); }
+inline Value add1(Value a) { return fast_add1(a); }
+inline Value sub1(Value a) { return fast_sub1(a); }
+inline Value lt(Value a, Value b) { return boolv(fast_lt(a, b)); }
+inline Value gt(Value a, Value b) { return boolv(fast_gt(a, b)); }
+inline Value le(Value a, Value b) { return boolv(fast_le(a, b)); }
+inline Value ge(Value a, Value b) { return boolv(fast_ge(a, b)); }
+inline Value numeq(Value a, Value b) { return boolv(fast_numeq(a, b)); }
+inline Value setcar(Value c, Value v) {
+  if (!consp(c)) wrong_type(Qconsp, c);
+  xcons(c)->car = v;
+  return v;
+}
+inline Value setcdr(Value c, Value v) {
+  if (!consp(c)) wrong_type(Qconsp, c);
+  xcons(c)->cdr = v;
+  return v;
+}
+inline Value nth(Value n, Value l) { return nth_value(n, l); }
+inline Value nthcdr(Value n, Value l) { return nthcdr_value(n, l); }
+inline Value aref(Value a, Value i) {
+  if (vectorp(a) && fixnump(i)) [[likely]] {
+    Vector* v = xvector(a);
+    int64_t k = xfixnum(i);
+    if (k >= 0 && uint64_t(k) < v->size) return v->items()[k];
+  }
+  return aref_value(a, i);
+}
+inline Value aset(Value a, Value i, Value x) {
+  if (vectorp(a) && fixnump(i)) [[likely]] {
+    Vector* v = xvector(a);
+    int64_t k = xfixnum(i);
+    if (k >= 0 && uint64_t(k) < v->size) return v->items()[k] = x;
+  }
+  return aset_value(a, i, x);
+}
+inline Value memq(Value x, Value l) { return memq_value(x, l); }
+inline Value assq(Value x, Value l) { return assq_value(x, l); }
+inline Value length(Value s) { return length_value(s); }
+inline Value identity(Value s) { return s; }
+inline Value get_(Value s, Value p) { return get(s, p); }
+}  // namespace inl
+
+inline Value NSetVar::ev_local_first(Node* n_, Frame* f) {
+  auto* n = static_cast<NSetVar*>(n_);
+  using Inc = NP1<inl::add1>;
+  using Dec = NP1<inl::sub1>;
+  Node* v = n->val;
+  auto same_local = [&](Node* c) { return c->ev == NVar::ev_local && static_cast<NVar*>(c)->idx == n->idx; };
+  if ((v->ev == Inc::run || v->ev == Inc::spec<OK_LOCAL>) && same_local(static_cast<Inc*>(v)->a))
+    n->ev = ev_incr;
+  else if ((v->ev == Dec::run || v->ev == Dec::spec<OK_LOCAL>) && same_local(static_cast<Dec*>(v)->a))
+    n->ev = ev_decr;
+  else
+    n->ev = ev_local;
+  return n->ev(n_, f);
+}
+
+}  // namespace el

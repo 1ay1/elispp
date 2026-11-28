@@ -1,0 +1,677 @@
+// editor/buffer.cpp — buffers, markers, narrowing, buffer-local variables.
+#include <algorithm>
+#include <string>
+#include <vector>
+#include "editor/buffer.hpp"
+#include "gc/heap.hpp"
+#include "io/reader.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+namespace el {
+
+static Value current_buffer_v = Qnil;
+static Value buffer_list = Qnil;   // live buffers, most recent first
+Value nconc_append(Value list, Value x);
+static BufferObj* cur() { return native_of<BufferObj>(current_buffer_v); }
+BufferObj* current_buffer() { return cur(); }
+Value current_buffer_value() { return current_buffer_v; }
+
+BufferObj::~BufferObj() {
+  for (MarkerObj* m : markers) { m->buf = nullptr; m->bufv = Qnil; }
+}
+
+void mark_buffer_roots(Tracer& t) {
+  t.mark(current_buffer_v);
+  t.mark(buffer_list);
+}
+
+bool bufferp(Value v) { return is<BufferObj>(v); }
+bool markerp(Value v) { return is<MarkerObj>(v); }
+Value marker_position_value(Value m) {
+  MarkerObj* mk = native_of<MarkerObj>(m);
+  if (!mk->buf) error("Marker does not point anywhere");
+  return make_fixnum(mk->pos);
+}
+
+std::string buffer_print_name(Value b) {
+  BufferObj* bo = native_of<BufferObj>(b);
+  if (!bo->live) return "#<killed buffer>";
+  return "#<buffer " + std::string(xstring(bo->name)->sv()) + ">";
+}
+std::string marker_print_desc(Value m) {
+  MarkerObj* mk = native_of<MarkerObj>(m);
+  if (!mk->buf) return "#<marker in no buffer>";
+  return "#<marker at " + std::to_string(mk->pos) + " in " + std::string(xstring(mk->buf->name)->sv()) + ">";
+}
+
+// ------------------------------------------------------------ positions
+int64_t position_arg(Value v) {
+  if (fixnump(v)) return xfixnum(v);
+  if (markerp(v)) return xfixnum(marker_position_value(v));
+  wrong_type(Qinteger_or_marker_p, v);
+}
+static int64_t pos_arg(Value v) { return position_arg(v); }
+static int64_t check_pos(int64_t p, Value orig) {
+  BufferObj* b = cur();
+  if (p < b->begv || p > b->zv) args_out_of_range(orig, orig);
+  return p;
+}
+
+static Value text_to_string(const BufferObj* b, int64_t from, int64_t to) {
+  std::vector<int64_t> cs;
+  cs.reserve(size_t(to - from));
+  for (int64_t i = from; i < to; ++i) cs.push_back(int64_t(b->text[size_t(i - 1)]));
+  return chars_to_string(cs);
+}
+
+static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false) {
+  int64_t at = b->pt;
+  std::u32string ins;
+  ins.reserve(cs.size());
+  for (int64_t c : cs) ins.push_back(char32_t(c));
+  b->text.insert(size_t(at - 1), ins);
+  int64_t n = int64_t(cs.size());
+  for (MarkerObj* m : b->markers)
+    if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
+  b->zv += n;
+  b->pt += n;
+  b->modified = true;
+}
+
+static void delete_range(BufferObj* b, int64_t from, int64_t to) {
+  if (from > to) std::swap(from, to);
+  if (from == to) return;
+  b->text.erase(size_t(from - 1), size_t(to - from));
+  int64_t n = to - from;
+  for (MarkerObj* m : b->markers) {
+    if (m->pos >= to) m->pos -= n;
+    else if (m->pos > from) m->pos = from;
+  }
+  if (b->pt >= to) b->pt -= n;
+  else if (b->pt > from) b->pt = from;
+  b->zv -= n;
+  b->modified = true;
+}
+
+void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
+  Value saved = current_buffer_v;
+  BufferObj* b;
+  int64_t savept = -1;
+  if (markerp(dest)) {
+    MarkerObj* m = native_of<MarkerObj>(dest);
+    if (!m->buf) error("Marker does not point anywhere");
+    b = m->buf;
+    savept = b->pt;
+    b->pt = m->pos;
+    Value s = make_string(text, multibyte);
+    insert_chars(b, string_to_chars(s));
+    m->pos = b->pt;
+    if (savept >= m->pos - 0) {}
+    b->pt = savept <= m->pos ? savept : savept;
+    return;
+  }
+  b = native_of<BufferObj>(dest);
+  Value s = make_string(text, multibyte);
+  insert_chars(b, string_to_chars(s));
+  current_buffer_v = saved;
+}
+
+// ------------------------------------------------------------ buffer-local variables
+struct Blv {
+  Value default_value;
+  bool local_if_set;
+};
+
+static Blv* blv_of(Symbol* s) { return static_cast<Blv*>(s->fwd); }
+static std::vector<Blv*> all_blvs;
+
+void mark_blv_roots(Tracer& t) {
+  for (Blv* b : all_blvs) t.mark(b->default_value);
+}
+
+static Value local_cell(BufferObj* b, Symbol* s) {
+  Value sym = make_symbol_value(s);
+  for (Value l = b->locals; consp(l); l = XCDR(l))
+    if (XCAR(XCAR(l)) == sym) return XCAR(l);
+  return Qnil;
+}
+
+Value blv_value(Symbol* s) {
+  if (!nilp(current_buffer_v)) {
+    Value cell = local_cell(cur(), s);
+    if (!nilp(cell)) return XCDR(cell);
+  }
+  return blv_of(s)->default_value;
+}
+void blv_set(Symbol* s, Value v, bool bindflag) {
+  if (!nilp(current_buffer_v)) {
+    Value cell = local_cell(cur(), s);
+    if (!nilp(cell)) { xcons(cell)->cdr = v; return; }
+    if (blv_of(s)->local_if_set && !bindflag) {
+      cur()->locals = cons(cons(make_symbol_value(s), v), cur()->locals);
+      return;
+    }
+  }
+  blv_of(s)->default_value = v;
+}
+Value blv_default(Symbol* s) { return blv_of(s)->default_value; }
+void blv_set_default(Symbol* s, Value v) { blv_of(s)->default_value = v; }
+bool blv_has_local_binding(Symbol* s) { return !nilp(current_buffer_v) && !nilp(local_cell(cur(), s)); }
+bool blv_is_auto_local(Symbol* s) { return blv_of(s)->local_if_set; }
+
+static void make_localized(Value sym, bool local_if_set) {
+  Symbol* s = xsymbol(indirect_variable(sym));
+  if (s->trap == Trap::NoWrite) xsignal1(Qsetting_constant, sym);
+  if (s->redirect == Redirect::Localized) {
+    if (local_if_set) blv_of(s)->local_if_set = true;
+    return;
+  }
+  if (s->redirect == Redirect::Forwarded) return;   // C variables stay global here
+  Blv* b = new Blv{s->val == Qunbound ? Qnil : s->val, local_if_set};
+  if (s->val == Qunbound && !local_if_set) b->default_value = Qunbound;
+  if (local_if_set && s->val == Qunbound) b->default_value = Qnil;
+  all_blvs.push_back(b);
+  s->redirect = Redirect::Localized;
+  s->fwd = b;
+}
+
+// ------------------------------------------------------------ save forms
+Value save_state(int which) {
+  if (which == 2) return current_buffer_v;
+  BufferObj* b = cur();
+  if (which == 0) {
+    // (BUFFER . POINT-MARKER)
+    auto* m = new MarkerObj;
+    m->buf = b;
+    m->bufv = current_buffer_v;
+    m->pos = b->pt;
+    b->markers.push_back(m);
+    return cons(current_buffer_v, make_native(PVec::Marker, m));
+  }
+  // save-restriction: (BUFFER BEGV-MARKER . ZV-MARKER), or BUFFER if not narrowed
+  if (b->begv == 1 && b->zv == b->z()) return current_buffer_v;
+  auto mk = [&](int64_t pos, bool ins) {
+    auto* m = new MarkerObj;
+    m->buf = b;
+    m->bufv = current_buffer_v;
+    m->pos = pos;
+    m->insertion_type = ins;
+    b->markers.push_back(m);
+    return make_native(PVec::Marker, m);
+  };
+  return cons(current_buffer_v, cons(mk(b->begv, false), mk(b->zv, true)));
+}
+
+void restore_state(int which, Value st) {
+  if (which == 2) {
+    if (bufferp(st) && native_of<BufferObj>(st)->live) current_buffer_v = st;
+    return;
+  }
+  if (which == 0) {
+    Value buf = XCAR(st);
+    MarkerObj* m = native_of<MarkerObj>(XCDR(st));
+    if (native_of<BufferObj>(buf)->live) {
+      current_buffer_v = buf;
+      BufferObj* b = cur();
+      b->pt = std::clamp(m->pos, b->begv, b->zv);
+    }
+    if (m->buf) { std::erase(m->buf->markers, m); m->buf = nullptr; }
+    return;
+  }
+  if (bufferp(st)) {
+    BufferObj* b = native_of<BufferObj>(st);
+    b->begv = 1;
+    b->zv = b->z();
+    return;
+  }
+  BufferObj* b = native_of<BufferObj>(XCAR(st));
+  MarkerObj* m1 = native_of<MarkerObj>(XCAR(XCDR(st)));
+  MarkerObj* m2 = native_of<MarkerObj>(XCDR(XCDR(st)));
+  if (m1->buf && m2->buf) {
+    b->begv = m1->pos;
+    b->zv = m2->pos;
+    b->pt = std::clamp(b->pt, b->begv, b->zv);
+  }
+  for (MarkerObj* m : {m1, m2}) if (m->buf) { std::erase(m->buf->markers, m); m->buf = nullptr; }
+}
+
+// ------------------------------------------------------------ buffers
+static Value find_buffer(Value name) {
+  for (Value l = buffer_list; consp(l); l = XCDR(l))
+    if (equal(native_of<BufferObj>(XCAR(l))->name, name)) return XCAR(l);
+  return Qnil;
+}
+
+static Value new_buffer(Value name) {
+  auto* b = new BufferObj;
+  b->name = name;
+  Value v = make_native(PVec::Buffer, b);
+  b->self = Qnil;
+  buffer_list = nconc_append(buffer_list, v);
+  return v;
+}
+
+Value nconc_append(Value list, Value x) {
+  Value cell = cons(x, Qnil);
+  if (nilp(list)) return cell;
+  Value t = list;
+  while (consp(XCDR(t))) t = XCDR(t);
+  xcons(t)->cdr = cell;
+  return list;
+}
+
+static Value buffer_arg(Value b) {
+  if (nilp(b)) return current_buffer_v;
+  if (stringp(b)) {
+    Value f = find_buffer(b);
+    if (nilp(f)) error("No such buffer %s", std::string(xstring(b)->sv()).c_str());
+    return f;
+  }
+  return as<BufferObj>(b);
+}
+
+static Value generate_name(Value base, Value ignore) {
+  if (nilp(find_buffer(base))) return base;
+  for (int i = 2;; ++i) {
+    std::string n = std::string(xstring(base)->sv()) + "<" + std::to_string(i) + ">";
+    Value s = make_string_auto(n);
+    if (!nilp(ignore) && equal(s, ignore)) return s;
+    if (nilp(find_buffer(s))) return s;
+  }
+}
+
+Value read_from_buffer(Value stream) {
+  BufferObj* b;
+  int64_t start;
+  MarkerObj* m = nullptr;
+  if (markerp(stream)) {
+    m = native_of<MarkerObj>(stream);
+    b = m->buf;
+    start = m->pos;
+  } else {
+    b = native_of<BufferObj>(buffer_arg(stream));
+    start = b->pt;
+  }
+  std::string text;
+  for (int64_t i = start; i < b->zv; ++i) append_char(text, int64_t(b->text[size_t(i - 1)]));
+  Reader r(text, true);
+  Value v = r.read_one();
+  int64_t consumed = count_chars(reinterpret_cast<const uint8_t*>(text.data()), int64_t(r.pos()));
+  if (m) m->pos = start + consumed;
+  else b->pt = start + consumed;
+  return v;
+}
+
+EL_INIT_PRIO(init_buffers, 30) {
+  staticpro(&current_buffer_v);
+  staticpro(&buffer_list);
+  current_buffer_v = new_buffer(make_string_auto("*scratch*"));
+  new_buffer(make_string_auto(" *Minibuf-0*"));
+  new_buffer(make_string_auto("*Messages*"));
+  defvar_lisp("case-fold-search", Qt);
+  make_localized(Q<"case-fold-search">, true);
+  for (const char* v : {"buffer-file-name", "default-directory", "major-mode", "mode-name", "buffer-read-only",
+                        "buffer-undo-list", "fill-column", "tab-width", "truncate-lines", "left-margin",
+                        "buffer-file-truename", "buffer-saved-size", "mark-active", "local-abbrev-table",
+                        "buffer-display-table", "indent-tabs-mode", "buffer-invisibility-spec",
+                        "enable-multibyte-characters", "buffer-file-coding-system", "point-before-scroll",
+                        "selective-display", "ctl-arrow", "word-wrap", "bidi-display-reordering",
+                        "cursor-type", "line-spacing", "header-line-format", "mode-line-format",
+                        "buffer-auto-save-file-name", "buffer-backed-up", "cache-long-scans",
+                        "buffer-display-count", "buffer-display-time", "left-margin-width", "right-margin-width"}) {
+    defvar_lisp(v, Qnil);
+    make_localized(intern(v), true);
+  }
+  set_default(Q<"fill-column">, make_fixnum(70));
+  set_default(Q<"tab-width">, make_fixnum(8));
+  set_default(Q<"indent-tabs-mode">, Qt);
+  set_default(Q<"major-mode">, Q<"fundamental-mode">);
+  set_default(Q<"mode-name">, make_string_auto("Fundamental"));
+  set_default(Q<"enable-multibyte-characters">, Qt);
+  set_default(Q<"ctl-arrow">, Qt);
+  set_default(Q<"cursor-type">, Qt);
+  set_default(Q<"buffer-invisibility-spec">, Qt);
+  set_default(Q<"bidi-display-reordering">, Qt);
+
+  DEFUN("current-buffer", () -> Value { return current_buffer_v; });
+  DEFUN("set-buffer", (Value b) -> Value {
+    Value buf = buffer_arg(b);
+    if (!native_of<BufferObj>(buf)->live) error("Selecting deleted buffer");
+    current_buffer_v = buf;
+    return buf;
+  });
+  DEFUN("get-buffer", (Value name) -> Value { return bufferp(name) ? name : find_buffer(as<String>(name)); });
+  DEFUN("get-buffer-create", (Value name, Opt<Value> inhibit) -> Value {
+    if (bufferp(name)) return name;
+    Value f = find_buffer(as<String>(name));
+    return nilp(f) ? new_buffer(name) : f;
+  });
+  DEFUN("generate-new-buffer-name", (Str base, Opt<Value> ignore) -> Value {
+    return generate_name(base, ignore.value_or(Qnil));
+  });
+  DEFUN("buffer-name", (Opt<Value> b) -> Value {
+    BufferObj* bo = native_of<BufferObj>(buffer_arg(b.value_or(Qnil)));
+    return bo->live ? bo->name : Qnil;
+  });
+  DEFUN("rename-buffer", (Str name, Opt<Value> uniq) -> Value {
+    Value n = uniq ? generate_name(name, Qnil) : name.value();
+    cur()->name = n;
+    return n;
+  });
+  DEFUN("buffer-list", (Opt<Value> frame) -> Value {
+    Value r = Qnil;
+    for (Value l = buffer_list; consp(l); l = XCDR(l)) r = cons(XCAR(l), r);
+    return nreverse_list(r);
+  });
+  DEFUN("buffer-live-p", (Value b) -> bool { return bufferp(b) && native_of<BufferObj>(b)->live; });
+  DEFUN("kill-buffer", (Opt<Value> b) -> Value {
+    Value buf = buffer_arg(b.value_or(Qnil));
+    BufferObj* bo = native_of<BufferObj>(buf);
+    if (!bo->live) return Qnil;
+    bo->live = false;
+    Value out = Qnil;
+    for (Value l = buffer_list; consp(l); l = XCDR(l)) if (!(XCAR(l) == buf)) out = cons(XCAR(l), out);
+    buffer_list = nreverse_list(out);
+    for (MarkerObj* m : bo->markers) { m->buf = nullptr; m->bufv = Qnil; }
+    bo->markers.clear();
+    if (current_buffer_v == buf) {
+      if (nilp(buffer_list)) buffer_list = list1(new_buffer(make_string_auto("*scratch*")));
+      current_buffer_v = XCAR(buffer_list);
+    }
+    return Qt;
+  });
+  DEFUN("buffer-modified-p", (Opt<Value> b) -> bool { return native_of<BufferObj>(buffer_arg(b.value_or(Qnil)))->modified; });
+  DEFUN("set-buffer-modified-p", (Value flag) -> Value { cur()->modified = !nilp(flag); return flag; });
+  DEFUN("restore-buffer-modified-p", (Value flag) -> Value { cur()->modified = !nilp(flag); return flag; });
+  DEFUN("buffer-modified-tick", (Opt<Value> b) -> int64_t { return 1; });
+  DEFUN("buffer-chars-modified-tick", (Opt<Value> b) -> int64_t { return 1; });
+  DEFUN("set-buffer-multibyte", (Value flag) -> Value { cur()->multibyte = !nilp(flag); return flag; });
+  DEFUN("buffer-enable-undo", (Opt<Value> b) -> Value { return Qnil; });
+  DEFUN("buffer-disable-undo", (Opt<Value> b) -> Value { return Qnil; });
+  DEFUN("bury-buffer-internal", (Value b) -> Value { return Qnil; });
+
+  // text
+  DEFUN("point", () -> int64_t { return cur()->pt; });
+  DEFUN("point-min", () -> int64_t { return cur()->begv; });
+  DEFUN("point-max", () -> int64_t { return cur()->zv; });
+  DEFUN("buffer-size", (Opt<Value> b) -> int64_t { return int64_t(native_of<BufferObj>(buffer_arg(b.value_or(Qnil)))->text.size()); });
+  DEFUN("goto-char", (Value p) -> Value {
+    BufferObj* b = cur();
+    b->pt = std::clamp(pos_arg(p), b->begv, b->zv);
+    return p;
+  });
+  DEFUN("char-after", (Opt<Value> p) -> Value {
+    BufferObj* b = cur();
+    int64_t pos = p ? pos_arg(*p) : b->pt;
+    if (pos < b->begv || pos >= b->zv) return Qnil;
+    return make_fixnum(int64_t(b->text[size_t(pos - 1)]));
+  });
+  DEFUN("char-before", (Opt<Value> p) -> Value {
+    BufferObj* b = cur();
+    int64_t pos = p ? pos_arg(*p) : b->pt;
+    if (pos <= b->begv || pos > b->zv) return Qnil;
+    return make_fixnum(int64_t(b->text[size_t(pos - 2)]));
+  });
+  DEFUN("following-char", () -> int64_t { BufferObj* b = cur(); return b->pt < b->zv ? int64_t(b->text[size_t(b->pt - 1)]) : 0; });
+  DEFUN("preceding-char", () -> int64_t { BufferObj* b = cur(); return b->pt > b->begv ? int64_t(b->text[size_t(b->pt - 2)]) : 0; });
+  DEFUN("bobp", () -> bool { return cur()->pt == cur()->begv; });
+  DEFUN("eobp", () -> bool { return cur()->pt == cur()->zv; });
+  DEFUN("bolp", () -> bool { BufferObj* b = cur(); return b->pt == b->begv || b->text[size_t(b->pt - 2)] == U'\n'; });
+  DEFUN("eolp", () -> bool { BufferObj* b = cur(); return b->pt == b->zv || b->text[size_t(b->pt - 1)] == U'\n'; });
+  DEFUN("insert", (Rest r) -> Value {
+    for (Value x : r) {
+      if (stringp(x)) insert_chars(cur(), string_to_chars(x));
+      else insert_chars(cur(), {as<Character>(x).get()});
+    }
+    return Qnil;
+  });
+  DEFUN("insert-before-markers", (Rest r) -> Value {
+    for (Value x : r) {
+      if (stringp(x)) insert_chars(cur(), string_to_chars(x), true);
+      else insert_chars(cur(), {as<Character>(x).get()}, true);
+    }
+    return Qnil;
+  });
+  DEFALIAS("insert-and-inherit", "insert");
+  DEFUN("insert-char", (Char c, Opt<Value> count, Opt<Value> inherit) -> Value {
+    int64_t n = count ? as<Fixnum>(*count).get() : 1;
+    if (n > 0) insert_chars(cur(), std::vector<int64_t>(size_t(n), c.get()));
+    return Qnil;
+  });
+  DEFUN("insert-buffer-substring", (Value buf, Opt<Value> start, Opt<Value> end) -> Value {
+    BufferObj* src = native_of<BufferObj>(buffer_arg(buf));
+    int64_t a = start ? pos_arg(*start) : src->begv, e = end ? pos_arg(*end) : src->zv;
+    if (a > e) std::swap(a, e);
+    std::vector<int64_t> cs;
+    for (int64_t i = a; i < e; ++i) cs.push_back(int64_t(src->text[size_t(i - 1)]));
+    insert_chars(cur(), cs);
+    return Qnil;
+  });
+  DEFUN("buffer-string", () -> Value { return text_to_string(cur(), cur()->begv, cur()->zv); });
+  DEFUN("buffer-substring", (Value a, Value b) -> Value {
+    int64_t x = check_pos(pos_arg(a), a), y = check_pos(pos_arg(b), b);
+    if (x > y) std::swap(x, y);
+    return text_to_string(cur(), x, y);
+  });
+  DEFUN("buffer-substring-no-properties", (Value a, Value b) -> Value {
+    int64_t x = check_pos(pos_arg(a), a), y = check_pos(pos_arg(b), b);
+    if (x > y) std::swap(x, y);
+    return text_to_string(cur(), x, y);
+  });
+  DEFUN("delete-region", (Value a, Value b) -> Value {
+    int64_t x = check_pos(pos_arg(a), a), y = check_pos(pos_arg(b), b);
+    delete_range(cur(), x, y);
+    return Qnil;
+  });
+  DEFUN("delete-and-extract-region", (Value a, Value b) -> Value {
+    int64_t x = check_pos(pos_arg(a), a), y = check_pos(pos_arg(b), b);
+    if (x > y) std::swap(x, y);
+    Value s = text_to_string(cur(), x, y);
+    delete_range(cur(), x, y);
+    return s;
+  });
+  DEFUN("delete-char", (Int64 n, Opt<Value> kill) -> Value {
+    BufferObj* b = cur();
+    int64_t e = b->pt + n;
+    if (e > b->zv) xsignal0(Q<"end-of-buffer">);
+    if (e < b->begv) xsignal0(Q<"beginning-of-buffer">);
+    delete_range(b, b->pt, e);
+    return Qnil;
+  });
+  DEFUN("erase-buffer", () -> Value {
+    BufferObj* b = cur();
+    b->begv = 1;
+    b->zv = b->z();
+    delete_range(b, 1, b->z());
+    return Qnil;
+  });
+  DEFUN("narrow-to-region", (Value a, Value b) -> Value {
+    BufferObj* bo = cur();
+    int64_t x = std::clamp<int64_t>(pos_arg(a), 1, bo->z()), y = std::clamp<int64_t>(pos_arg(b), 1, bo->z());
+    if (x > y) std::swap(x, y);
+    bo->begv = x;
+    bo->zv = y;
+    bo->pt = std::clamp(bo->pt, x, y);
+    return Qnil;
+  });
+  DEFUN("widen", () -> Value { cur()->begv = 1; cur()->zv = cur()->z(); return Qnil; });
+  DEFUN("buffer-narrowed-p", () -> bool { return cur()->begv != 1 || cur()->zv != cur()->z(); });
+  DEFUN("forward-char", (Opt<Value> n) -> Value {
+    BufferObj* b = cur();
+    int64_t k = n ? as<Fixnum>(*n).get() : 1, np = b->pt + k;
+    if (np > b->zv) { b->pt = b->zv; xsignal0(Q<"end-of-buffer">); }
+    if (np < b->begv) { b->pt = b->begv; xsignal0(Q<"beginning-of-buffer">); }
+    b->pt = np;
+    return Qnil;
+  });
+  DEFUN("backward-char", (Opt<Value> n) -> Value {
+    BufferObj* b = cur();
+    int64_t k = n ? as<Fixnum>(*n).get() : 1, np = b->pt - k;
+    if (np > b->zv) { b->pt = b->zv; xsignal0(Q<"end-of-buffer">); }
+    if (np < b->begv) { b->pt = b->begv; xsignal0(Q<"beginning-of-buffer">); }
+    b->pt = np;
+    return Qnil;
+  });
+  DEFUN("line-beginning-position", (Opt<Value> n) -> int64_t {
+    BufferObj* b = cur();
+    int64_t p = b->pt;
+    int64_t k = n ? as<Fixnum>(*n).get() : 1;
+    while (k > 1 && p < b->zv) { while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p; if (p < b->zv) ++p; --k; }
+    while (k < 1 && p > b->begv) { while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p; if (p > b->begv) --p; ++k; }
+    while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p;
+    return p;
+  });
+  DEFUN("line-end-position", (Opt<Value> n) -> int64_t {
+    BufferObj* b = cur();
+    int64_t p = b->pt;
+    int64_t k = n ? as<Fixnum>(*n).get() : 1;
+    while (k > 1 && p < b->zv) { while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p; if (p < b->zv) ++p; --k; }
+    while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p;
+    return p;
+  });
+  DEFUN("forward-line", (Opt<Value> n) -> int64_t {
+    BufferObj* b = cur();
+    int64_t k = n ? as<Fixnum>(*n).get() : 1;
+    int64_t p = b->pt;
+    if (k > 0) {
+      while (k > 0 && p < b->zv) {
+        while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p;
+        if (p < b->zv) { ++p; --k; } else break;
+      }
+      b->pt = p;
+      return k;
+    }
+    while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p;
+    while (k < 0 && p > b->begv) {
+      --p;
+      while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p;
+      ++k;
+    }
+    b->pt = p;
+    return k;
+  });
+
+  // markers
+  DEFUN("markerp", (Value m) -> bool { return markerp(m); });
+  DEFUN("make-marker", () -> Value { return make_native(PVec::Marker, new MarkerObj); });
+  DEFUN("point-marker", () -> Value {
+    auto* m = new MarkerObj;
+    m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->pt;
+    cur()->markers.push_back(m);
+    return make_native(PVec::Marker, m);
+  });
+  DEFUN("point-min-marker", () -> Value {
+    auto* m = new MarkerObj;
+    m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->begv;
+    cur()->markers.push_back(m);
+    return make_native(PVec::Marker, m);
+  });
+  DEFUN("point-max-marker", () -> Value {
+    auto* m = new MarkerObj;
+    m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->zv;
+    cur()->markers.push_back(m);
+    return make_native(PVec::Marker, m);
+  });
+  DEFUN("set-marker", (Ref<MarkerObj> m, Value pos, Opt<Value> buf) -> Value {
+    if (m->buf) std::erase(m->buf->markers, m.ptr());
+    if (nilp(pos)) { m->buf = nullptr; m->bufv = Qnil; return m; }
+    Value bv = buffer_arg(buf.value_or(Qnil));
+    BufferObj* b = native_of<BufferObj>(bv);
+    m->buf = b;
+    m->bufv = bv;
+    m->pos = std::clamp<int64_t>(pos_arg(pos), 1, b->z());
+    b->markers.push_back(m.ptr());
+    return m;
+  });
+  DEFALIAS("move-marker", "set-marker");
+  DEFUN("marker-position", (Ref<MarkerObj> m) -> Value { return m->buf ? make_fixnum(m->pos) : Qnil; });
+  DEFUN("marker-last-position", (Ref<MarkerObj> m) -> int64_t { return m->pos; });
+  DEFUN("marker-buffer", (Ref<MarkerObj> m) -> Value { return m->buf ? m->bufv : Qnil; });
+  DEFUN("marker-insertion-type", (Ref<MarkerObj> m) -> bool { return m->insertion_type; });
+  DEFUN("set-marker-insertion-type", (Ref<MarkerObj> m, Value t) -> Value { m->insertion_type = !nilp(t); return t; });
+  DEFUN("copy-marker", (Opt<Value> src, Opt<Value> type) -> Value {
+    auto* m = new MarkerObj;
+    Value mv = make_native(PVec::Marker, m);
+    m->insertion_type = bool(type);
+    if (!src) return mv;
+    BufferObj* b = cur();
+    Value bv = current_buffer_v;
+    int64_t pos;
+    if (markerp(*src)) {
+      MarkerObj* s = native_of<MarkerObj>(*src);
+      if (!s->buf) return mv;
+      b = s->buf; bv = s->bufv; pos = s->pos;
+    } else pos = std::clamp<int64_t>(as<Fixnum>(*src).get(), 1, b->z());
+    m->buf = b; m->bufv = bv; m->pos = pos;
+    b->markers.push_back(m);
+    return mv;
+  });
+
+  // buffer-local variables
+  DEFUN("make-variable-buffer-local", (Sym s) -> Value { make_localized(s, true); return s; });
+  DEFUN("make-local-variable", (Sym s) -> Value {
+    Value sym = indirect_variable(s);
+    make_localized(sym, false);
+    Symbol* ss = xsymbol(sym);
+    if (ss->redirect != Redirect::Localized) return s;
+    if (nilp(local_cell(cur(), ss))) {
+      Value d = blv_of(ss)->default_value;
+      cur()->locals = cons(cons(sym, d), cur()->locals);
+    }
+    return s;
+  });
+  DEFUN("kill-local-variable", (Sym s) -> Value {
+    Value sym = indirect_variable(s);
+    Value out = Qnil;
+    for (Value l = cur()->locals; consp(l); l = XCDR(l)) if (!(XCAR(XCAR(l)) == sym)) out = cons(XCAR(l), out);
+    cur()->locals = nreverse_list(out);
+    return s;
+  });
+  DEFUN("kill-all-local-variables", (Opt<Value> all) -> Value {
+    Value out = Qnil;
+    for (Value l = cur()->locals; consp(l); l = XCDR(l))
+      if (!nilp(get(XCAR(XCAR(l)), Q<"permanent-local">))) out = cons(XCAR(l), out);
+    cur()->locals = nreverse_list(out);
+    return Qnil;
+  });
+  DEFUN("local-variable-p", (Sym s, Opt<Value> buf) -> bool {
+    Value sym = indirect_variable(s);
+    if (xsymbol(sym)->redirect != Redirect::Localized) return false;
+    return !nilp(local_cell(native_of<BufferObj>(buffer_arg(buf.value_or(Qnil))), xsymbol(sym)));
+  });
+  DEFUN("local-variable-if-set-p", (Sym s, Opt<Value> buf) -> bool {
+    Value sym = indirect_variable(s);
+    Symbol* ss = xsymbol(sym);
+    if (ss->redirect != Redirect::Localized) return false;
+    return blv_of(ss)->local_if_set || !nilp(local_cell(native_of<BufferObj>(buffer_arg(buf.value_or(Qnil))), ss));
+  });
+  DEFUN("buffer-local-value", (Sym s, Value buf) -> Value {
+    Value sym = indirect_variable(s);
+    Symbol* ss = xsymbol(sym);
+    if (ss->redirect == Redirect::Localized) {
+      Value cell = local_cell(native_of<BufferObj>(buffer_arg(buf)), ss);
+      Value v = nilp(cell) ? blv_of(ss)->default_value : XCDR(cell);
+      if (v == Qunbound) xsignal1(Qvoid_variable, s);
+      return v;
+    }
+    return symbol_value(sym);
+  });
+  DEFUN("buffer-local-variables", (Opt<Value> buf) -> Value {
+    BufferObj* b = native_of<BufferObj>(buffer_arg(buf.value_or(Qnil)));
+    Value r = Qnil;
+    for (Value l = b->locals; consp(l); l = XCDR(l)) r = cons(cons(XCAR(XCAR(l)), XCDR(XCAR(l))), r);
+    return nreverse_list(r);
+  });
+  DEFUN("buffer-local-boundp", (Sym s, Value buf) -> bool {
+    Value sym = indirect_variable(s);
+    Symbol* ss = xsymbol(sym);
+    if (ss->redirect == Redirect::Localized) {
+      Value cell = local_cell(native_of<BufferObj>(buffer_arg(buf)), ss);
+      return !((nilp(cell) ? blv_of(ss)->default_value : XCDR(cell)) == Qunbound);
+    }
+    return !(find_symbol_value(sym) == Qunbound);
+  });
+}
+
+}  // namespace el

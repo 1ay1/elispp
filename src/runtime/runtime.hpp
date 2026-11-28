@@ -1,0 +1,164 @@
+// runtime.hpp — non-local exits, dynamic binding (specpdl), VM stack.
+#pragma once
+#include "core/value.hpp"
+#include <vector>
+
+namespace el {
+
+// Non-local exits are C++ exceptions: zero cost on the happy path.
+// Payloads are GC-rooted while in flight.
+struct LispSignal {
+  Value sym, data;
+  LispSignal* prev;
+  LispSignal(Value s, Value d);
+  LispSignal(const LispSignal& o);
+  ~LispSignal();
+};
+struct LispThrow {
+  Value tag, value;
+  LispThrow* prev;
+  LispThrow(Value t, Value v);
+  LispThrow(const LispThrow& o);
+  ~LispThrow();
+};
+
+[[noreturn]] void xsignal(Value sym, Value data);
+[[noreturn]] void xsignal0(Value sym);
+[[noreturn]] void xsignal1(Value sym, Value a);
+[[noreturn]] void xsignal2(Value sym, Value a, Value b);
+[[noreturn]] void xsignal3(Value sym, Value a, Value b, Value c);
+[[noreturn]] void wrong_type(Value pred, Value x);
+[[noreturn]] void args_out_of_range(Value a, Value b);
+[[noreturn]] void error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+[[noreturn]] void lisp_throw(Value tag, Value value);
+
+// ------------------------------------------------------------ handlers
+// Mirrors Emacs's handler stack. `throw` and `signal` consult it *before*
+// unwinding: throw signals `no-catch` at the throw site, and handler-bind
+// handlers run with the signalling context still intact.
+struct Handler {
+  enum Kind : uint8_t { Catch, CondCase, HandlerBind, Skip } kind;
+  Value tag;   // Catch: tag; CondCase: list of condition specs; HandlerBind: conditions
+  Value fn;    // HandlerBind: handler function
+};
+extern std::vector<Handler> handlers;
+bool error_matches(Value conditions_of_error, Value spec);
+
+// ------------------------------------------------------------ specpdl
+struct SpecBinding {
+  enum Kind : uint8_t { Let, LetDefault } kind;
+  Symbol* sym;
+  Value old;
+};
+extern std::vector<SpecBinding> specpdl;
+inline size_t specpdl_depth() { return specpdl.size(); }
+void specbind(Value sym, Value val);
+void unbind_to(size_t depth);
+
+// ------------------------------------------------------------ VM stack
+// Arguments are evaluated directly into the callee's frame.
+extern Value* vm_sp;
+extern Value* vm_stack_base;
+extern Value* vm_stack_end;
+constexpr size_t VM_STACK_SLOTS = size_t(1) << 23;   // 64 MiB reserved, lazily committed
+[[noreturn]] void vm_stack_overflow();
+inline void vm_reserve(size_t n) { if (vm_sp + n > vm_stack_end) vm_stack_overflow(); }
+
+extern int64_t lisp_eval_depth;
+extern int64_t max_lisp_eval_depth;
+[[noreturn]] void excessive_nesting();
+
+// Backtrace: one entry per active Lisp function call (fn, args).
+// Args point into the caller's frame and are valid while the call is live.
+// A bump array (lazily committed): push is three stores and an increment.
+struct BtFrame { Value fn; Value* args; int64_t nargs; };
+extern BtFrame* bt_base;
+extern BtFrame* bt_top;
+extern BtFrame* bt_end;
+[[noreturn]] void bt_overflow();
+[[gnu::always_inline]] inline void backtrace_push(Value fn, Value* args, int64_t n) {
+  if (bt_top == bt_end) [[unlikely]] bt_overflow();
+  *bt_top++ = {fn, args, n};
+}
+[[gnu::always_inline]] inline void backtrace_pop() { --bt_top; }
+inline size_t backtrace_depth() { return size_t(bt_top - bt_base); }
+
+// Saves/restores all dynamic state across a handler boundary.
+struct HandlerState {
+  size_t spec, hand;
+  BtFrame* bt;
+  Value* sp;
+  int64_t depth;
+  HandlerState() : spec(specpdl.size()), hand(handlers.size()), bt(bt_top), sp(vm_sp), depth(lisp_eval_depth) {}
+  void restore() const {
+    unbind_to(spec);
+    handlers.resize(hand);
+    bt_top = bt;
+    vm_sp = sp;
+    lisp_eval_depth = depth;
+  }
+};
+
+// ------------------------------------------------------------ variables
+Value find_symbol_value(Value sym);        // Qunbound if void
+Value symbol_value(Value sym);             // signals void-variable
+void set_internal(Value sym, Value val, bool bindflag = false);
+Value default_value(Value sym);
+void set_default(Value sym, Value val);
+Value default_toplevel_value(Value sym);         // Qunbound if void
+void set_default_toplevel_value(Value sym, Value val);
+void defvar_runtime(Value sym, Value val, bool is_const);
+Value indirect_variable(Value sym);
+void defvar_forward(const char* name, Value* storage);
+void defvar_int(const char* name, int64_t* storage);
+void defvar_bool(const char* name, bool* storage);
+void defvar_lisp(const char* name, Value init);
+
+// ------------------------------------------------------------ functions
+Value indirect_function(Value f);          // nil if void
+Value funcall(Value fn, Value* args, int64_t n);
+Value funcall_lisp(Value fn, std::initializer_list<Value> args);
+Value apply_lisp(Value fn, Value arglist);
+Value eval_form(Value form, Value lexical);  // `eval`
+Value call_subr(Subr* s, Value* args, int64_t n);
+Value macroexpand(Value form, Value env);
+Value get(Value sym, Value prop);
+void put(Value sym, Value prop, Value val);
+extern char* c_stack_limit;
+[[noreturn]] void c_stack_overflow();
+[[gnu::always_inline]] inline void check_c_stack() {
+  char probe;
+  if (&probe < c_stack_limit) [[unlikely]] c_stack_overflow();
+}
+
+// ------------------------------------------------------------ helpers
+inline void check_list(Value x) { if (!listp(x)) wrong_type(Qlistp, x); }
+inline void check_symbol(Value x) { if (!symbolp(x)) wrong_type(Qsymbolp, x); }
+inline void check_string(Value x) { if (!stringp(x)) wrong_type(Qstringp, x); }
+inline void check_fixnum(Value x) { if (!fixnump(x)) wrong_type(Qfixnump, x); }
+inline Value car(Value x) { if (consp(x)) return XCAR(x); if (nilp(x)) return Qnil; wrong_type(Qlistp, x); }
+inline Value cdr(Value x) { if (consp(x)) return XCDR(x); if (nilp(x)) return Qnil; wrong_type(Qlistp, x); }
+int64_t list_length(Value l);   // signals on improper/circular lists
+Value nreverse_list(Value l);
+Value nth_value(Value n, Value list);
+Value nthcdr_value(Value n, Value list);
+Value aref_value(Value a, Value i);
+Value aset_value(Value a, Value i, Value v);
+Value length_value(Value s);
+Value memq_value(Value x, Value l);
+Value assq_value(Value x, Value l);
+Value Fdefalias_value(Value sym, Value def, Value doc);
+void run_initializers();
+
+// Lisp-visible equality / hashing
+bool eql(Value a, Value b);
+bool equal(Value a, Value b);
+uint64_t sxhash_eq(Value v);
+uint64_t sxhash_eql(Value v);
+uint64_t sxhash_equal(Value v, int depth = 0);
+
+// Bootstrap.
+void init_runtime();
+void init_all();
+
+}  // namespace el

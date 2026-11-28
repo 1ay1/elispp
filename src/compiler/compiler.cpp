@@ -1,0 +1,1108 @@
+// compiler.cpp — scope resolution, closure conversion, node generation.
+#include "compiler/nodes.hpp"
+#include "prims/defun.hpp"
+#include <algorithm>
+#include <deque>
+#include <optional>
+#include <unordered_map>
+
+namespace el {
+
+Value save_state(int which);              // buffer.cpp
+void restore_state(int which, Value st);
+Code* compile_bytecode(Value fn);         // bytecode.cpp
+GcVec temp_codes;                         // keeps uncached re-entrant Codes alive
+GcVec deferred_codes;                     // compiled bodies of deferred forms
+int expansion_load_block = 0;             // >0: macro expansion ahead of execution
+
+Value Vtoplevel_specials = Qnil;   // file-level (defvar x) declarations (rooted in eval.cpp)
+bool is_toplevel_special(Value sym);
+
+namespace {
+
+struct VarRoot;
+
+struct Fix {
+  Node* node;        // NVar / NSetVar to patch, or nullptr
+  uint8_t family;    // 0 = ref, 1 = set
+  bool cap;
+  uint8_t* kindp;    // snapshot entry kind, or nullptr
+};
+
+struct VarRoot {
+  Value sym;
+  bool captured = false, mutated = false, forced_box = false;
+  std::vector<Fix> fixes;
+  std::vector<std::pair<Code*, int32_t>> cap_fix;
+  bool boxed() const { return forced_box || (captured && mutated); }
+};
+
+struct Bind {
+  Value sym;
+  VarRoot* root;   // nullptr => locally special marker
+  bool cap;
+  int32_t idx;
+};
+
+struct Ctx {
+  Ctx* parent;
+  Code* code;
+  bool lexical;
+  std::vector<Bind> binds;
+  std::vector<Bind> caps;
+  std::vector<std::pair<uint8_t, int32_t>> cap_src;
+  bool ahead = false;   // compiling code that is not executing yet (a function body)
+  int32_t next_slot = 0;
+  int32_t max_slot = 0;
+  int32_t alloc(int32_t n) {
+    int32_t b = next_slot;
+    next_slot += n;
+    if (next_slot > max_slot) max_slot = next_slot;
+    return b;
+  }
+};
+
+struct Compiler {
+  std::deque<VarRoot> roots;
+  bool lazy_macros = false;   // expand macros at run time (re-entrant compilation)
+
+  Arena& A(Ctx* c) { return c->code->arena; }
+  Value K(Ctx* c, Value v) {
+    if (!fixnump(v) && !(v == Qnil) && !(v == Qt)) c->code->consts.push_back(v);
+    return v;
+  }
+
+  VarRoot* new_root(Value sym) {
+    roots.emplace_back();
+    roots.back().sym = sym;
+    return &roots.back();
+  }
+
+  static void finalize(VarRoot* r) {
+    bool b = r->boxed();
+    for (Fix& f : r->fixes) {
+      uint8_t k = f.cap ? (b ? AK_CapBox : AK_CapRaw) : (b ? AK_LocalBox : AK_LocalRaw);
+      if (f.kindp) *f.kindp = k;
+      if (f.node) {
+        if (f.family == 0) f.node->ev = NVar::for_kind(k);
+        else f.node->ev = NSetVar::for_kind(k);
+      }
+    }
+    for (auto& [code, j] : r->cap_fix) code->cap_boxed[j] = b;
+    r->fixes.clear();
+  }
+
+  std::optional<Bind> resolve(Ctx* c, Value sym) {
+    for (auto it = c->binds.rbegin(); it != c->binds.rend(); ++it)
+      if (it->sym == sym) {
+        if (!it->root) return std::nullopt;
+        return *it;
+      }
+    for (Bind& b : c->caps)
+      if (b.sym == sym) return b;
+    if (!c->parent) return std::nullopt;
+    auto pb = resolve(c->parent, sym);
+    if (!pb) return std::nullopt;
+    pb->root->captured = true;
+    int32_t j = int32_t(c->caps.size());
+    c->caps.push_back({sym, pb->root, true, j});
+    c->cap_src.push_back({uint8_t(pb->cap), pb->idx});
+    return c->caps.back();
+  }
+
+  bool locally_special(Ctx* c, Value sym) {
+    for (Ctx* x = c; x; x = x->parent)
+      for (Bind& b : x->binds)
+        if (!b.root && b.sym == sym) return true;
+    return is_toplevel_special(sym);
+  }
+
+  bool binds_dynamically(Ctx* c, Value sym) {
+    return !c->lexical || xsymbol(sym)->special || locally_special(c, sym);
+  }
+
+  Node* konst(Ctx* c, Value v) { return A(c).make<NConst>(NConst{{NConst::run}, K(c, v)}); }
+
+  Node* var_ref(Ctx* c, Value sym) {
+    if (sym == Qnil || sym == Qt) return konst(c, sym);
+    Symbol* s = xsymbol(sym);
+    if (s->interned == 1 && symbol_name(sym).starts_with(':')) return konst(c, sym);
+    if (c->lexical) {
+      if (auto b = resolve(c, sym)) {
+        auto* n = A(c).make<NVar>(NVar{{nullptr}, b->idx});
+        n->ev = NVar::for_kind(b->cap ? AK_CapBox : AK_LocalRaw);
+        b->root->fixes.push_back({n, 0, b->cap, nullptr});
+        return n;
+      }
+    }
+    return A(c).make<NDyn>(NDyn{{NDyn::run}, K(c, sym)});
+  }
+
+  Node* var_set(Ctx* c, Value sym, Node* val) {
+    if (!symbolp(sym)) wrong_type(Qsymbolp, sym);
+    if (c->lexical) {
+      if (auto b = resolve(c, sym)) {
+        b->root->mutated = true;
+        auto* n = A(c).make<NSetVar>(NSetVar{{nullptr}, b->idx, val});
+        n->ev = NSetVar::for_kind(b->cap ? AK_CapBox : AK_LocalRaw);
+        b->root->fixes.push_back({n, 1, b->cap, nullptr});
+        return n;
+      }
+    }
+    return A(c).make<NSetDyn>(NSetDyn{{NSetDyn::run}, K(c, sym), val});
+  }
+
+  Node* body(Ctx* c, Value forms, bool scoped = false) {
+    std::vector<Node*> xs;
+    size_t mark = c->binds.size();
+    for (Value l = forms; consp(l); l = XCDR(l)) xs.push_back(compile(c, XCAR(l)));
+    // (defvar x) markers are scoped to the enclosing body.
+    if (scoped)
+      while (c->binds.size() > mark && !c->binds.back().root) c->binds.pop_back();
+    if (xs.empty()) return konst(c, Qnil);
+    if (xs.size() == 1) return xs[0];
+    Node** arr = A(c).array<Node*>(xs.size());
+    std::copy(xs.begin(), xs.end(), arr);
+    return A(c).make<NProgn>(NProgn{{NProgn::run}, int32_t(xs.size()), arr});
+  }
+
+  Node** nodes(Ctx* c, Value forms, int32_t* count) {
+    std::vector<Node*> xs;
+    for (Value l = forms; consp(l); l = XCDR(l)) xs.push_back(compile(c, XCAR(l)));
+    Node** arr = A(c).array<Node*>(xs.size());
+    std::copy(xs.begin(), xs.end(), arr);
+    *count = int32_t(xs.size());
+    return arr;
+  }
+
+  // ------------------------------------------------------------ special forms
+  Node* c_let(Ctx* c, Value args, bool seq) {
+    Value bindings = car(args);
+    Value bodyf = cdr(args);
+    std::vector<Value> syms;
+    std::vector<Value> inits;
+    for (Value l = bindings; consp(l); l = XCDR(l)) {
+      Value b = XCAR(l);
+      if (symbolp(b)) { syms.push_back(b); inits.push_back(Qnil); }
+      else if (consp(b)) {
+        Value s = XCAR(b);
+        check_symbol(s);
+        Value rest = XCDR(b);
+        if (consp(rest) && !nilp(XCDR(rest)))
+          error("`let' bindings can have only one value-form");
+        syms.push_back(s);
+        inits.push_back(consp(rest) ? XCAR(rest) : Qnil);
+      } else wrong_type(Qsymbolp, b);
+    }
+    int32_t n = int32_t(syms.size());
+    if (n == 0) return body(c, bodyf);
+    int32_t base = c->alloc(n);
+    size_t mark = c->binds.size();
+    auto* node = A(c).make<NLet>();
+    node->ev = NLet::run;
+    node->n = n;
+    node->sequential = seq;
+    node->vals = A(c).array<Node*>(n);
+    node->slots = A(c).array<int32_t>(n);
+    node->mode = A(c).array<PMode>(n);
+    node->syms = A(c).array<Value>(n);
+    std::vector<VarRoot*> rs(n, nullptr);
+    auto bind_one = [&](int32_t i) {
+      Value s = syms[i];
+      node->syms[i] = K(c, s);
+      node->slots[i] = base + i;
+      if (s == Qnil || s == Qt || (xsymbol(s)->interned == 1 && symbol_name(s).starts_with(':')))
+        xsignal1(Qsetting_constant, s);
+      if (binds_dynamically(c, s)) {
+        node->mode[i] = PMode::Special;
+        node->any_special = true;
+      } else {
+        rs[i] = new_root(s);
+        c->binds.push_back({s, rs[i], false, base + i});
+      }
+    };
+    for (int32_t i = 0; i < n; ++i) {
+      node->vals[i] = compile(c, inits[i]);
+      if (seq) bind_one(i);
+    }
+    if (!seq)
+      for (int32_t i = 0; i < n; ++i) bind_one(i);
+    node->body = body(c, bodyf);
+    for (int32_t i = 0; i < n; ++i)
+      if (rs[i]) {
+        node->mode[i] = rs[i]->boxed() ? PMode::Box : PMode::Raw;
+        finalize(rs[i]);
+      }
+    c->binds.resize(mark);
+    c->next_slot = base;
+    if (n == 1 && node->mode[0] == PMode::Raw)
+      return A(c).make<NLet1>(NLet1{{NLet1::run}, node->slots[0], node->vals[0], node->body});
+    return node;
+  }
+
+  Node* c_cond(Ctx* c, Value clauses) {
+    int32_t n = 0;
+    for (Value l = clauses; consp(l); l = XCDR(l)) ++n;
+    auto* node = A(c).make<NCond>(NCond{{NCond::run}, n, A(c).array<Node*>(n), A(c).array<Node*>(n)});
+    int32_t i = 0;
+    for (Value l = clauses; consp(l); l = XCDR(l), ++i) {
+      Value cl = XCAR(l);
+      if (!consp(cl)) {
+        if (nilp(cl)) { node->tests[i] = konst(c, Qnil); continue; }
+        wrong_type(Qlistp, cl);
+      }
+      node->tests[i] = compile(c, XCAR(cl));
+      node->bodies[i] = consp(XCDR(cl)) ? body(c, XCDR(cl)) : nullptr;
+    }
+    return node;
+  }
+
+  Node* c_condition_case(Ctx* c, Value args) {
+    Value var = car(args);
+    check_symbol(var);
+    Value bodyform = car(cdr(args));
+    Value hs = cdr(cdr(args));
+    auto* node = A(c).make<NCondCase>();
+    node->ev = NCondCase::run;
+    node->body = compile(c, bodyform);
+    node->slot = -1;
+    node->var = K(c, var);
+    VarRoot* root = nullptr;
+    size_t mark = c->binds.size();
+    int32_t slot = -1;
+    if (!nilp(var)) {
+      slot = c->alloc(1);
+      node->slot = slot;
+      if (binds_dynamically(c, var)) node->mode = PMode::Special;
+      else {
+        root = new_root(var);
+        c->binds.push_back({var, root, false, slot});
+      }
+    }
+    std::vector<Value> conds;
+    std::vector<Node*> bodies;
+    Value specs = Qnil;
+    for (Value l = hs; consp(l); l = XCDR(l)) {
+      Value h = XCAR(l);
+      if (!consp(h) && !nilp(h)) error("Invalid condition handler: %s", "?");
+      Value cond = car(h);
+      if (cond == Qksuccess) { node->success = body(c, cdr(h)); continue; }
+      conds.push_back(cond);
+      specs = cons(cond, specs);
+      bodies.push_back(body(c, cdr(h)));
+    }
+    node->specs = K(c, specs);
+    node->nh = int32_t(conds.size());
+    node->conds = A(c).array<Value>(conds.size());
+    node->hbodies = A(c).array<Node*>(bodies.size());
+    for (size_t i = 0; i < conds.size(); ++i) {
+      node->conds[i] = K(c, conds[i]);
+      node->hbodies[i] = bodies[i];
+    }
+    if (root) {
+      node->mode = root->boxed() ? PMode::Box : PMode::Raw;
+      finalize(root);
+    }
+    c->binds.resize(mark);
+    if (slot >= 0) c->next_slot = slot;
+    return node;
+  }
+
+  Node* c_defvar(Ctx* c, Value args, bool is_const) {
+    Value sym = car(args);
+    check_symbol(sym);
+    Value rest = cdr(args);
+    if (!is_const && nilp(rest)) {
+      // (defvar x): locally special for the rest of the scope / file.
+      if (!c->parent && c->binds.empty()) {
+        if (!is_toplevel_special(sym)) Vtoplevel_specials = cons(sym, Vtoplevel_specials);
+      }
+      c->binds.push_back({sym, nullptr, false, 0});
+      return konst(c, sym);
+    }
+    if (is_const && nilp(rest)) xsignal2(Qwrong_number_of_arguments, Qdefconst_sym(), make_fixnum(1));
+    xsymbol(sym)->special = true;
+    Value doc = car(cdr(rest));
+    auto* node = A(c).make<NDefvar>();
+    node->ev = NDefvar::run;
+    node->sym = K(c, sym);
+    node->val = compile(c, car(rest));
+    node->doc = nilp(doc) ? nullptr : compile(c, doc);
+    node->is_const = is_const;
+    return node;
+  }
+  static Value Qdefconst_sym() { return intern("defconst"); }
+
+  // Parse a lambda list into code signature.
+  void parse_arglist(Ctx* inner, Value arglist, std::vector<Value>& params) {
+    Code* code = inner->code;
+    int state = 0;  // 0 req, 1 opt, 2 rest
+    for (Value l = arglist; consp(l); l = XCDR(l)) {
+      Value a = XCAR(l);
+      if (!symbolp(a)) xsignal1(Qinvalid_function, arglist);
+      if (a == Qand_optional) { if (state != 0) xsignal1(Qinvalid_function, arglist); state = 1; continue; }
+      if (a == Qand_rest) { state = 2; continue; }
+      if (state == 0) ++code->nreq;
+      else if (state == 1) ++code->nopt;
+      else {
+        if (code->rest) xsignal1(Qinvalid_function, arglist);
+        code->rest = true;
+      }
+      params.push_back(a);
+    }
+    if (state == 2 && !code->rest) xsignal1(Qinvalid_function, arglist);
+  }
+
+  // Compile a lambda body into `code`; parent may be null.
+  void compile_function(Ctx& inner, Value arglist, Value bodyf) {
+    Code* code = inner.code;
+    code->arglist = arglist;
+    code->body_forms = bodyf;
+    code->lexical = inner.lexical;
+    std::vector<Value> params;
+    parse_arglist(&inner, arglist, params);
+    int32_t np = int32_t(params.size());
+    code->nparams = np;
+    inner.alloc(np);
+    std::vector<VarRoot*> rs(np, nullptr);
+    code->param_syms.assign(params.begin(), params.end());
+    code->param_mode.assign(np, PMode::Raw);
+    for (int32_t i = 0; i < np; ++i) {
+      Value s = params[i];
+      if (binds_dynamically(&inner, s)) code->param_mode[i] = PMode::Special;
+      else {
+        rs[i] = new_root(s);
+        inner.binds.push_back({s, rs[i], false, i});
+      }
+    }
+    code->body = body(&inner, bodyf);
+    for (int32_t i = 0; i < np; ++i)
+      if (rs[i]) {
+        code->param_mode[i] = rs[i]->boxed() ? PMode::Box : PMode::Raw;
+        finalize(rs[i]);
+      }
+    code->nslots = inner.max_slot;
+    code->simple = !code->rest && code->nopt == 0 &&
+                   std::all_of(code->param_mode.begin(), code->param_mode.end(), [](PMode m) { return m == PMode::Raw; });
+  }
+
+  static bool any_visible_lexical(Ctx* c) {
+    if (!c->lexical) return false;
+    for (Ctx* x = c; x; x = x->parent) {
+      if (!x->caps.empty()) return true;
+      for (const Bind& b : x->binds)
+        if (b.root) return true;
+    }
+    return false;
+  }
+
+  Node* c_lambda(Ctx* c, Value lam) {
+    // lam = (lambda ARGS . BODY)
+    Value rest = cdr(lam);
+    Value arglist = car(rest);
+    Value cdrv = cdr(rest);
+    Value doc = Qnil, iform = Qnil;
+    Node* docform = nullptr;
+    if (consp(cdrv)) {
+      Value d = XCAR(cdrv);
+      if (stringp(d)) {
+        if (!nilp(XCDR(cdrv))) { doc = d; cdrv = XCDR(cdrv); }
+      } else if (consp(d) && XCAR(d) == Qkdocumentation) {
+        docform = compile(c, car(XCDR(d)));
+        cdrv = XCDR(cdrv);
+      }
+    }
+    if (consp(cdrv)) {
+      Value i = XCAR(cdrv);
+      if (consp(i) && XCAR(i) == Qinteractive) {
+        iform = i;   // whole (interactive ...) form; slot 5 derived at closure creation
+        cdrv = XCDR(cdrv);
+      }
+    }
+    if (nilp(cdrv)) cdrv = list1(Qnil);
+
+    // No lexical variable is visible: nothing to capture, so defer compiling
+    // the body until the first call (like Emacs, which never touches a
+    // function body before it runs). Most `defun`s take this path.
+    if (!any_visible_lexical(c)) {
+      auto* node = A(c).make<NMakeClosure>();
+      node->ev = NMakeClosure::run;
+      node->code = Qnil;
+      node->ncap = 0;
+      node->arglist = K(c, arglist);
+      node->body = K(c, cdrv);
+      node->doc = K(c, doc);
+      node->iform = K(c, iform);
+      node->docform = docform;
+      node->lexical = c->lexical;
+      return node;
+    }
+
+    Code* code = new Code;
+    Value cv = make_native(PVec::Other, code);
+    K(c, cv);
+    Ctx inner{c, code, c->lexical, {}, {}, {}};
+    inner.ahead = true;
+    compile_function(inner, arglist, cdrv);
+    int32_t ncap = int32_t(inner.caps.size());
+    auto* node = A(c).make<NMakeClosure>();
+    node->ev = NMakeClosure::run;
+    node->code = cv;
+    node->ncap = ncap;
+    node->src_cap = A(c).array<uint8_t>(ncap);
+    node->src_idx = A(c).array<int32_t>(ncap);
+    code->cap_syms.resize(ncap);
+    code->cap_boxed.assign(ncap, 0);
+    for (int32_t j = 0; j < ncap; ++j) {
+      node->src_cap[j] = inner.cap_src[j].first;
+      node->src_idx[j] = inner.cap_src[j].second;
+      code->cap_syms[j] = inner.caps[j].sym;
+      VarRoot* r = inner.caps[j].root;
+      if (r->fixes.empty() && r->cap_fix.empty() && false) {}
+      r->cap_fix.push_back({code, j});
+      code->cap_boxed[j] = r->boxed();
+    }
+    node->arglist = K(c, arglist);
+    node->body = K(c, cdrv);
+    node->doc = K(c, doc);
+    node->iform = K(c, iform);
+    node->docform = docform;
+    node->lexical = c->lexical;
+    return node;
+  }
+
+  Node* c_function(Ctx* c, Value args) {
+    Value f = car(args);
+    if (!nilp(cdr(args))) xsignal2(Qwrong_number_of_arguments, Qfunction, make_fixnum(list_length(args)));
+    if (consp(f) && XCAR(f) == Qlambda) return c_lambda(c, f);
+    return konst(c, f);
+  }
+
+  // ------------------------------------------------------------ calls
+  using Maker = Node* (*)(Compiler&, Ctx*, Value args, int32_t n);
+  struct InlineSpec { Value fn; int32_t arity; Maker make; };
+  static std::unordered_map<uint64_t, InlineSpec>& inlines() {
+    static std::unordered_map<uint64_t, InlineSpec> m;
+    return m;
+  }
+
+  Node* c_call(Ctx* c, Value form) {
+    Value head = XCAR(form);
+    Value args = XCDR(form);
+    int32_t n = 0;
+    for (Value l = args; consp(l); l = XCDR(l)) ++n;
+    if (symbolp(head)) {
+      auto& in = inlines();
+      auto it = in.find(head.bits);
+      if (it != in.end() && xsymbol(head)->function == it->second.fn &&
+          (it->second.arity < 0 || it->second.arity == n)) {
+        if (Node* r = it->second.make(*this, c, args, n)) return r;
+      }
+      if (head == Qfuncall && n >= 1) {
+        auto* node = A(c).make<NFuncall>();
+        node->ev = NFuncall::run;
+        node->fn = compile(c, XCAR(args));
+        node->args = nodes(c, XCDR(args), &node->n);
+        return node;
+      }
+      auto* node = A(c).make<NCallSym>();
+      node->ev = NCallSym::run;
+      node->sym = K(c, head);
+      node->args = nodes(c, args, &node->n);
+      node->form = K(c, form);
+      node->lexical = c->lexical;
+      Value fn = xsymbol(head)->function;
+      bool known = !nilp(fn) && !(consp(fn) && XCAR(fn) == Qautoload);
+      if (!known && c->lexical) make_snapshot(c, node);
+      return node;
+    }
+    if (consp(head) && XCAR(head) == Qlambda) {
+      auto* node = A(c).make<NFuncall>();
+      node->ev = NFuncall::run;
+      node->fn = c_lambda(c, head);
+      node->args = nodes(c, args, &node->n);
+      return node;
+    }
+    if (consp(head) && XCAR(head) == Qclosure) {
+      auto* node = A(c).make<NFuncall>();
+      node->ev = NFuncall::run;
+      node->fn = konst(c, head);
+      node->args = nodes(c, args, &node->n);
+      return node;
+    }
+    return A(c).make<NSignalInvalid>(NSignalInvalid{{NSignalInvalid::run}, K(c, head)});
+  }
+
+  void make_snapshot(Ctx* c, NCallSym* node) {
+    std::vector<Bind> vis;
+    auto seen = [&](Value s) {
+      for (auto& b : vis) if (b.sym == s) return true;
+      return false;
+    };
+    for (auto it = c->binds.rbegin(); it != c->binds.rend(); ++it)
+      if (!seen(it->sym)) vis.push_back(*it);
+    for (Bind& b : c->caps)
+      if (!seen(b.sym)) vis.push_back(b);
+    std::erase_if(vis, [](const Bind& b) { return !b.root; });
+    node->nsnap = int32_t(vis.size());
+    node->snap = A(c).array<SnapEntry>(vis.size());
+    for (size_t i = 0; i < vis.size(); ++i) {
+      SnapEntry& e = node->snap[i];
+      e.sym = vis[i].sym;
+      e.idx = vis[i].idx;
+      e.kind = vis[i].cap ? AK_CapBox : AK_LocalRaw;
+      vis[i].root->fixes.push_back({nullptr, 0, vis[i].cap, &e.kind});
+    }
+  }
+
+  // ------------------------------------------------------------ dispatcher
+  Node* compile(Ctx* c, Value form) {
+    for (;;) {
+      if (symbolp(form)) return var_ref(c, form);
+      if (!consp(form)) return konst(c, form);
+      Value head = XCAR(form);
+      Value args = XCDR(form);
+      if (symbolp(head)) {
+        if (head == Qquote) {
+          if (!consp(args) || !nilp(XCDR(args)))
+            xsignal2(Qwrong_number_of_arguments, Qquote, make_fixnum(list_length(args)));
+          return konst(c, XCAR(args));
+        }
+        if (head == Qfunction) return c_function(c, args);
+        if (head == S.progn || head == S.inline_) return body(c, args, false);
+        if (head == S.if_) {
+          int64_t n = list_length(args);
+          if (n < 2) xsignal2(Qwrong_number_of_arguments, S.if_, make_fixnum(n));
+          Node* cn = compile(c, XCAR(args));
+          Node* tn = compile(c, XCAR(XCDR(args)));
+          Node* en = body(c, XCDR(XCDR(args)));
+          return A(c).make<NIf>(NIf{{NIf::run}, cn, tn, en});
+        }
+        if (head == S.setq) {
+          int64_t n = list_length(args);
+          if (n & 1) xsignal2(Qwrong_number_of_arguments, S.setq, make_fixnum(n));
+          if (n == 0) return konst(c, Qnil);
+          std::vector<Node*> xs;
+          for (Value l = args; consp(l); l = XCDR(XCDR(l)))
+            xs.push_back(var_set(c, XCAR(l), compile(c, XCAR(XCDR(l)))));
+          if (xs.size() == 1) return xs[0];
+          Node** arr = A(c).array<Node*>(xs.size());
+          std::copy(xs.begin(), xs.end(), arr);
+          return A(c).make<NProgn>(NProgn{{NProgn::run}, int32_t(xs.size()), arr});
+        }
+        if (head == S.let) return c_let(c, args, false);
+        if (head == S.letstar) return c_let(c, args, true);
+        if (head == S.cond) return c_cond(c, args);
+        if (head == S.and_) {
+          if (nilp(args)) return konst(c, Qt);
+          auto* n = A(c).make<NAnd>();
+          n->ev = NAnd::run;
+          n->xs = nodes(c, args, &n->n);
+          return n;
+        }
+        if (head == S.or_) {
+          if (nilp(args)) return konst(c, Qnil);
+          auto* n = A(c).make<NOr>();
+          n->ev = NOr::run;
+          n->xs = nodes(c, args, &n->n);
+          return n;
+        }
+        if (head == S.while_) {
+          if (!consp(args)) xsignal2(Qwrong_number_of_arguments, S.while_, make_fixnum(0));
+          Node* cn = compile(c, XCAR(args));
+          Node* bn = body(c, XCDR(args));
+          return A(c).make<NWhile>(NWhile{{NWhile::run}, cn, bn});
+        }
+        if (head == S.prog1) {
+          if (!consp(args)) xsignal2(Qwrong_number_of_arguments, S.prog1, make_fixnum(0));
+          Node* a = compile(c, XCAR(args));
+          Node* b = body(c, XCDR(args));
+          return A(c).make<NProg1>(NProg1{{NProg1::run}, a, b});
+        }
+        if (head == S.catch_) {
+          Node* t = compile(c, car(args));
+          Node* b = body(c, cdr(args));
+          return A(c).make<NCatch>(NCatch{{NCatch::run}, t, b});
+        }
+        if (head == S.unwind_protect) {
+          Node* b = compile(c, car(args));
+          Node* u = body(c, cdr(args));
+          return A(c).make<NUnwind>(NUnwind{{NUnwind::run}, b, u});
+        }
+        if (head == S.condition_case) return c_condition_case(c, args);
+        if (head == S.defvar) return c_defvar(c, args, false);
+        if (head == S.defconst) return c_defvar(c, args, true);
+        if (head == Qinteractive) return konst(c, Qnil);
+        if (head == S.save_excursion || head == S.save_restriction || head == S.save_current_buffer)
+          return c_save(c, head, args);
+        // Macro?
+        Value fn = xsymbol(head)->function;
+        int guard = 0;
+        while (symbolp(fn) && !nilp(fn) && ++guard < 100) fn = xsymbol(fn)->function;
+        if (consp(fn) && XCAR(fn) == Qautoload) {
+          Value kind = car(cdr(cdr(cdr(cdr(fn)))));
+          if (kind == Qmacro || kind == Qt) {
+            if (c->ahead) return deferred(c, form);   // Emacs autoloads when it executes
+            funcall_lisp(intern("autoload-do-load"), {fn, head, Qmacro});
+            continue;
+          }
+        }
+        if (consp(fn) && XCAR(fn) == Qmacro) {
+          if (lazy_macros) return deferred(c, form);
+          try {
+            form = expand_macro(c, XCDR(fn), args);
+          } catch (LispSignal&) {
+            return deferred(c, form);
+          }
+          continue;
+        }
+      }
+      return c_call(c, form);
+    }
+  }
+
+  // Capture every visible lexical variable into a forced cell and emit a
+  // node that expands + evaluates FORM at run time.
+  Node* deferred(Ctx* c, Value form) {
+    auto* node = A(c).make<NDeferred>();
+    node->ev = NDeferred::run;
+    node->form = K(c, form);
+    node->lexical = c->lexical;
+    node->code = Qnil;
+    if (!c->lexical) return node;
+    std::vector<Value> seen;
+    std::vector<Bind> vis;
+    for (Ctx* x = c; x; x = x->parent) {
+      auto consider = [&](const Bind& b) {
+        for (Value s : seen) if (s == b.sym) return;
+        seen.push_back(b.sym);
+        if (!b.root) return;   // locally special: dynamic lookup works as is
+        if (auto r = resolve(c, b.sym)) {
+          r->root->forced_box = true;
+          r->root->mutated = true;
+          vis.push_back(*r);
+        }
+      };
+      for (auto it = x->binds.rbegin(); it != x->binds.rend(); ++it) consider(*it);
+      for (const Bind& b : x->caps) consider(b);
+    }
+    node->nsnap = int32_t(vis.size());
+    node->snap = A(c).array<SnapEntry>(vis.size());
+    for (size_t i = 0; i < vis.size(); ++i) {
+      SnapEntry& e = node->snap[i];
+      e.sym = vis[i].sym;
+      e.idx = vis[i].idx;
+      e.kind = vis[i].cap ? AK_CapBox : AK_LocalBox;
+    }
+    return node;
+  }
+
+  Value expand_macro(Ctx* c, Value mfn, Value args) {
+    size_t depth = specpdl.size();
+    specbind(Qlexical_binding, boolv(c->lexical));
+    // Expansion ahead of execution must not load files (Emacs would only
+    // expand this when it runs); load_file signals and we defer the form.
+    struct Block {
+      bool on;
+      explicit Block(bool b) : on(b) { if (on) ++expansion_load_block; }
+      ~Block() { if (on) --expansion_load_block; }
+    } block(c->ahead);
+    Value r = apply_lisp(mfn, args);
+    unbind_to(depth);
+    return r;
+  }
+
+  Node* c_save(Ctx* c, Value head, Value args);
+
+  struct Syms {
+    Value progn, inline_, if_, setq, let, letstar, cond, and_, or_, while_, prog1, catch_,
+        unwind_protect, condition_case, defvar, defconst, save_excursion, save_restriction,
+        save_current_buffer;
+  };
+  static Syms S;
+};
+
+Compiler::Syms Compiler::S;
+
+// save-excursion & co: delegate to the buffer layer (buffer.cpp).
+struct NSave : Node {
+  Node* body;
+  uint8_t which;
+  NODE_EV(NSave)
+    Value st = save_state(n->which);
+    GcRoot keep(st);
+    Value v;
+    try {
+      v = EV(n->body, f);
+    } catch (...) {
+      restore_state(n->which, st);
+      throw;
+    }
+    restore_state(n->which, st);
+    return v;
+  END_EV
+};
+
+Node* Compiler::c_save(Ctx* c, Value head, Value args) {
+  uint8_t which = head == S.save_excursion ? 0 : head == S.save_restriction ? 1 : 2;
+  return A(c).make<NSave>(NSave{{NSave::run}, body(c, args, false), which});
+}
+
+// ---------------------------------------------------------------- inline makers
+template <Value (*F)(Value)>
+Node* mk1(Compiler& C, Ctx* c, Value args, int32_t) {
+  return C.A(c).make<NP1<F>>(NP1<F>{{NP1<F>::run}, C.compile(c, XCAR(args))});
+}
+template <Value (*F)(Value, Value)>
+Node* mk2(Compiler& C, Ctx* c, Value args, int32_t) {
+  Node* a = C.compile(c, XCAR(args));
+  Node* b = C.compile(c, XCAR(XCDR(args)));
+  return C.A(c).make<NP2<F>>(NP2<F>{{NP2<F>::run}, a, b});
+}
+template <Value (*F)(Value, Value, Value)>
+Node* mk3(Compiler& C, Ctx* c, Value args, int32_t) {
+  Node* a = C.compile(c, XCAR(args));
+  Node* b = C.compile(c, XCAR(XCDR(args)));
+  Node* d = C.compile(c, XCAR(XCDR(XCDR(args))));
+  return C.A(c).make<NP3<F>>(NP3<F>{{NP3<F>::run}, a, b, d});
+}
+// n-ary left fold for + and *; (- x) negates.
+template <Value (*F2)(Value, Value), Value (*F1)(Value)>
+Node* mkfold(Compiler& C, Ctx* c, Value args, int32_t n) {
+  if (n == 0) return nullptr;
+  if (n == 1) return C.A(c).make<NP1<F1>>(NP1<F1>{{NP1<F1>::run}, C.compile(c, XCAR(args))});
+  Node* acc = C.compile(c, XCAR(args));
+  for (Value l = XCDR(args); consp(l); l = XCDR(l)) {
+    Node* b = C.compile(c, XCAR(l));
+    acc = C.A(c).make<NP2<F2>>(NP2<F2>{{NP2<F2>::run}, acc, b});
+  }
+  return acc;
+}
+inline Value num_identity(Value a) { return check_number(a); }
+
+}  // namespace
+
+EL_INIT_PRIO(init_compiler, 900) {
+  Compiler::S = {intern("progn"), intern("inline"), intern("if"), intern("setq"), intern("let"),
+                 intern("let*"), intern("cond"), intern("and"), intern("or"), intern("while"),
+                 intern("prog1"), intern("catch"), intern("unwind-protect"), intern("condition-case"),
+                 intern("defvar"), intern("defconst"), intern("save-excursion"),
+                 intern("save-restriction"), intern("save-current-buffer")};
+  auto& in = Compiler::inlines();
+  auto reg = [&](const char* name, int32_t arity, Compiler::Maker m) {
+    Value s = intern(name);
+    in[s.bits] = {xsymbol(s)->function, arity, m};
+  };
+  using namespace inl;
+  reg("car", 1, mk1<inl::car>);
+  reg("cdr", 1, mk1<inl::cdr>);
+  reg("car-safe", 1, mk1<car_safe>);
+  reg("cdr-safe", 1, mk1<cdr_safe>);
+  reg("cons", 2, mk2<cons_>);
+  reg("eq", 2, mk2<inl::eq>);
+  reg("eql", 2, mk2<eql_>);
+  reg("equal", 2, mk2<equal_>);
+  reg("not", 1, mk1<not_>);
+  reg("null", 1, mk1<not_>);
+  reg("consp", 1, mk1<consp_>);
+  reg("atom", 1, mk1<atom_>);
+  reg("listp", 1, mk1<listp_>);
+  reg("symbolp", 1, mk1<symbolp_>);
+  reg("stringp", 1, mk1<stringp_>);
+  reg("integerp", 1, mk1<integerp_>);
+  reg("numberp", 1, mk1<numberp_>);
+  reg("+", -1, mkfold<add2, num_identity>);
+  reg("*", -1, mkfold<mul2, num_identity>);
+  reg("-", -1, mkfold<sub2, neg>);
+  reg("1+", 1, mk1<add1>);
+  reg("1-", 1, mk1<sub1>);
+  reg("<", 2, mk2<lt>);
+  reg(">", 2, mk2<gt>);
+  reg("<=", 2, mk2<le>);
+  reg(">=", 2, mk2<ge>);
+  reg("=", 2, mk2<numeq>);
+  reg("setcar", 2, mk2<inl::setcar>);
+  reg("setcdr", 2, mk2<inl::setcdr>);
+  reg("nth", 2, mk2<inl::nth>);
+  reg("nthcdr", 2, mk2<inl::nthcdr>);
+  reg("aref", 2, mk2<inl::aref>);
+  reg("aset", 3, mk3<inl::aset>);
+  reg("memq", 2, mk2<inl::memq>);
+  reg("assq", 2, mk2<inl::assq>);
+  reg("length", 1, mk1<inl::length>);
+  reg("identity", 1, mk1<identity>);
+  reg("get", 2, mk2<get_>);
+}
+
+bool is_toplevel_special(Value sym) {
+  for (Value l = Vtoplevel_specials; consp(l); l = XCDR(l))
+    if (XCAR(l) == sym) return true;
+  return false;
+}
+
+// ---------------------------------------------------------------- invocation
+Value invoke_code(Code* code, Value* caps, Value* args, int64_t n, Value self, bool in_place) {
+  int64_t nreq = code->nreq, npos = code->nreq + code->nopt;
+  if (n < nreq || (!code->rest && n > npos)) [[unlikely]]
+    xsignal2(Qwrong_number_of_arguments, self, make_fixnum(n));
+  if (++lisp_eval_depth > max_lisp_eval_depth) [[unlikely]] excessive_nesting();
+  check_c_stack();
+  backtrace_push(self, args, n);
+  Value* saved_sp = vm_sp;
+  Value* fp;
+  int32_t nslots = code->nslots;
+  if (in_place) {
+    // Caller evaluated the args into the top of the VM stack; adopt them.
+    fp = args;
+  } else {
+    fp = vm_sp;
+    vm_reserve(size_t(std::max<int64_t>(n, nslots)));
+    for (int64_t i = 0; i < n; ++i) fp[i] = args[i];
+  }
+  if (fp + std::max<int64_t>(n, nslots) > vm_stack_end) vm_stack_overflow();
+  if (code->rest) {
+    Value r = Qnil;
+    for (int64_t i = n - 1; i >= npos; --i) r = cons(fp[i], r);
+    for (int64_t i = n; i < npos; ++i) fp[i] = Qnil;
+    fp[npos] = r;
+  } else {
+    for (int64_t i = n; i < npos; ++i) fp[i] = Qnil;
+  }
+  vm_sp = fp + nslots;
+  size_t depth = specpdl.size();
+  int32_t np = code->nparams;
+  const PMode* pm = code->param_mode.data();
+  for (int32_t i = 0; i < np; ++i) {
+    if (pm[i] == PMode::Raw) [[likely]] continue;
+    if (pm[i] == PMode::Box) fp[i] = cons(code->param_syms[i], fp[i]);
+    else specbind(code->param_syms[i], fp[i]);
+  }
+  Frame fr{fp, caps};
+  Value r = EV(code->body, &fr);
+  if (specpdl.size() != depth) unbind_to(depth);
+  vm_sp = saved_sp;
+  --lisp_eval_depth;
+  backtrace_pop();
+  return r;
+}
+
+static void add_env_binds(Compiler& C, Ctx& ctx, Code* code, Value env) {
+  // Process in reverse so earlier alist entries shadow later ones.
+  std::vector<Value> items;
+  for (Value l = env; consp(l); l = XCDR(l)) items.push_back(XCAR(l));
+  for (auto it = items.rbegin(); it != items.rend(); ++it) {
+    Value e = *it;
+    if (consp(e) && symbolp(XCAR(e))) {
+      VarRoot* r = C.new_root(XCAR(e));
+      r->forced_box = true;
+      int32_t j = int32_t(code->own_caps.size());
+      code->own_caps.push_back(e);
+      ctx.binds.push_back({XCAR(e), r, true, j});
+    } else if (symbolp(e) && !(e == Qt)) {
+      ctx.binds.push_back({e, nullptr, false, 0});
+    }
+  }
+}
+
+static void finalize_all(Compiler& C) {
+  for (VarRoot& r : C.roots) Compiler::finalize(&r);
+  C.roots.clear();
+}
+
+Code* ensure_compiled(Value fn) {
+  Closure* c = xclosure(fn);
+  if (!nilp(c->code)) return xcode(c->code);
+  Value* s = c->slots();
+  if (c->size < 3) xsignal1(Qinvalid_function, fn);
+  if (stringp(s[CLOSURE_CODE])) return compile_bytecode(fn);
+  Value env = s[CLOSURE_CONSTANTS];
+  // Re-entered while compiling this very function (a macro used in its own
+  // implementation, e.g. backquote): run a version that expands macros only
+  // along the executed path, exactly like Emacs's interpreter.
+  static std::vector<Value> compiling;
+  bool reentrant = std::find(compiling.begin(), compiling.end(), fn) != compiling.end();
+  Code* code = new Code;
+  Value cv = make_native(PVec::Other, code);
+  GcRoot keep(cv);
+  Compiler C;
+  C.lazy_macros = reentrant;
+  Ctx ctx{nullptr, code, !nilp(env), {}, {}, {}};
+  ctx.ahead = true;
+  add_env_binds(C, ctx, code, env);
+  compiling.push_back(fn);
+  GcRoot keepfn(fn);
+  try {
+    C.compile_function(ctx, s[CLOSURE_ARGLIST], s[CLOSURE_CODE]);
+  } catch (...) {
+    compiling.pop_back();
+    throw;
+  }
+  compiling.pop_back();
+  finalize_all(C);
+  if (reentrant) {
+    // Not cached: the outer compilation will install the full version.
+    temp_codes.push_back(cv);
+    return code;
+  }
+  if (nilp(c->code)) c->code = cv;
+  return xcode(c->code);
+}
+
+Value call_closure(Value fn, Value* args, int64_t n, bool in_place) {
+  Closure* c = xclosure(fn);
+  if (nilp(c->code)) {
+    size_t mark = temp_codes.size();
+    Code* code = ensure_compiled(fn);
+    // Keep a re-entrant temporary alive for the duration of this call.
+    Value r = invoke_code(code, c->ncaps() ? c->caps() : code->own_caps.data(), args, n, fn, in_place);
+    if (temp_codes.size() > mark) temp_codes.resize(mark);
+    return r;
+  }
+  Code* code = xcode(c->code);
+  return invoke_code(code, c->ncaps() ? c->caps() : code->own_caps.data(), args, n, fn, in_place);
+}
+
+Value closure_env(Value fn) {
+  Closure* c = xclosure(fn);
+  Value* s = c->slots();
+  if (!(s[CLOSURE_CONSTANTS] == Qunbound)) return s[CLOSURE_CONSTANTS];
+  Code* code = xcode(c->code);
+  Value env = Qnil;
+  Value* caps = c->caps();
+  for (int64_t j = int64_t(c->ncaps()) - 1; j >= 0; --j) {
+    Value cell = code->cap_boxed[j] ? caps[j] : cons(code->cap_syms[j], caps[j]);
+    env = cons(cell, env);
+  }
+  if (nilp(env)) env = list1(Qt);
+  s[CLOSURE_CONSTANTS] = env;
+  return env;
+}
+
+Value make_interpreted_closure(Value args, Value body, Value env, Value doc, Value iform) {
+  int64_t nslots = !nilp(iform) ? 6 : !nilp(doc) ? 5 : 3;
+  Value cv = make_closure(nslots, 0);
+  Value* s = xclosure(cv)->slots();
+  s[0] = args;
+  s[1] = body;
+  s[2] = env;
+  if (nslots > 3) s[4] = doc;
+  if (nslots > 5) s[5] = iform;
+  return cv;
+}
+
+// Late-bound call: function was not a plain subr/compiled closure.
+Value eval_lazy_call(NCallSym* n, Frame* f, Value fn) {
+  Value sym = n->sym;
+  for (int guard = 0;; ++guard) {
+    if (guard > 100) xsignal1(Qcyclic_function_indirection, sym);
+    if (nilp(fn)) xsignal1(Qvoid_function, sym);
+    if (symbolp(fn)) { fn = xsymbol(fn)->function; continue; }
+    if (consp(fn) && XCAR(fn) == Qautoload) {
+      funcall_lisp(intern("autoload-do-load"), {fn, sym});
+      fn = xsymbol(sym)->function;
+      if (consp(fn) && XCAR(fn) == Qautoload) xsignal1(Qvoid_function, sym);
+      continue;
+    }
+    if (consp(fn) && XCAR(fn) == Qmacro) {
+      // Macro defined after this call was compiled: expand now and evaluate
+      // with an environment synthesized from the visible lexical variables.
+      size_t depth = specpdl.size();
+      specbind(Qlexical_binding, boolv(n->lexical));
+      Value expansion = apply_lisp(XCDR(fn), XCDR(n->form));
+      unbind_to(depth);
+      GcRoot keep(expansion);
+      if (!n->lexical) return eval_form(expansion, Qnil);
+      Value env = Qnil;
+      GcVec cells;
+      for (int32_t i = n->nsnap - 1; i >= 0; --i) {
+        SnapEntry& e = n->snap[i];
+        Value cell;
+        switch (e.kind) {
+          case AK_LocalBox: cell = f->slots[e.idx]; break;
+          case AK_CapBox: cell = f->caps[e.idx]; break;
+          case AK_CapRaw: cell = cons(e.sym, f->caps[e.idx]); break;
+          default: cell = cons(e.sym, f->slots[e.idx]); break;
+        }
+        cells.push_back(cell);
+        env = cons(cell, env);
+      }
+      if (nilp(env)) env = list1(Qt);
+      Value r = eval_form(expansion, env);
+      for (int32_t i = n->nsnap - 1, k = 0; i >= 0; --i, ++k) {
+        SnapEntry& e = n->snap[i];
+        if (e.kind == AK_LocalRaw) f->slots[e.idx] = XCDR(cells[k]);
+      }
+      return r;
+    }
+    if (subrp(fn) && xsubr(fn)->max_args == UNEVALLED) {
+      // A special form reached through an alias: evaluate the canonical form.
+      return eval_form(cons(xsubr(fn)->sym, XCDR(n->form)), boolv(n->lexical));
+    }
+    break;
+  }
+  int32_t na = n->n;
+  Value* base = vm_sp;
+  vm_reserve(na);
+  for (int32_t i = 0; i < na; ++i) {
+    Value v = EV(n->args[i], f);
+    base[i] = v;
+    vm_sp = base + i + 1;
+  }
+  Value r = funcall(fn, base, na);
+  vm_sp = base;
+  return r;
+}
+
+// ---------------------------------------------------------------- top level
+Value compile_deferred(NDeferred* n) {
+  Code* code = new Code;
+  Value cv = make_native(PVec::Other, code);
+  GcRoot keep(cv);
+  {
+    Compiler C;
+    Ctx ctx{nullptr, code, n->lexical, {}, {}, {}};
+    for (int32_t i = 0; i < n->nsnap; ++i) {
+      VarRoot* r = C.new_root(n->snap[i].sym);
+      r->forced_box = true;
+      ctx.binds.push_back({n->snap[i].sym, r, true, i});
+    }
+    code->body = C.compile(&ctx, n->form);
+    finalize_all(C);
+    code->nslots = ctx.max_slot;
+  }
+  deferred_codes.push_back(cv);
+  return cv;
+}
+
+// ---------------------------------------------------------------- top level
+Value compile_and_eval(Value form, Value lexical) {
+  if (symbolp(form)) {
+    if (consp(lexical)) {
+      for (Value l = lexical; consp(l); l = XCDR(l)) {
+        Value e = XCAR(l);
+        if (consp(e) && XCAR(e) == form) return XCDR(e);
+        if (e == form) break;
+      }
+    }
+    if (form == Qnil || form == Qt) return form;
+    return symbol_value(form);
+  }
+  if (!consp(form)) return form;
+  GcRoot keep_form(form);
+  Value head = XCAR(form);
+  if (head == Qquote && consp(XCDR(form)) && nilp(XCDR(XCDR(form)))) return XCAR(XCDR(form));
+  Code* code = new Code;
+  Value cv = make_native(PVec::Other, code);
+  GcRoot keep(cv);
+  {
+    Compiler C;
+    Ctx ctx{nullptr, code, !nilp(lexical), {}, {}, {}};
+    if (consp(lexical)) add_env_binds(C, ctx, code, lexical);
+    code->body = C.compile(&ctx, form);
+    finalize_all(C);
+    code->nslots = ctx.max_slot;
+  }
+  return invoke_code(code, code->own_caps.data(), nullptr, 0, Qnil, false);
+}
+
+}  // namespace el

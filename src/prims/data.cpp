@@ -1,0 +1,520 @@
+// data.cpp — type predicates, conses, symbols, arrays, equality, hashing.
+#include <cmath>
+#include "core/bignum.hpp"
+#include "core/chars.hpp"
+#include "compiler/compiler.hpp"
+#include "prims/strings.hpp"
+#include "prims/defun.hpp"
+
+namespace el {
+
+bool markerp(Value v);
+Value marker_position_value(Value v);
+bool bufferp(Value v);
+Value char_table_ref(Value ct, int64_t c);
+Value char_table_set(Value ct, int64_t c, Value v);
+bool char_table_p(Value v);
+bool bool_vector_p(Value v);
+int64_t bool_vector_size(Value v);
+bool bool_vector_ref(Value v, int64_t i);
+void bool_vector_set(Value v, int64_t i, bool b);
+
+Value Fdefalias_value(Value sym, Value def, Value doc);
+
+// ---------------------------------------------------------------- equality
+bool eql(Value a, Value b) {
+  if (a == b) return true;
+  if (floatp(a) && floatp(b)) {
+    double x = xfloat(a), y = xfloat(b);
+    uint64_t bx, by;
+    std::memcpy(&bx, &x, 8);
+    std::memcpy(&by, &y, 8);
+    return bx == by;
+  }
+  if (bignump(a) && bignump(b)) return mpz_cmp(xbignum(a)->z, xbignum(b)->z) == 0;
+  return false;
+}
+
+static bool equal_rec(Value a, Value b, int depth) {
+  for (;;) {
+    if (a == b) return true;
+    if (depth > 10000) xsignal0(Qcircular_list);
+    if ((a.bits & TAG_MASK) != (b.bits & TAG_MASK)) return false;
+    switch (a.bits & TAG_MASK) {
+      case T_CONS:
+        if (!equal_rec(XCAR(a), XCAR(b), depth + 1)) return false;
+        a = XCDR(a);
+        b = XCDR(b);
+        ++depth;
+        continue;
+      case T_STRING: {
+        String *x = xstring(a), *y = xstring(b);
+        if (x->size != y->size) return false;
+        if (x->nbytes() == y->nbytes() && std::memcmp(x->data, y->data, size_t(x->nbytes())) == 0) return true;
+        if (x->multibyte() == y->multibyte()) return false;
+        // Compare char by char across representations.
+        return string_to_chars(a) == string_to_chars(b);
+      }
+      case T_FLOAT: return eql(a, b);
+      case T_VEC: {
+        VecLike *x = xvec(a), *y = xvec(b);
+        if (x->type != y->type) return false;
+        switch (x->type) {
+          case PVec::Bignum: return eql(a, b);
+          case PVec::Normal: case PVec::Record: case PVec::CharTable: case PVec::SubCharTable: {
+            if (x->size != y->size) return false;
+            Value *p = static_cast<Vector*>(x)->items(), *q = static_cast<Vector*>(y)->items();
+            for (uint64_t i = 0; i < x->size; ++i)
+              if (!equal_rec(p[i], q[i], depth + 1)) return false;
+            return true;
+          }
+          case PVec::Closure: {
+            if (x->size != y->size) return false;
+            for (uint64_t i = 0; i < x->size; ++i) {
+              Value u = i == 2 ? (closurep(a) ? closure_env(a) : Qnil) : static_cast<Closure*>(x)->slots()[i];
+              Value w = i == 2 ? (closurep(b) ? closure_env(b) : Qnil) : static_cast<Closure*>(y)->slots()[i];
+              if (!equal_rec(u, w, depth + 1)) return false;
+            }
+            return true;
+          }
+          case PVec::BoolVector: {
+            if (bool_vector_size(a) != bool_vector_size(b)) return false;
+            for (int64_t i = 0; i < bool_vector_size(a); ++i)
+              if (bool_vector_ref(a, i) != bool_vector_ref(b, i)) return false;
+            return true;
+          }
+          case PVec::Marker: {
+            return equal_rec(marker_position_value(a), marker_position_value(b), depth + 1) &&
+                   markerp(a) && markerp(b);
+          }
+          default: return false;
+        }
+      }
+      default: return false;
+    }
+  }
+}
+bool equal(Value a, Value b) { return equal_rec(a, b, 0); }
+
+uint64_t sxhash_eq(Value v) {
+  uint64_t x = v.bits;
+  x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+  return x;
+}
+uint64_t sxhash_eql(Value v) {
+  if (floatp(v)) {
+    double d = xfloat(v);
+    uint64_t b;
+    std::memcpy(&b, &d, 8);
+    return sxhash_eq(Value{b});
+  }
+  if (bignump(v)) {
+    uint64_t h = 0;
+    mpz_srcptr z = xbignum(v)->z;
+    for (size_t i = 0; i < mpz_size(z); ++i) h = h * 31 + mpz_getlimbn(z, i);
+    return sxhash_eq(Value{h ^ uint64_t(mpz_sgn(z))});
+  }
+  return sxhash_eq(v);
+}
+uint64_t sxhash_equal(Value v, int depth) {
+  if (depth > 3) return 0;
+  switch (v.bits & TAG_MASK) {
+    case T_STRING: {
+      String* s = xstring(v);
+      uint64_t h = 1469598103934665603ull;
+      // Hash by chars so unibyte/multibyte `equal` strings collide.
+      if (s->multibyte()) {
+        const uint8_t* p = s->data;
+        for (int64_t i = 0, b = 0; i < s->size; ++i) {
+          int len;
+          int64_t c = string_char(p + b, &len);
+          b += len;
+          h = (h ^ uint64_t(c)) * 1099511628211ull;
+        }
+      } else {
+        for (int64_t i = 0; i < s->size; ++i) h = (h ^ s->data[i]) * 1099511628211ull;
+      }
+      return h;
+    }
+    case T_CONS: {
+      uint64_t h = 7;
+      int n = 0;
+      for (Value l = v; n < 7; ++n) {
+        if (!consp(l)) { h = h * 31 + sxhash_equal(l, depth + 1); break; }
+        h = h * 31 + sxhash_equal(XCAR(l), depth + 1);
+        l = XCDR(l);
+      }
+      return h;
+    }
+    case T_FLOAT: return sxhash_eql(v);
+    case T_VEC: {
+      VecLike* x = xvec(v);
+      if (x->type == PVec::Bignum) return sxhash_eql(v);
+      if (x->type == PVec::Normal || x->type == PVec::Record) {
+        uint64_t h = x->size;
+        for (uint64_t i = 0; i < x->size && i < 7; ++i)
+          h = h * 31 + sxhash_equal(static_cast<Vector*>(x)->items()[i], depth + 1);
+        return h;
+      }
+      if (x->type == PVec::BoolVector) {
+        uint64_t h = uint64_t(bool_vector_size(v));
+        for (int64_t i = 0; i < bool_vector_size(v) && i < 64; ++i) h = h * 3 + bool_vector_ref(v, i);
+        return h;
+      }
+      if (x->type == PVec::Marker) return 77;
+      return sxhash_eq(v);
+    }
+    default: return sxhash_eq(v);
+  }
+}
+
+// ---------------------------------------------------------------- list helpers
+Value nthcdr_value(Value n, Value list) {
+  if (!fixnump(n)) {
+    if (bignump(n)) {
+      if (mpz_sgn(xbignum(n)->z) < 0) return list;
+      // Huge N: walk until end (circular lists would loop forever; Emacs handles via cycle).
+      while (consp(list)) list = XCDR(list);
+      if (!nilp(list)) wrong_type(Qlistp, list);
+      return Qnil;
+    }
+    wrong_type(Qintegerp, n);
+  }
+  int64_t k = xfixnum(n);
+  for (; k > 0 && consp(list); --k) list = XCDR(list);
+  if (k > 0 && !nilp(list)) wrong_type(Qlistp, list);
+  return list;
+}
+Value nth_value(Value n, Value list) { return car(nthcdr_value(n, list)); }
+
+Value memq_value(Value x, Value l) {
+  for (Value t = l; consp(t); t = XCDR(t))
+    if (XCAR(t) == x) return t;
+  return Qnil;
+}
+Value assq_value(Value x, Value l) {
+  for (Value t = l; consp(t); t = XCDR(t)) {
+    Value e = XCAR(t);
+    if (consp(e) && XCAR(e) == x) return e;
+  }
+  return Qnil;
+}
+
+// ---------------------------------------------------------------- arrays
+int64_t string_char_at(Value s, int64_t idx);     // strings.cpp
+void string_set_char(Value s, int64_t idx, int64_t c);
+
+Value aref_value(Value a, Value i) {
+  if (!fixnump(i)) wrong_type(Qfixnump, i);
+  int64_t k = xfixnum(i);
+  if (stringp(a)) {
+    if (k < 0 || k >= xstring(a)->size) args_out_of_range(a, i);
+    return make_fixnum(string_char_at(a, k));
+  }
+  if (veclikep(a)) {
+    VecLike* v = xvec(a);
+    switch (v->type) {
+      case PVec::Normal:
+      case PVec::Record:
+        if (k < 0 || uint64_t(k) >= v->size) args_out_of_range(a, i);
+        return static_cast<Vector*>(v)->items()[k];
+      case PVec::Closure: {
+        if (k < 0 || uint64_t(k) >= v->size) args_out_of_range(a, i);
+        if (k == CLOSURE_CONSTANTS) return closure_env(a);
+        return static_cast<Closure*>(v)->slots()[k];
+      }
+      case PVec::BoolVector:
+        if (k < 0 || k >= bool_vector_size(a)) args_out_of_range(a, i);
+        return boolv(bool_vector_ref(a, k));
+      case PVec::CharTable:
+        if (k < 0 || k > MAX_CHAR) args_out_of_range(a, i);
+        return char_table_ref(a, k);
+      default: break;
+    }
+  }
+  wrong_type(Qarrayp, a);
+}
+
+Value aset_value(Value a, Value i, Value x) {
+  if (!fixnump(i)) wrong_type(Qfixnump, i);
+  int64_t k = xfixnum(i);
+  if (stringp(a)) {
+    if (k < 0 || k >= xstring(a)->size) args_out_of_range(a, i);
+    if (!fixnump(x) || xfixnum(x) < 0 || xfixnum(x) > MAX_CHAR) wrong_type(Qcharacterp, x);
+    string_set_char(a, k, xfixnum(x));
+    return x;
+  }
+  if (veclikep(a)) {
+    VecLike* v = xvec(a);
+    switch (v->type) {
+      case PVec::Normal:
+      case PVec::Record:
+        if (k < 0 || uint64_t(k) >= v->size) args_out_of_range(a, i);
+        return static_cast<Vector*>(v)->items()[k] = x;
+      case PVec::Closure:
+        if (k < 0 || uint64_t(k) >= v->size) args_out_of_range(a, i);
+        if (k == CLOSURE_CONSTANTS) closure_env(a);
+        static_cast<Closure*>(v)->slots()[k] = x;
+        static_cast<Closure*>(v)->code = Qnil;   // force recompilation
+        return x;
+      case PVec::BoolVector:
+        if (k < 0 || k >= bool_vector_size(a)) args_out_of_range(a, i);
+        bool_vector_set(a, k, !nilp(x));
+        return x;
+      case PVec::CharTable:
+        if (k < 0 || k > MAX_CHAR) args_out_of_range(a, i);
+        char_table_set(a, k, x);
+        return x;
+      default: break;
+    }
+  }
+  wrong_type(Qarrayp, a);
+}
+
+Value type_of(Value v) {
+  switch (v.bits & TAG_MASK) {
+    case T_SYMBOL: return Qsymbol;
+    case T_CONS: return Qcons;
+    case T_STRING: return Qstring;
+    case T_FLOAT: return Qfloat;
+    case T_VEC: {
+      VecLike* x = xvec(v);
+      switch (x->type) {
+        case PVec::Normal: return Qvector;
+        case PVec::Record: {
+          Value t = static_cast<Vector*>(x)->items()[0];
+          if (recordp(t) && xvec(t)->size > 1) return static_cast<Vector*>(xvec(t))->items()[1];
+          return t;
+        }
+        case PVec::Closure:
+          return stringp(static_cast<Closure*>(x)->slots()[1]) ? Qbyte_code_function : Qinterpreted_function;
+        case PVec::Subr:
+          return Qsubr;
+        case PVec::HashTable: return Qhash_table;
+        case PVec::Bignum: return Qinteger;
+        case PVec::BoolVector: return Qbool_vector;
+        case PVec::CharTable: return Qchar_table;
+        case PVec::SubCharTable: return intern("sub-char-table");
+        case PVec::Marker: return Qmarker;
+        case PVec::Buffer: return Qbuffer;
+        case PVec::Obarray: return intern("obarray");
+        case PVec::Overlay: return intern("overlay");
+        case PVec::Finalizer: return intern("finalizer");
+        default: return intern("compiled-code");
+      }
+    }
+    default: return Qinteger;
+  }
+}
+
+static bool sequencep(Value v) {
+  return listp(v) || stringp(v) || vectorp(v) || bool_vector_p(v) || char_table_p(v) || closurep(v) ||
+         recordp(v);
+}
+
+
+
+EL_INIT(init_data) {
+  DEFUN("eq", (Value a, Value b) -> bool { return a == b; });
+  DEFUN("eql", (Value a, Value b) -> bool { return eql(a, b); });
+  DEFUN("equal", (Value a, Value b) -> bool { return equal(a, b); });
+  DEFUN("null", (Value a) -> bool { return nilp(a); });
+  DEFUN("not", (Value a) -> bool { return nilp(a); });
+  DEFUN("identity", (Value a) -> Value { return a; });
+  DEFUN("type-of", (Value a) -> Value { return type_of(a); });
+  DEFUN("cl-type-of", (Value a) -> Value {
+    if (nilp(a)) return intern("null");
+    if (a == Qt) return intern("boolean");
+    if (symbolp(a)) return xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':') ? intern("keyword") : Qsymbol;
+    if (fixnump(a)) return Qfixnum;
+    if (bignump(a)) return Qbignum;
+    if (subrp(a)) return xsubr(a)->max_args == UNEVALLED ? Qspecial_form : Qprimitive_function;
+    return type_of(a);
+  });
+  DEFUN("consp", (Value a) -> bool { return consp(a); });
+  DEFUN("atom", (Value a) -> bool { return !consp(a); });
+  DEFUN("listp", (Value a) -> bool { return listp(a); });
+  DEFUN("nlistp", (Value a) -> bool { return !listp(a); });
+  DEFUN("symbolp", (Value a) -> bool { return symbolp(a); });
+  DEFUN("bare-symbol-p", (Value a) -> bool { return symbolp(a); });
+  DEFUN("symbol-with-pos-p", (Value a) -> bool { return false; });
+  DEFUN("keywordp", (Value a) -> bool {
+    return symbolp(a) && xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':');
+  });
+  DEFUN("stringp", (Value a) -> bool { return stringp(a); });
+  DEFUN("vectorp", (Value a) -> bool { return vectorp(a); });
+  DEFUN("recordp", (Value a) -> bool { return recordp(a); });
+  DEFUN("arrayp", (Value a) -> bool { return stringp(a) || vectorp(a) || bool_vector_p(a) || char_table_p(a); });
+  DEFUN("sequencep", (Value a) -> bool { return sequencep(a); });
+  DEFUN("integerp", (Value a) -> bool { return integerp(a); });
+  DEFUN("fixnump", (Value a) -> bool { return fixnump(a); });
+  DEFUN("bignump", (Value a) -> bool { return bignump(a); });
+  DEFUN("natnump", (Value a) -> bool {
+    return (fixnump(a) && xfixnum(a) >= 0) || (bignump(a) && mpz_sgn(xbignum(a)->z) > 0);
+  });
+  DEFUN("wholenump", (Value a) -> bool {
+    return (fixnump(a) && xfixnum(a) >= 0) || (bignump(a) && mpz_sgn(xbignum(a)->z) > 0);
+  });
+  DEFUN("floatp", (Value a) -> bool { return floatp(a); });
+  DEFUN("numberp", (Value a) -> bool { return numberp(a); });
+  DEFUN("number-or-marker-p", (Value a) -> bool { return numberp(a) || markerp(a); });
+  DEFUN("integer-or-marker-p", (Value a) -> bool { return integerp(a) || markerp(a); });
+  DEFUN("characterp", (Value a, Opt<Value> ignore) -> bool {
+    return fixnump(a) && xfixnum(a) >= 0 && xfixnum(a) <= MAX_CHAR;
+  });
+  DEFUN("char-or-string-p", (Value a) -> bool {
+    return stringp(a) || (fixnump(a) && xfixnum(a) >= 0 && xfixnum(a) <= MAX_CHAR);
+  });
+  DEFUN("subrp", (Value a) -> bool { return subrp(a); });
+  DEFUN("primitive-function-p", (Value a) -> bool { return subrp(a) && xsubr(a)->max_args != UNEVALLED; });
+  DEFUN("special-form-p", (Value a) -> bool {
+    if (symbolp(a)) a = indirect_function(a);
+    return subrp(a) && xsubr(a)->max_args == UNEVALLED;
+  });
+  DEFUN("subr-primitive-p", (Value a) -> bool { return subrp(a); });
+  DEFUN("subr-native-elisp-p", (Value a) -> bool { return false; });
+  DEFUN("native-comp-function-p", (Value a) -> bool { return false; });
+  DEFUN("native-comp-available-p", () -> bool { return false; });
+  DEFUN("byte-code-function-p", (Value a) -> bool { return closurep(a) && stringp(xclosure(a)->slots()[1]); });
+  DEFUN("compiled-function-p", (Value a) -> bool {
+    return subrp(a) || (closurep(a) && stringp(xclosure(a)->slots()[1]));
+  });
+  DEFUN("interpreted-function-p", (Value a) -> bool { return closurep(a) && !stringp(xclosure(a)->slots()[1]); });
+  DEFUN("closurep", (Value a) -> bool { return closurep(a); });
+  DEFUN("subr-name", (Value a) -> Value {
+    if (!subrp(a)) wrong_type(Qsubrp, a);
+    return make_unibyte_string(xsubr(a)->name);
+  });
+  DEFUN("subr-arity", (Value a) -> Value {
+    if (!subrp(a)) wrong_type(Qsubrp, a);
+    Subr* s = xsubr(a);
+    Value mx = s->max_args == MANY ? Q<"many"> : s->max_args == UNEVALLED ? intern("unevalled") : make_fixnum(s->max_args);
+    return cons(make_fixnum(s->min_args), mx);
+  });
+
+  // conses
+  DEFUN("car", (Value a) -> Value { return car(a); });
+  DEFUN("cdr", (Value a) -> Value { return cdr(a); });
+  DEFUN("car-safe", (Value a) -> Value { return consp(a) ? XCAR(a) : Qnil; });
+  DEFUN("cdr-safe", (Value a) -> Value { return consp(a) ? XCDR(a) : Qnil; });
+  DEFUN("setcar", (ConsP c, Value v) -> Value { return c->car = v; });
+  DEFUN("setcdr", (ConsP c, Value v) -> Value { return c->cdr = v; });
+  DEFUN("cons", (Value a, Value b) -> Value { return cons(a, b); });
+  DEFUN("nthcdr", (Value n, Value l) -> Value { return nthcdr_value(n, l); });
+  DEFUN("nth", (Value n, Value l) -> Value { return nth_value(n, l); });
+  DEFUN("memq", (Value x, Value l) -> Value { return memq_value(x, l); });
+  DEFUN("assq", (Value x, Value l) -> Value { return assq_value(x, l); });
+
+  // symbols
+  DEFUN("symbol-value", (Sym s) -> Value { return symbol_value(s.value()); });
+  DEFUN("symbol-function", (Sym s) -> Value { return s->function; });
+  DEFUN("symbol-plist", (Sym s) -> Value { return s->plist; });
+  DEFUN("setplist", (Sym s, Value p) -> Value { return s->plist = p; });
+  DEFUN("get", (Value s, Value p) -> Value { return get(s, p); });
+  DEFUN("put", (Value s, Value p, Value v) -> Value { put(s, p, v); return v; });
+  DEFUN("boundp", (Sym s) -> bool { return !(find_symbol_value(s.value()) == Qunbound); });
+  DEFUN("fboundp", (Sym s) -> bool { return !nilp(s->function); });
+  DEFUN("makunbound", (Sym s) -> Value {
+    if (s->trap == Trap::NoWrite) xsignal1(Qsetting_constant, s.value());
+    if (s->redirect == Redirect::Plain) s->val = Qunbound;
+    else set_internal(s.value(), Qunbound);
+    return s.value();
+  });
+  DEFUN("fmakunbound", (Sym s) -> Value {
+    if (nilp(s.value()) || s.value() == Qt) xsignal1(Qsetting_constant, s.value());
+    s->function = Qnil;
+    return s.value();
+  });
+  DEFUN("fset", (Sym s, Value def) -> Value {
+    if (nilp(s.value()) && !nilp(def)) xsignal1(Qsetting_constant, s.value());
+    // Detect alias cycles.
+    for (Value f = def; symbolp(f) && !nilp(f); f = xsymbol(f)->function)
+      if (f == s.value()) xsignal1(Qcyclic_function_indirection, s.value());
+    s->function = def;
+    return def;
+  });
+  DEFUN("defalias", (Sym s, Value def, Opt<Value> doc) -> Value {
+    return Fdefalias_value(s.value(), def, doc.value_or(Qnil));
+  });
+  DEFUN("set", (Sym s, Value v) -> Value { set_internal(s.value(), v); return v; });
+  DEFUN("default-value", (Sym s) -> Value {
+    Value v = default_value(s.value());
+    if (v == Qunbound) xsignal1(Qvoid_variable, s.value());
+    return v;
+  });
+  DEFUN("default-boundp", (Sym s) -> bool { return !(default_value(s.value()) == Qunbound); });
+  DEFUN("set-default", (Sym s, Value v) -> Value { set_default(s.value(), v); return v; });
+  DEFUN("default-toplevel-value", (Sym s) -> Value {
+    Value v = default_toplevel_value(s);
+    if (v == Qunbound) xsignal1(Qvoid_variable, s);
+    return v;
+  });
+  DEFUN("set-default-toplevel-value", (Sym s, Value v) -> Value {
+    set_default_toplevel_value(s, v);
+    return Qnil;
+  });
+  DEFUN("special-variable-p", (Sym s) -> bool { return s->special; });
+  DEFUN("internal-make-var-non-special", (Sym s) -> Value { s->special = false; return Qnil; });
+  DEFUN("internal--define-uninitialized-variable", (Sym s, Opt<Value> doc) -> Value {
+    s->special = true;
+    if (doc) put(s.value(), Qvariable_documentation, *doc);
+    return Qnil;
+  });
+  DEFUN("defvar-1", (Sym s, Value init, Opt<Value> doc) -> Value {
+    defvar_runtime(s, init, false);
+    if (doc) put(s.value(), Qvariable_documentation, *doc);
+    return s.value();
+  });
+  DEFUN("defconst-1", (Sym s, Value init, Opt<Value> doc) -> Value {
+    defvar_runtime(s, init, true);
+    put(s.value(), Qrisky_local_variable, Qt);
+    if (doc) put(s.value(), Qvariable_documentation, *doc);
+    return s.value();
+  });
+  DEFUN("defvaralias", (Sym n, Sym base, Opt<Value> doc) -> Value {
+    if (n->trap == Trap::NoWrite) error("Cannot make a constant an alias: %s", std::string(symbol_name(n.value())).c_str());
+    for (Value b = base.value(); xsymbol(b)->redirect == Redirect::Varalias; b = xsymbol(b)->val)
+      if (b == n.value()) xsignal1(Qcyclic_variable_indirection, base.value());
+    if (base.value() == n.value()) xsignal1(Qcyclic_variable_indirection, base.value());
+    if (base->redirect == Redirect::Plain && base->val == Qunbound && n->redirect == Redirect::Plain)
+      base->val = n->val;
+    n->special = true;
+    base->special = true;
+    n->redirect = Redirect::Varalias;
+    n->val = base.value();
+    if (doc) put(n.value(), Qvariable_documentation, *doc);
+    return base.value();
+  });
+  DEFUN("indirect-variable", (Value s) -> Value { return symbolp(s) ? indirect_variable(s) : s; });
+  DEFUN("indirect-function", (Value f, Opt<Value> noerr) -> Value { return indirect_function(f); });
+  DEFUN("add-variable-watcher", (Sym s, Value fn) -> Value {
+    s.value() = indirect_variable(s.value());
+    Value w = get(s.value(), intern("watchers"));
+    if (nilp(memq_value(fn, w)) && !nilp(Qt)) {
+      bool found = false;
+      for (Value l = w; consp(l); l = XCDR(l)) if (equal(XCAR(l), fn)) found = true;
+      if (!found) put(s.value(), intern("watchers"), cons(fn, w));
+    }
+    if (xsymbol(s.value())->trap == Trap::None) xsymbol(s.value())->trap = Trap::Notify;
+    return Qnil;
+  });
+  DEFUN("remove-variable-watcher", (Sym s, Value fn) -> Value {
+    s.value() = indirect_variable(s.value());
+    Value w = get(s.value(), intern("watchers")), out = Qnil;
+    for (Value l = w; consp(l); l = XCDR(l)) if (!equal(XCAR(l), fn)) out = cons(XCAR(l), out);
+    out = nreverse_list(out);
+    put(s.value(), intern("watchers"), out);
+    if (nilp(out) && xsymbol(s.value())->trap == Trap::Notify) xsymbol(s.value())->trap = Trap::None;
+    return Qnil;
+  });
+  DEFUN("get-variable-watchers", (Sym s) -> Value { return get(indirect_variable(s.value()), intern("watchers")); });
+
+  // arrays
+  DEFUN("aref", (Value a, Value i) -> Value { return aref_value(a, i); });
+  DEFUN("aset", (Value a, Value i, Value v) -> Value { return aset_value(a, i, v); });
+  DEFUN("position-symbol", (Value s, Value p) -> Value { return s; });
+  DEFUN("remove-pos-from-symbol", (Value s) -> Value { return s; });
+}
+
+
+}  // namespace el

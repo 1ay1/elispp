@@ -1,0 +1,119 @@
+# elispp
+
+An Emacs Lisp implementation in modern, type-driven C++26 that aims to run
+**unmodified GNU Emacs Lisp** (it bootstraps Emacs's own `byte-run.el`,
+`backquote.el` and `subr.el`) and to run it faster than GNU Emacs's
+interpreter, its bytecode VM and its native compiler.
+
+```
+cmake -S . -B build -G Ninja && ninja -C build
+./build/elispp -p '(+ 1 2)'
+./build/elispp --bootstrap -l file.el     # with Emacs's preloaded Lisp
+tests/run.sh                              # differential tests vs GNU Emacs
+bench/run.sh                              # benchmarks vs GNU Emacs
+```
+
+## Performance
+
+Source `.el` is compiled at first call into a resolved closure tree. No
+cons-walking interpreter, no alist environments. Measured against GNU Emacs
+31.1 on the same machine (`bench/run.sh`; seconds, lower is better):
+
+| benchmark | Emacs eval | Emacs bytecode | Emacs native -O2 | **elispp** |
+|-----------|-----------:|---------------:|-----------------:|-----------:|
+| fib(30)   | 0.825 | 0.042 | 0.048 | **0.037** |
+| loop 20M  | 2.552 | 0.261 | 0.376 | **0.13–0.16** |
+| cons      | 1.224 | 0.355 | 0.275 | **0.15–0.17** |
+| closure   | 3.300 | 0.166 | 0.155 | **0.120** |
+| mapcar    | 1.572 | 0.538 | 0.253 | **0.097** |
+| dynbind   | 0.879 | 0.095 | 0.097 | **0.088** |
+| hash      | 0.807 | 0.548 | 0.240 | 0.25 |
+
+elispp runs straight from **source**. The Emacs bytecode and native numbers
+need an ahead-of-time compile step.
+
+Where the speed comes from:
+
+* **Compile once, run resolved.** Lexical variables become frame slots on a VM
+  stack. Arguments are evaluated directly into the callee's frame.
+* **Precise closure conversion.** Only variables that are both captured *and*
+  mutated get a cell, and that cell is Emacs's own `(SYM . VAL)` alist cons,
+  so `(aref closure 2)` introspection is unchanged. Immutable captures are
+  copied. The env alist is materialized lazily, only if something looks.
+* **Self-specializing nodes.** `(< i n)` rewrites itself on first execution
+  into a template instance that reads two slots and compares fixnums.
+  `(setq i (1+ i))` fuses into an in-place increment.
+* **Inlined core ops** with fixnum fast paths (`+ - < car cdr eq aref …`),
+  guarded so that redefining the function falls back to a normal call.
+* **Lazy compilation.** Top-level `defun` bodies compile on first call.
+  Functions that are never called are never compiled.
+* **Allocator.** 64 KiB bitmap blocks with an inline `cons` fast path. The GC
+  is non-moving mark/sweep with conservative stack scanning, like Emacs.
+* **Non-local exits** are zero-cost C++ exceptions. `catch`, `condition-case`
+  and `handler-bind` share one Emacs-style handler stack.
+
+## Type-theoretic core
+
+`src/core/types.hpp` puts a static type layer over dynamically typed Values:
+
+* **`TypeTraits<T>`** is a typing judgement: a runtime test plus the Lisp
+  predicate symbol used in `wrong-type-argument`.
+* **`Ref<T>`** is a refinement type: a Value *proven* to inhabit `T`. You can
+  only get one through a check (`as<T>`, `dyn<T>`, `match`) or an allocator,
+  so `Ref<Cons>` field access needs no check.
+* **Subtyping lattice**, computed at compile time
+  (`Character <: Natnum <: Fixnum <: Integer <: Number`,
+  `Cons <: List <: Sequence`, `Null <: Symbol ∧ List`). `Ref<A>` converts to
+  `Ref<B>` iff `A <: B`, and the lattice is checked by `static_assert`.
+* **Union types** such as `Union<"number-or-marker-p", Number, Marker>`.
+* **`match(v, [](Ref<Cons>)…, [](Ref<String>)…, [](Value)…)`** dispatches on
+  the arm's parameter type. A `Value` default arm must come last; that rule is
+  enforced at compile time.
+* **Symbols as literals:** `Q<"car">` uses a fixed-string template parameter
+  and self-registers. There is no hand-maintained symbol table.
+* **Primitives typed by their C++ signature:**
+
+  ```cpp
+  DEFUN("substring", (Str s, Opt<Value> from, Opt<Value> to) -> Value { ... });
+  ```
+
+  From the signature alone the compiler derives:
+  * arity and `&optional`/`&rest`; a malformed lambda list is a compile error
+  * per-argument checked casts with the right predicate symbol
+  * conversion of the result back to Lisp
+
+  Modules register themselves, so there is no central init list.
+
+## Layout
+
+```
+src/core/      value representation, chars, symbols, the type layer
+src/gc/        allocator + collector, constructors
+src/runtime/   signals/handlers, specpdl, variables, funcall, obarrays, control prims
+src/compiler/  Lisp → node-tree compiler, node evaluators, (bytecode entry)
+src/prims/     typed primitives: data, arith (GMP bignums), strings/format, lists, hash
+src/io/        reader, printer, load/require
+src/editor/    buffers, markers, buffer-locals, keymaps, regex engine, search
+lisp/          elispp-specific bootstrap Lisp
+tests/         differential tests: every form is run under GNU Emacs and elispp
+bench/         benchmarks against GNU Emacs eval / bytecode / native-comp
+tools/         probe-load.el: find the first failing form of a file
+```
+
+## Status
+
+* **Passes:** `tests/lisp/core.el`, 301/301 forms byte-identical to GNU
+  Emacs. That covers the reader, the printer (floats, cycles, `print-circle`,
+  escapes), bignums, closures, dynamic and lexical binding, the error
+  hierarchy, `handler-bind`, hash tables and buffers.
+* **Boots:** `byte-run.el`, `backquote.el` and `subr.el` load completely,
+  then `pcase` and `macroexp`. `tests/lisp/subr.el` passes 117/122; the rest
+  need `loaddefs` (`gv`/`setf`, `subr-x`).
+* **Next:**
+  * the rest of loadup's C primitives (charsets/coding systems, text
+    properties and overlays, `format-spec` corners, file attributes,
+    processes)
+  * the `.elc` bytecode → node-IR translator (`compiler/bytecode.cpp`)
+  * syntax tables in the regex engine
+  * weak hash tables
+  * a register-based JIT tier for hot functions
