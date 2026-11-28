@@ -1,12 +1,18 @@
-// editor/syntax.cpp — the syntax scanner (syntax.c): scan-lists, scan-sexps,
-// parse-partial-sexp, forward-comment.
+// editor/syntax.cpp — syntax.c's scanners: forward-comment, scan-lists,
+// scan-sexps, parse-partial-sexp, backward-prefix-chars.
 //
-// Entries come from the buffer's syntax table (with `syntax-table' text
-// properties when parse-sexp-lookup-properties is set). Supports the full
-// class set (strings, escapes, char quotes, paired delimiters, generic
-// string/comment fences, prefix flag) and two-character comment
-// delimiters with styles a/b/c and nesting, like GNU Emacs.
+// A line-by-line port of GNU Emacs's syntax.c (back_comment, forw_comment,
+// Fforward_comment, scan_lists, scan_sexps_forward, internalize_parse_state)
+// so that every edge case — two-character comment delimiters, comment styles
+// a/b/c, nested comments, comment/string fences, escapes,
+// comment-end-can-be-escaped, syntax-table text properties — behaves exactly
+// as in Emacs. Positions are 1-based character positions in the buffer.
+//
+// Syntax entries are looked up per position: the `syntax-table' text
+// property when parse-sexp-lookup-properties is non-nil, otherwise the
+// buffer's syntax table (UPDATE_SYNTAX_TABLE in syntax.c caches the same).
 #include <algorithm>
+#include <vector>
 #include "editor/buffer.hpp"
 #include "editor/textprop.hpp"
 #include "prims/defun.hpp"
@@ -15,554 +21,1018 @@ namespace el {
 
 Value syntax_entry_of(int64_t c);
 
-enum Cls {
-  S_WS, S_PUNCT, S_WORD, S_SYMBOL, S_OPEN, S_CLOSE, S_QUOTE, S_STRING, S_MATH, S_ESCAPE, S_CHARQUOTE,
-  S_COMMENT, S_ENDCOMMENT, S_INHERIT, S_COMMENT_FENCE, S_STRING_FENCE
+namespace {
+
+enum syntaxcode {
+  Swhitespace, Spunct, Sword, Ssymbol, Sopen, Sclose, Squote, Sstring, Smath, Sescape, Scharquote,
+  Scomment, Sendcomment, Sinherit, Scomment_fence, Sstring_fence, Smax
 };
 
-constexpr int64_t F1 = 1 << 16, F2 = 1 << 17, F3 = 1 << 18, F4 = 1 << 19, FP = 1 << 20, FB = 1 << 21,
-                  FN = 1 << 22, FC = 1 << 23;
+constexpr int ST_COMMENT_STYLE = 256 + 1;
+constexpr int ST_STRING_STYLE = 256 + 2;
 
-struct Syn {
-  int cls;
-  int64_t flags;
-  int64_t match;   // -1 if none
-};
+// syntax.c flag accessors (flags live in bits 16+ of the syntax code).
+inline bool COMSTART_FIRST(int f) { return (f >> 16) & 1; }
+inline bool COMSTART_SECOND(int f) { return (f >> 17) & 1; }
+inline bool COMEND_FIRST(int f) { return (f >> 18) & 1; }
+inline bool COMEND_SECOND(int f) { return (f >> 19) & 1; }
+inline bool COMSTARTEND_FIRST(int f) { return (f & 0x50000) != 0; }
+inline bool PREFIX(int f) { return (f >> 20) & 1; }
+inline bool COMMENT_STYLEB(int f) { return (f >> 21) & 1; }
+inline bool COMMENT_STYLEC(int f) { return (f >> 23) & 1; }
+inline int COMMENT_STYLEC2(int f) { return (f >> 22) & 2; }
+inline bool COMMENT_NESTED(int f) { return (f >> 22) & 1; }
+// FLAGS of the main char of the comment marker; OTHER_FLAGS the other one.
+inline int COMMENT_STYLE(int flags, int other_flags) {
+  return COMMENT_STYLEB(flags) | COMMENT_STYLEC2(flags) | COMMENT_STYLEC2(other_flags);
+}
 
-struct Scanner {
+struct Ctx {
   BufferObj* b;
-  bool lookup_props, ignore_comments;
+  bool lookup_props;
+  bool comment_end_can_be_escaped;
+  bool multibyte_syntax_as_symbol;
+  bool words_include_escapes;
 
-  explicit Scanner(BufferObj* buf) : b(buf) {
-    lookup_props = !nilp(find_symbol_value(Q<"parse-sexp-lookup-properties">));
-    Value ic = find_symbol_value(Q<"parse-sexp-ignore-comments">);
-    ignore_comments = !nilp(ic) && !(ic == Qunbound);
+  explicit Ctx(BufferObj* buf) : b(buf) {
+    auto truthy = [](Value v) { return !nilp(v) && !(v == Qunbound); };
+    lookup_props = truthy(find_symbol_value(Q<"parse-sexp-lookup-properties">));
+    comment_end_can_be_escaped = truthy(find_symbol_value(Q<"comment-end-can-be-escaped">));
+    multibyte_syntax_as_symbol = truthy(find_symbol_value(Q<"multibyte-syntax-as-symbol">));
+    words_include_escapes = truthy(find_symbol_value(Q<"words-include-escapes">));
   }
 
-  int64_t ch(int64_t pos) const { return int64_t(b->text[size_t(pos - 1)]); }
+  int64_t BEGV() const { return b->begv; }
+  int64_t ZV() const { return b->zv; }
+  int FETCH(int64_t pos) const { return int(b->text[size_t(pos - 1)]); }
 
-  Syn syn(int64_t pos) const {
+  // SYNTAX_WITH_FLAGS of the character at POS (honoring syntax-table props).
+  int SWF(int64_t pos) const {
+    int c = FETCH(pos);
     Value e = Qnil;
     if (lookup_props && !b->props.empty()) {
       Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
       if (consp(p)) e = p;
-      else if (pvecp(p, PVec::CharTable)) e = funcall_lisp(Q<"aref">, {p, make_fixnum(ch(pos))});
+      else if (pvecp(p, PVec::CharTable)) e = funcall_lisp(Q<"aref">, {p, make_fixnum(c)});
     }
-    if (nilp(e)) e = syntax_entry_of(ch(pos));
-    if (!consp(e) || !fixnump(XCAR(e))) return {S_WORD, 0, -1};
-    int64_t code = xfixnum(XCAR(e));
-    return {int(code & 0xFFFF), code & ~int64_t(0xFFFF), fixnump(XCDR(e)) ? xfixnum(XCDR(e)) : -1};
+    if (nilp(e)) e = syntax_entry_of(c);
+    if (!consp(e) || !fixnump(XCAR(e))) return Swhitespace;
+    return int(xfixnum(XCAR(e)));
   }
-
-  // Comment style of a comment-starter (1-char or 2-char): 0=a, 1=b, 2=c.
-  static int style_of(int64_t flags_second_or_single) {
-    return ((flags_second_or_single & FB) ? 1 : 0) | ((flags_second_or_single & FC) ? 2 : 0);
-  }
-
-  // Is there a comment start at POS? Returns its length (1 or 2), style, nesting.
-  int comment_start_at(int64_t pos, int64_t end, int* style, bool* nested) const {
-    if (pos >= end) return 0;
-    Syn s = syn(pos);
-    if ((s.flags & F1) && pos + 1 < end) {
-      Syn t = syn(pos + 1);
-      if (t.flags & F2) {
-        *style = style_of(t.flags) | ((s.flags & FC) ? 2 : 0);
-        *nested = (s.flags & FN) || (t.flags & FN);
-        return 2;
-      }
+  int SYN(int64_t pos) const { return SWF(pos) & 0xff; }
+  int64_t MATCH(int64_t pos) const {
+    Value e = syntax_entry_of(FETCH(pos));
+    if (lookup_props && !b->props.empty()) {
+      Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
+      if (consp(p)) e = p;
     }
-    if (s.cls == S_COMMENT) {
-      *style = style_of(s.flags);
-      *nested = (s.flags & FN) != 0;
-      return 1;
-    }
-    if (s.cls == S_COMMENT_FENCE) { *style = 3; *nested = false; return 1; }   // ST_COMMENT_STYLE
-    return 0;
+    return consp(e) && fixnump(XCDR(e)) ? xfixnum(XCDR(e)) : -1;
+  }
+  int syntax_multibyte(int64_t pos, bool multibyte_symbol_p) const {
+    return FETCH(pos) < 0x80 || !multibyte_symbol_p ? SYN(pos) : Ssymbol;
   }
 
-  // Scan forward over a comment body starting at POS (after the starter).
-  // Returns position after the comment end, or -1 if unterminated before END.
-  int64_t forw_comment(int64_t pos, int64_t end, int style, bool nested, int depth) const {
-    while (pos < end) {
-      Syn s = syn(pos);
-      int64_t c = ch(pos);
-      if (style == 3) {
-        if (s.cls == S_COMMENT_FENCE) return pos + 1;
-        ++pos;
-        continue;
-      }
-      if (s.cls == S_ENDCOMMENT && style_of(s.flags) == style && !((s.flags & FN) == 0 && nested && false)) {
-        if (!nested || --depth == 0) return pos + 1;
-        ++pos;
-        continue;
-      }
-      if (s.cls == S_ESCAPE || s.cls == S_CHARQUOTE) {
-        Value esc = find_symbol_value(Q<"comment-end-can-be-escaped">);
-        if (!nilp(esc) && !(esc == Qunbound)) { pos += 2; continue; }
-      }
-      if ((s.flags & F3) && pos + 1 < end) {
-        Syn t = syn(pos + 1);
-        if ((t.flags & F4) && style_of(t.flags) == style) {
-          if (!nested || --depth == 0) return pos + 2;
-          pos += 2;
-          continue;
-        }
-      }
-      if (nested) {
-        int st;
-        bool n2;
-        int len = comment_start_at(pos, end, &st, &n2);
-        if (len && st == style) { ++depth; pos += len; continue; }
-      }
-      (void)c;
-      ++pos;
-    }
-    return -1;
+  [[noreturn]] void xsignal_scan(const char* msg, int64_t a, int64_t b2) const {
+    xsignal3(Q<"scan-error">, make_string_auto(msg), make_fixnum(a), make_fixnum(b2));
   }
 
-  [[noreturn]] void scan_error(const char* msg, int64_t a, int64_t e) const {
-    xsignal3(Q<"scan-error">, make_string_auto(msg), make_fixnum(a), make_fixnum(e));
-  }
-
-  // Skip a string starting at POS (the opening delimiter). Returns position after.
-  int64_t skip_string(int64_t pos, int64_t end, int64_t start_for_err) const {
-    Syn open = syn(pos);
-    int64_t term = ch(pos);
-    bool fence = open.cls == S_STRING_FENCE;
-    ++pos;
-    while (pos < end) {
-      Syn s = syn(pos);
-      if (fence ? s.cls == S_STRING_FENCE : (ch(pos) == term && s.cls == S_STRING)) return pos + 1;
-      if (s.cls == S_ESCAPE || s.cls == S_CHARQUOTE) ++pos;
-      ++pos;
-    }
-    scan_error("Unbalanced parentheses", start_for_err, end);
-  }
-
-  // Backward: POS is just after the closing delimiter.
-  int64_t skip_string_back(int64_t pos, int64_t start, int64_t from_for_err) const {
-    Syn close = syn(pos - 1);
-    int64_t term = ch(pos - 1);
-    bool fence = close.cls == S_STRING_FENCE;
-    pos -= 1;
-    while (pos > start) {
-      Syn s = syn(pos - 1);
-      bool quoted = pos - 1 > start && char_quoted(pos - 1, start);
-      if (!quoted && (fence ? s.cls == S_STRING_FENCE : (ch(pos - 1) == term && s.cls == S_STRING))) return pos - 1;
+  // syntax.c char_quoted: is the char at POS quoted by escapes before it?
+  bool char_quoted(int64_t pos) const {
+    bool quoted = false;
+    while (pos > BEGV()) {
       --pos;
+      int code = SYN(pos);
+      if (!(code == Scharquote || code == Sescape)) break;
+      quoted = !quoted;
     }
-    scan_error("Unbalanced parentheses", start, from_for_err);
+    return quoted;
   }
 
-  bool char_quoted(int64_t pos, int64_t start) const {
-    bool q = false;
-    while (pos > start) {
-      Syn s = syn(pos - 1);
-      if (s.cls != S_ESCAPE && s.cls != S_CHARQUOTE) break;
-      q = !q;
-      --pos;
-    }
-    return q;
-  }
+  bool prev_char_comend_first(int64_t pos) const { return COMEND_FIRST(SWF(pos - 1)); }
 
-  // Skip whitespace and (if ignoring) comments forward. Returns new pos.
-  int64_t skip_ws_comments(int64_t pos, int64_t end) const {
-    while (pos < end) {
-      Syn s = syn(pos);
-      if (s.cls == S_WS || (s.cls == S_ENDCOMMENT && ignore_comments)) { ++pos; continue; }
-      if (ignore_comments) {
-        int st;
-        bool nested;
-        int len = comment_start_at(pos, end, &st, &nested);
-        if (len) {
-          int64_t e = forw_comment(pos + len, end, st, nested, 1);
-          if (e < 0) return end;
-          pos = e;
-          continue;
-        }
-      }
-      break;
-    }
-    return pos;
-  }
+  // ------------------------------------------------------------ back_comment
+  bool back_comment(int64_t from, int64_t stop, bool comnested, int comstyle, int64_t* charpos_ptr);
 
-  // scan_lists: COUNT sexps (or lists if sexpflag false) from FROM, at DEPTH.
-  int64_t scan_lists(int64_t from, int64_t count, int64_t depth, bool sexpflag) {
-    int64_t min_depth = std::min<int64_t>(depth, 0);
-    int64_t start = b->begv, end = b->zv;
-    int64_t from0 = from;
-    int64_t last_good = from;
-    while (count > 0) {
-      bool done_one = false;
-      while (from < end) {
-        if (depth == min_depth) last_good = from;
-        Syn s = syn(from);
-        int64_t here = from;
-        if (ignore_comments) {
-          int st;
-          bool nested;
-          int len = comment_start_at(from, end, &st, &nested);
-          if (len) {
-            int64_t e = forw_comment(from + len, end, st, nested, 1);
-            if (e < 0) { if (depth == 0) goto done; scan_error("Unbalanced parentheses", here, end); }
-            from = e;
-            continue;
-          }
-        }
-        if (s.flags & FP && sexpflag) { ++from; continue; }
-        switch (s.cls) {
-          case S_ESCAPE:
-          case S_CHARQUOTE:
-            if (from + 1 >= end) scan_error("Containing expression ends prematurely", from, from);
-            from += 2;
-            [[fallthrough]];
-          case S_WORD:
-          case S_SYMBOL:
-            if (s.cls == S_WORD || s.cls == S_SYMBOL) ++from;
-            if (depth || !sexpflag) break;
-            // Continue over the rest of the symbol.
-            while (from < end) {
-              Syn t = syn(from);
-              if (t.cls == S_ESCAPE || t.cls == S_CHARQUOTE) {
-                if (from + 1 >= end) scan_error("Containing expression ends prematurely", from, from);
-                from += 2;
-                continue;
-              }
-              if (t.cls != S_WORD && t.cls != S_SYMBOL && t.cls != S_QUOTE) break;
-              ++from;
-            }
-            done_one = true;
-            break;
-          case S_COMMENT_FENCE:
-          case S_COMMENT:
-            if (!ignore_comments) { ++from; break; }
-            ++from;
-            break;
-          case S_MATH:
-            ++from;
-            if (!sexpflag) break;
-            if (from < end && ch(from) == ch(here)) ++from;
-            break;
-          case S_OPEN:
-            ++from;
-            if (++depth == 0) done_one = true;   // closed back to the starting level
-            break;
-          case S_CLOSE:
-            ++from;
-            if (--depth == 0) { done_one = true; break; }
-            if (depth < min_depth)
-              xsignal3(Q<"scan-error">, make_string_auto("Containing expression ends prematurely"),
-                       make_fixnum(here), make_fixnum(from));
-            break;
-          case S_STRING:
-          case S_STRING_FENCE:
-            from = skip_string(from, end, last_good);
-            if (!depth && sexpflag) done_one = true;
-            break;
-          default:
-            ++from;
-            break;
-        }
-        if (done_one) break;
-      }
-      if (!done_one) {
-        if (depth) scan_error("Unbalanced parentheses", last_good, end);
-        return -1;
-      }
-      --count;
-    }
-    while (count < 0) {
-      bool done_one = false;
-      while (from > start) {
-        int64_t p = from - 1;
-        Syn s = syn(p);
-        bool quoted = char_quoted(p, start);
-        if (quoted) {
-          from = p - 1;
-          // An escaped char is part of a symbol: continue over the symbol.
-          if (!depth && sexpflag) {
-            while (from > start) {
-              Syn t = syn(from - 1);
-              bool q = char_quoted(from - 1, start);
-              if (!q && t.cls != S_WORD && t.cls != S_SYMBOL && t.cls != S_QUOTE) break;
-              from -= q ? 2 : 1;
-            }
-            done_one = true;
-          }
-          if (done_one) break;
-          continue;
-        }
-        if (ignore_comments) {
-          // Comment end: skip back over the whole comment.
-          if (s.cls == S_ENDCOMMENT || ((s.flags & F4) && p > start && (syn(p - 1).flags & F3))) {
-            int64_t cstart = back_comment(p + 1);
-            if (cstart > 0) { from = cstart; continue; }
-          }
-        }
-        switch (s.cls) {
-          case S_WORD:
-          case S_SYMBOL:
-          case S_ESCAPE:
-          case S_CHARQUOTE:
-            from = p;
-            if (depth || !sexpflag) break;
-            while (from > start) {
-              Syn t = syn(from - 1);
-              bool q = char_quoted(from - 1, start);
-              if (q) { from -= 2; continue; }
-              if (t.cls != S_WORD && t.cls != S_SYMBOL && t.cls != S_QUOTE) break;
-              --from;
-            }
-            done_one = true;
-            break;
-          case S_MATH:
-            from = p;
-            if (!sexpflag) break;
-            if (from > start && ch(from - 1) == ch(p)) --from;
-            break;
-          case S_CLOSE:
-            from = p;
-            if (++depth == 0) done_one = true;
-            break;
-          case S_OPEN:
-            from = p;
-            if (--depth == 0) { done_one = true; break; }
-            if (depth < min_depth)
-              xsignal3(Q<"scan-error">, make_string_auto("Containing expression ends prematurely"),
-                       make_fixnum(p), make_fixnum(p + 1));
-            break;
-          case S_STRING:
-          case S_STRING_FENCE:
-            from = skip_string_back(from, start, from0);
-            if (!depth && sexpflag) done_one = true;
-            break;
-          default:
-            from = p;
-            break;
-        }
-        if (done_one) break;
-      }
-      if (!done_one) {
-        if (depth) scan_error("Unbalanced parentheses", start, from0);
-        return -1;
-      }
-      ++count;
-    }
-  done:
-    return from;
-  }
+  // ------------------------------------------------------------ forw_comment
+  bool forw_comment(int64_t from, int64_t stop, int64_t nesting, int style, int prev_syntax, int64_t* charpos_ptr,
+                    int64_t* incomment_ptr, int* last_syntax_ptr);
 
-  // Find the start of a comment ending just before END. Returns -1 if none.
-  // Like Emacs's back_comment, done by parsing forward from a safe position.
-  int64_t back_comment(int64_t end) const {
-    int64_t start = b->begv;
-    // Parse forward from the beginning of the line block until END.
-    int64_t pos = start, cstart = -1;
-    while (pos < end) {
-      Syn s = syn(pos);
-      if (s.cls == S_STRING || s.cls == S_STRING_FENCE) {
-        int64_t e;
-        try { e = skip_string(pos, end, pos); } catch (LispSignal&) { return -1; }
-        pos = e;
-        continue;
-      }
-      if (s.cls == S_ESCAPE || s.cls == S_CHARQUOTE) { pos += 2; continue; }
-      int st;
-      bool nested;
-      int len = comment_start_at(pos, end, &st, &nested);
-      if (len) {
-        int64_t e = forw_comment(pos + len, end + 1 <= b->zv ? end : end, st, nested, 1);
-        if (e == end) cstart = pos;
-        if (e < 0 || e > end) return -1;
-        pos = e;
-        continue;
-      }
-      ++pos;
-    }
-    return cstart;
-  }
+  Value scan_lists(int64_t from0, int64_t count, int64_t depth, bool sexpflag);
 };
 
-// ------------------------------------------------------------ parse-partial-sexp
-struct ParseState {
+// find_defun_start with open-paren-in-column-0-is-defun-start nil (the
+// default since Emacs 27 for syntax-ppss): the beginning of the
+// accessible region is the safe place.
+static int64_t find_defun_start(Ctx& c, int64_t pos) {
+  Value v = find_symbol_value(Q<"open-paren-in-column-0-is-defun-start">);
+  if (nilp(v) || v == Qunbound) return c.BEGV();
+  // Back up to an open paren in column 0.
+  int64_t p = pos;
+  while (p > c.BEGV()) {
+    // Go to the start of the previous line.
+    --p;
+    while (p > c.BEGV() && c.FETCH(p - 1) != '\n') --p;
+    if (p < pos && c.SYN(p) == Sopen) return p;
+  }
+  return c.BEGV();
+}
+
+struct lisp_parse_state {
   int64_t depth = 0;
-  Value innermost = Qnil;     // start of innermost containing list
-  int64_t last_sexp = -1;
-  Value in_string = Qnil;     // char, t (fence), or nil
-  Value in_comment = Qnil;    // nil, t, or nesting depth
+  int instring = -1;
+  int64_t incomment = 0;
+  int comstyle = 0;
   bool quoted = false;
-  int64_t min_depth = 0;
-  Value comment_style = Qnil; // nil (a), 1 (b), 2 (c), syntax-table (generic)
-  int64_t string_comment_start = -1;
-  std::vector<int64_t> open_parens;
-  int64_t two_char = -1;
-  int64_t stop = 0;           // where parsing stopped (becomes point)
+  int64_t mindepth = 0;
+  int64_t thislevelstart = -1;
+  int64_t prevlevelstart = -1;
+  int64_t location = 0;
+  int64_t comstr_start = -1;
+  Value levelstarts = Qnil;
+  int prev_syntax = Smax;
 };
 
-static Value state_to_lisp(const ParseState& s) {
-  Value opens = Qnil;
-  for (auto it = s.open_parens.rbegin(); it != s.open_parens.rend(); ++it) opens = cons(make_fixnum(*it), opens);
-  return list({make_fixnum(s.depth), s.open_parens.empty() ? Qnil : make_fixnum(s.open_parens.back()),
-               s.last_sexp < 0 ? Qnil : make_fixnum(s.last_sexp), s.in_string, s.in_comment, boolv(s.quoted),
-               make_fixnum(s.min_depth), s.comment_style,
-               s.string_comment_start < 0 ? Qnil : make_fixnum(s.string_comment_start), opens,
-               s.two_char < 0 ? Qnil : make_fixnum(s.two_char)});
+static void scan_sexps_forward(Ctx& c, lisp_parse_state* state, int64_t from, int64_t end, int64_t targetdepth,
+                               bool stopbefore, int commentstop);
+
+bool Ctx::back_comment(int64_t from, int64_t stop, bool comnested, int comstyle, int64_t* charpos_ptr) {
+  // Look back, counting the parity of string-quotes, and recording the
+  // comment-starters seen. When we reach a safe place, assume that's not
+  // in a string; then step the main scan to the earliest comment-starter
+  // seen an even number of string quotes away from the safe place.
+  int string_style = -1;      // Presumed outside of any string.
+  bool string_lossage = false;
+  // Not a real lossage: indicates that we have passed a matching comment
+  // starter plus a non-matching comment-ender, meaning that any matching
+  // comment-starter we might see later could be a false positive.
+  bool comment_lossage = false;
+  int64_t comment_end = from;
+  int64_t comstart_pos = 0;
+  int64_t defun_start = 0;
+  int64_t nesting = 1;   // Current comment nesting.
+  int c2;
+  int syntax = 0;
+
+  // At beginning of range to scan, we're outside of strings; that
+  // determines quote parity to the comment-end.
+  while (from != stop) {
+    int c1, code, prev_syntax;
+    bool com2start, com2end, comstart;
+
+    // Move back and examine a character.
+    --from;
+    prev_syntax = syntax;
+    c2 = FETCH(from);
+    syntax = SWF(from);
+    code = syntax & 0xff;
+
+    // Check for 2-char comment markers.
+    com2start = (COMSTART_FIRST(syntax) && COMSTART_SECOND(prev_syntax) &&
+                 comstyle == COMMENT_STYLE(prev_syntax, syntax) &&
+                 (COMMENT_NESTED(prev_syntax) || COMMENT_NESTED(syntax)) == comnested);
+    com2end = (COMEND_FIRST(syntax) && COMEND_SECOND(prev_syntax));
+    comstart = (com2start || code == Scomment);
+
+    // Nasty cases with overlapping 2-char comment markers:
+    // - snmp-mode: -- c -- foo -- c --
+    //              --- c --
+    //              ------ c --
+    // - c-mode:    *||*
+    //              |* *|* *|
+    //              |*| |* |*|
+    //              ///   */
+
+    // If a 2-char comment sequence partly overlaps with another, we don't
+    // try to be clever. E.g. |*| in C, or }% in modes that have %..\n and
+    // %{..}%.
+    if (from > stop && (com2end || comstart)) {
+      int64_t next = from - 1;
+      int next_c = FETCH(next);
+      int next_syntax = SWF(next);
+      if (((comstart || comnested) && COMEND_SECOND(syntax) && COMEND_FIRST(next_syntax)) ||
+          ((com2end || comnested) && COMSTART_SECOND(syntax) &&
+           comstyle == COMMENT_STYLE(syntax, prev_syntax) && COMSTART_FIRST(next_syntax)))
+        goto lossage;
+      (void)next_c;
+    }
+
+    if (com2start && comstart_pos == 0)
+      // We're looking at a comment starter. But it might be a comment
+      // ender as well (see snmp-mode). The first time we see one, we
+      // need to consider it as a comment starter, and the subsequent
+      // times as a comment ender.
+      com2end = false;
+
+    // Turn a 2-char comment sequences into the appropriate syntax.
+    if (com2end) code = Sendcomment;
+    else if (com2start) code = Scomment;
+    // Ignore comment starters of a different style.
+    else if (code == Scomment && (comstyle != COMMENT_STYLE(syntax, 0) || COMMENT_NESTED(syntax) != comnested))
+      continue;
+
+    // Ignore escaped characters, except comment-enders which cannot be
+    // escaped.
+    if ((comment_end_can_be_escaped || code != Sendcomment) && char_quoted(from)) continue;
+
+    switch (code) {
+      case Sstring_fence:
+      case Scomment_fence:
+        c2 = (code == Sstring_fence ? ST_STRING_STYLE : ST_COMMENT_STYLE);
+        [[fallthrough]];
+      case Sstring:
+        // Track parity of quotes.
+        if (string_style == -1)
+          // Entering a string.
+          string_style = c2;
+        else if (string_style == c2)
+          // Leaving the string.
+          string_style = -1;
+        else
+          // If we have two kinds of string delimiters. There's no way to
+          // grok this scanning backwards.
+          string_lossage = true;
+        break;
+
+      case Scomment:
+        // We've already checked that it is the relevant comstyle.
+        if (string_style != -1 || comment_lossage || string_lossage)
+          // There are odd string quotes involved, so let's be careful.
+          // Test case in Pascal: " { " a { " } */
+          goto lossage;
+
+        if (!comnested) {
+          // Record best comment-starter so far.
+          comstart_pos = from;
+        } else if (--nesting <= 0)
+          // nested comments have to be balanced, so we don't need to keep
+          // looking for earlier ones. We use here the same (slightly
+          // incorrect) reasoning as below: since it is followed by
+          // uniform paired string quotes, this comment-start has to be
+          // outside of strings, else the comment-end itself would be
+          // inside a string.
+          goto done;
+        break;
+
+      case Sendcomment:
+        if (COMMENT_STYLE(syntax, 0) == comstyle &&
+            ((com2end && COMMENT_NESTED(prev_syntax)) || COMMENT_NESTED(syntax)) == comnested) {
+          // This is the same style of comment ender as ours.
+          if (comnested)
+            nesting++;
+          else
+            // Anything before that can't count because it would match
+            // this comment-ender rather than ours.
+            from = stop;   // Break out of the loop.
+        } else if (comstart_pos != 0 || c2 != '\n')
+          // We're mixing comment styles here, so we'd better be careful.
+          // The (comstart_pos != 0 || c != '\n') check is not quite
+          // correct (we should just always set comment_lossage), but
+          // removing it would imply that any multiline comment in C would
+          // go through lossage, which seems overkill. But note that this
+          // does mean that we can't handle mixed comment styles in
+          // all cases.
+          comment_lossage = true;
+        break;
+
+      case Sopen:
+        // Assume a defun-start point is outside of strings.
+        {
+          Value v = find_symbol_value(Q<"open-paren-in-column-0-is-defun-start">);
+          if (!nilp(v) && !(v == Qunbound) && (from == stop || FETCH(from - 1) == '\n')) goto done;
+        }
+        break;
+
+      default:
+        break;
+    }
+    (void)c1;
+  }
+
+  if (comstart_pos == 0) {
+    from = comment_end;
+  }
+  // If comstart_pos is set and we get here (ie. didn't jump to `lossage'
+  // or `done'), then we've found the beginning of the non-nested comment.
+  else
+    from = comstart_pos;
+  goto done;
+
+lossage: {
+  // We had two kinds of string delimiters mixed up together. Decode this
+  // going forwards. Scan fwd from a known safe place (beginning-of-defun)
+  // to the one in question; this records where we last passed a comment
+  // starter.
+  lisp_parse_state state;
+  bool adjusted = true;
+  // If we did not already find the defun start, find it now.
+  if (defun_start == 0) defun_start = find_defun_start(*this, comment_end);
+  do {
+    state = lisp_parse_state{};
+    scan_sexps_forward(*this, &state, defun_start, comment_end, INT64_MIN, false, 0);
+    defun_start = comment_end;
+    if (!adjusted) {
+      adjusted = true;
+      find_defun_start(*this, comment_end);
+    }
+    if (state.incomment == (comnested ? 1 : -1) && state.comstyle == comstyle)
+      from = state.comstr_start;
+    else {
+      from = comment_end;
+      if (state.incomment)
+        // If comment_end is inside some other comment, maybe ours is
+        // nested, so we need to try again from within the surrounding
+        // comment.
+        {
+          // FIXME: We should advance by one or two chars.
+          defun_start = state.comstr_start + 2;
+        }
+    }
+  } while (defun_start < comment_end);
 }
 
-static ParseState state_from_lisp(Value v) {
-  ParseState s;
-  if (!consp(v)) return s;
-  s.depth = fixnump(car(v)) ? xfixnum(car(v)) : 0;
-  Value l = nthcdr_value(make_fixnum(2), v);
-  s.last_sexp = fixnump(car(l)) ? xfixnum(car(l)) : -1;
-  s.in_string = car(cdr(l));
-  s.in_comment = car(cdr(cdr(l)));
-  s.quoted = !nilp(car(cdr(cdr(cdr(l)))));
-  s.comment_style = nth_value(make_fixnum(7), v);
-  Value scs = nth_value(make_fixnum(8), v);
-  s.string_comment_start = fixnump(scs) ? xfixnum(scs) : -1;
-  for (Value o = nth_value(make_fixnum(9), v); consp(o); o = XCDR(o))
-    if (fixnump(XCAR(o))) s.open_parens.push_back(xfixnum(XCAR(o)));
-  s.min_depth = s.depth;
-  return s;
+done:
+  *charpos_ptr = from;
+  return from != comment_end;
 }
 
-static ParseState parse_partial(Scanner& sc, int64_t from, int64_t end, int64_t targetdepth, bool stopbefore,
-                                Value oldstate, Value commentstop) {
-  ParseState st = state_from_lisp(oldstate);
-  st.min_depth = st.depth;
-  int64_t pos = from;
-  auto stop_target = [&]() { return targetdepth != INT64_MIN && st.depth == targetdepth; };
-  auto finish_comment = [&](int style, bool nested, int64_t cs_start) -> bool {
-    int64_t e = sc.forw_comment(pos, end, style, nested, 1);
-    if (e < 0) {
-      st.in_comment = nested ? make_fixnum(1) : Qt;
-      st.comment_style = style == 3 ? Q<"syntax-table"> : style == 0 ? Qnil : make_fixnum(style);
-      st.string_comment_start = cs_start;
-      pos = end;
+bool Ctx::forw_comment(int64_t from, int64_t stop, int64_t nesting, int style, int prev_syntax, int64_t* charpos_ptr,
+                       int64_t* incomment_ptr, int* last_syntax_ptr) {
+  int c, c1;
+  int code;
+  int syntax, other_syntax;
+
+  if (nesting <= 0) nesting = -1;
+
+  // Enter the loop in the middle so that we find a 2-char comment ender
+  // if we start in the middle of it.
+  syntax = prev_syntax;
+  code = syntax & 0xff;
+  if (syntax != 0 && from < stop) goto forw_incomment;
+
+  while (true) {
+    if (from == stop) {
+      *incomment_ptr = nesting;
+      *charpos_ptr = from;
+      *last_syntax_ptr = (code == Sescape || code == Scharquote || COMEND_FIRST(syntax) ||
+                          (nesting > 0 && COMSTART_FIRST(syntax)))
+                             ? syntax
+                             : Smax;
       return false;
     }
-    pos = e;
-    st.in_comment = Qnil;
-    st.comment_style = Qnil;
-    st.string_comment_start = -1;
-    return true;
-  };
-  // Resume inside a string/comment from OLDSTATE.
-  if (!nilp(st.in_comment)) {
-    int style = nilp(st.comment_style) ? 0 : st.comment_style == Q<"syntax-table"> ? 3 : int(xfixnum(st.comment_style));
-    if (!finish_comment(style, fixnump(st.in_comment), st.string_comment_start)) { st.stop = pos; return st; }
-  } else if (!nilp(st.in_string)) {
-    while (pos < end) {
-      Syn s = sc.syn(pos);
-      if (st.in_string == Qt ? s.cls == S_STRING_FENCE : (s.cls == S_STRING && fixnump(st.in_string) && sc.ch(pos) == xfixnum(st.in_string))) {
-        ++pos;
-        st.in_string = Qnil;
-        st.string_comment_start = -1;
-        break;
-      }
-      if (s.cls == S_ESCAPE || s.cls == S_CHARQUOTE) ++pos;
-      ++pos;
-    }
-    if (!nilp(st.in_string)) { st.stop = pos; return st; }
-  }
-  while (pos < end) {
-    Syn s = sc.syn(pos);
-    int64_t here = pos;
-    // Comment start.
-    {
-      int style;
-      bool nested;
-      int len = sc.comment_start_at(pos, end, &style, &nested);
-      if (len) {
-        if (!nilp(commentstop)) { if (commentstop == Q<"syntax-table"> || true) {} }
-        pos += len;
-        if (!nilp(commentstop)) {
-          st.in_comment = nested ? make_fixnum(1) : Qt;
-          st.comment_style = style == 3 ? Q<"syntax-table"> : style == 0 ? Qnil : make_fixnum(style);
-          st.string_comment_start = here;
-          { st.stop = pos; return st; }
-        }
-        if (!finish_comment(style, nested, here)) { st.stop = pos; return st; }
-        continue;
-      }
-    }
-    if (stopbefore && (s.cls == S_WORD || s.cls == S_SYMBOL || s.cls == S_OPEN || s.cls == S_STRING ||
-                       s.cls == S_STRING_FENCE || s.cls == S_QUOTE || (s.flags & FP)))
+    c = FETCH(from);
+    prev_syntax = syntax;
+    syntax = SWF(from);
+    code = syntax & 0xff;
+    if (code == Sendcomment && COMMENT_STYLE(syntax, 0) == style &&
+        (COMMENT_NESTED(syntax) ? nesting > 0 && --nesting == 0 : nesting < 0) &&
+        !(comment_end_can_be_escaped && ((prev_syntax & 0xff) == Sescape || (prev_syntax & 0xff) == Scharquote)))
+      // We have encountered a comment end of the same style as the
+      // comment sequence which began this comment section.
       break;
-    switch (s.cls) {
-      case S_ESCAPE:
-      case S_CHARQUOTE:
-        st.last_sexp = here;
-        if (pos + 1 >= end) { st.quoted = true; pos = end; { st.stop = pos; return st; } }
-        pos += 2;
-        goto symbol_tail;
-      case S_WORD:
-      case S_SYMBOL:
-        st.last_sexp = here;
-        ++pos;
-      symbol_tail:
-        while (pos < end) {
-          Syn t = sc.syn(pos);
-          if (t.cls == S_ESCAPE || t.cls == S_CHARQUOTE) {
-            if (pos + 1 >= end) { st.quoted = true; pos = end; { st.stop = pos; return st; } }
-            pos += 2;
-            continue;
-          }
-          if (t.cls != S_WORD && t.cls != S_SYMBOL && t.cls != S_QUOTE) break;
-          ++pos;
-        }
+    if (code == Scomment_fence && style == ST_COMMENT_STYLE)
+      // We have encountered a comment end of the same style as the
+      // comment sequence which began this comment section.
+      break;
+    if (nesting > 0 && code == Scomment && COMMENT_NESTED(syntax) && COMMENT_STYLE(syntax, 0) == style)
+      // We have encountered a nested comment of the same style as the
+      // comment sequence which began this comment section.
+      nesting++;
+    if (comment_end_can_be_escaped && (code == Sescape || code == Scharquote)) {
+      ++from;
+      if (from == stop) continue;   // Failure
+      c = FETCH(from);
+      prev_syntax = syntax;
+      syntax = Smax;
+      code = syntax;
+    }
+    ++from;
+
+  forw_incomment:
+    if (from < stop && COMEND_FIRST(syntax) && (c1 = FETCH(from), other_syntax = SWF(from), COMEND_SECOND(other_syntax)) &&
+        COMMENT_STYLE(syntax, other_syntax) == style &&
+        ((COMMENT_NESTED(syntax) || COMMENT_NESTED(other_syntax)) ? nesting > 0 : nesting < 0)) {
+      syntax = Smax;   // So that "|#" (lisp) can not return the syntax of "#" that is part of "|#".
+      if (--nesting <= 0)
+        // We have encountered a comment end of the same style as the
+        // comment sequence which began this comment section.
         break;
-      case S_OPEN:
-        st.open_parens.push_back(here);
-        ++st.depth;
-        st.last_sexp = -1;
-        ++pos;
-        if (stop_target()) { st.stop = pos; return st; }
-        break;
-      case S_CLOSE:
-        --st.depth;
-        if (st.depth < st.min_depth) st.min_depth = st.depth;
-        st.last_sexp = st.open_parens.empty() ? -1 : st.open_parens.back();
-        if (!st.open_parens.empty()) st.open_parens.pop_back();
-        ++pos;
-        if (stop_target()) { st.stop = pos; return st; }
-        break;
-      case S_STRING:
-      case S_STRING_FENCE: {
-        // Element 2 is the last *complete* sexp: a string counts once closed.
-        st.string_comment_start = here;
-        st.in_string = s.cls == S_STRING_FENCE ? Qt : make_fixnum(sc.ch(here));
-        ++pos;
-        bool closed = false;
-        while (pos < end) {
-          Syn t = sc.syn(pos);
-          if (s.cls == S_STRING_FENCE ? t.cls == S_STRING_FENCE : (t.cls == S_STRING && sc.ch(pos) == sc.ch(here))) {
-            ++pos;
-            closed = true;
-            break;
-          }
-          if (t.cls == S_ESCAPE || t.cls == S_CHARQUOTE) {
-            if (pos + 1 >= end) { st.quoted = true; pos = end; break; }
-            ++pos;
-          }
-          ++pos;
-        }
-        if (!closed) { st.stop = pos; return st; }
-        st.last_sexp = here;
-        st.in_string = Qnil;
-        st.string_comment_start = -1;
-        if (!nilp(commentstop) && commentstop == Q<"syntax-table">) { st.stop = pos; return st; }
-        break;
+      else {
+        ++from;
       }
+    }
+    if (nesting > 0 && from < stop && COMSTART_FIRST(syntax) &&
+        (c1 = FETCH(from), other_syntax = SWF(from),
+         COMMENT_STYLE(other_syntax, syntax) == style && COMSTART_SECOND(other_syntax)) &&
+        ((COMMENT_NESTED(syntax) || COMMENT_NESTED(other_syntax)) ? nesting > 0 : nesting < 0)) {
+      syntax = Smax;   // So that "#|#" isn't also a comment ender.
+      ++from;
+      nesting++;
+    }
+    (void)c1;
+  }
+  *charpos_ptr = from;
+  return true;
+}
+
+Value Ctx::scan_lists(int64_t from0, int64_t count, int64_t depth, bool sexpflag) {
+  int64_t stop = count > 0 ? ZV() : BEGV();
+  int c, c1;
+  int stringterm;
+  bool quoted;
+  bool mathexit = false;
+  int code;
+  int64_t min_depth = depth;   // Err out if depth gets less than this.
+  int comstyle = 0;            // Style of comment encountered.
+  bool comnested = false;      // Whether the comment is nestable or not.
+  int64_t temp_pos;
+  int64_t last_good = from0;
+  bool found;
+  int64_t out_charpos;
+  int64_t dummy;
+  int dummy2;
+  bool multibyte_symbol_p = sexpflag && multibyte_syntax_as_symbol;
+
+  if (depth > 0) min_depth = 0;
+
+  int64_t from = std::clamp(from0, BEGV(), ZV());
+
+  while (count > 0) {
+    while (from < stop) {
+      bool comstart_first, prefix;
+      int syntax, other_syntax;
+      c = FETCH(from);
+      syntax = SWF(from);
+      code = syntax_multibyte(from, multibyte_symbol_p);
+      comstart_first = COMSTART_FIRST(syntax);
+      comnested = COMMENT_NESTED(syntax);
+      comstyle = COMMENT_STYLE(syntax, 0);
+      prefix = PREFIX(syntax);
+      if (depth == min_depth) last_good = from;
+      ++from;
+      if (from < stop && comstart_first && (c = FETCH(from), other_syntax = SWF(from), COMSTART_SECOND(other_syntax)) &&
+          !nilp(find_symbol_value(Q<"parse-sexp-ignore-comments">))) {
+        // We have encountered a comment start sequence and we are
+        // ignoring all text inside comments. We must record the comment
+        // style this sequence begins so that later, only a comment end
+        // of the same style actually ends the comment section.
+        code = Scomment;
+        comstyle = COMMENT_STYLE(other_syntax, syntax);
+        comnested |= COMMENT_NESTED(other_syntax);
+        ++from;
+      }
+
+      if (prefix) continue;
+
+      switch (code) {
+        case Sescape:
+        case Scharquote:
+          if (from == stop) goto lose;
+          ++from;
+          // Treat following character as a word constituent.
+          [[fallthrough]];
+        case Sword:
+        case Ssymbol:
+          if (depth || !sexpflag) break;
+          // This word counts as a sexp; return at end of it.
+          while (from < stop) {
+            c = FETCH(from);
+            switch (syntax_multibyte(from, multibyte_symbol_p)) {
+              case Scharquote:
+              case Sescape:
+                ++from;
+                if (from == stop) goto lose;
+                break;
+              case Sword:
+              case Ssymbol:
+              case Squote:
+                break;
+              default:
+                goto done;
+            }
+            ++from;
+          }
+          goto done;
+
+        case Scomment_fence:
+          comstyle = ST_COMMENT_STYLE;
+          [[fallthrough]];
+        case Scomment:
+          if (nilp(find_symbol_value(Q<"parse-sexp-ignore-comments">))) break;
+          found = forw_comment(from, stop, comnested, comstyle, 0, &out_charpos, &dummy, &dummy2);
+          from = out_charpos;
+          if (!found) {
+            if (depth == 0) goto done;
+            goto lose;
+          }
+          ++from;
+          break;
+
+        case Smath:
+          if (!sexpflag) break;
+          if (from != stop && c == FETCH(from)) ++from;
+          if (mathexit) {
+            mathexit = false;
+            goto close1;
+          }
+          mathexit = true;
+          [[fallthrough]];
+        case Sopen:
+          if (!++depth) goto done;
+          mathexit = false;
+          break;
+
+        case Sclose:
+        close1:
+          if (!--depth) goto done;
+          if (depth < min_depth)
+            xsignal_scan("Containing expression ends prematurely", last_good, from);
+          break;
+
+        case Sstring:
+        case Sstring_fence:
+          temp_pos = from - 1;
+          stringterm = FETCH(temp_pos);
+          while (true) {
+            int c_code;
+            if (from >= stop) goto lose;
+            c = FETCH(from);
+            c_code = syntax_multibyte(from, multibyte_symbol_p);
+            if (code == Sstring ? c == stringterm && c_code == Sstring : c_code == Sstring_fence) break;
+            if (c_code == Scharquote || c_code == Sescape) ++from;
+            ++from;
+          }
+          ++from;
+          if (!depth && sexpflag) goto done;
+          break;
+        default:
+          // Ignore whitespace, punctuation, quote, endcomment.
+          break;
+      }
+    }
+
+    // Reached end of buffer. Error if within object, return nil if
+    // between.
+    if (depth) goto lose;
+    return Qnil;
+
+  // End of object reached.
+  done:
+    count--;
+  }
+
+  while (count < 0) {
+    while (from > stop) {
+      int syntax;
+      --from;
+      c = FETCH(from);
+      syntax = SWF(from);
+      code = syntax_multibyte(from, multibyte_symbol_p);
+      if (depth == min_depth) last_good = from;
+      comstyle = 0;
+      comnested = COMMENT_NESTED(syntax);
+      if (code == Sendcomment) comstyle = COMMENT_STYLE(syntax, 0);
+      if (from > stop && COMEND_SECOND(syntax) && prev_char_comend_first(from) &&
+          !nilp(find_symbol_value(Q<"parse-sexp-ignore-comments">))) {
+        // We must record the comment style encountered so that later, we
+        // can match only the proper comment begin sequence of the same
+        // style.
+        int other_syntax;
+        --from;
+        other_syntax = SWF(from);
+        code = Sendcomment;
+        comstyle = COMMENT_STYLE(other_syntax, syntax);
+        comnested |= COMMENT_NESTED(other_syntax);
+      }
+
+      // Quoting turns anything except a comment-ender into a word
+      // character. Note that this cannot be true if we decremented FROM
+      // in the if-statement above.
+      if (code != Sendcomment && char_quoted(from)) {
+        --from;
+        code = Sword;
+      } else if (PREFIX(syntax))
+        continue;
+
+      switch (code) {
+        case Sword:
+        case Ssymbol:
+        case Sescape:
+        case Scharquote:
+          if (depth || !sexpflag) break;
+          // This word counts as a sexp; count object finished after
+          // passing it.
+          while (from > stop) {
+            temp_pos = from - 1;
+            // Don't allow comment-end to be quoted.
+            if (syntax_multibyte(temp_pos, multibyte_symbol_p) == Sendcomment) goto done2;
+            quoted = char_quoted(temp_pos);
+            if (quoted) {
+              --from;
+              --temp_pos;
+            }
+            c1 = FETCH(temp_pos);
+            if (!quoted) switch (syntax_multibyte(temp_pos, multibyte_symbol_p)) {
+                case Sword:
+                case Ssymbol:
+                case Squote:
+                  break;
+                default:
+                  goto done2;
+              }
+            --from;
+          }
+          goto done2;
+
+        case Smath:
+          if (!sexpflag) break;
+          if (from > stop) {
+            temp_pos = from - 1;
+            if (FETCH(temp_pos) == c) from = temp_pos;
+          }
+          if (mathexit) {
+            mathexit = false;
+            goto open2;
+          }
+          mathexit = true;
+          [[fallthrough]];
+        case Sclose:
+          if (!++depth) goto done2;
+          break;
+
+        case Sopen:
+        open2:
+          if (!--depth) goto done2;
+          if (depth < min_depth)
+            xsignal_scan("Containing expression ends prematurely", last_good, from);
+          break;
+
+        case Sendcomment:
+          if (nilp(find_symbol_value(Q<"parse-sexp-ignore-comments">))) break;
+          found = back_comment(from, stop, comnested, comstyle, &out_charpos);
+          // FIXME: if !found, it really wasn't a comment-end. For
+          // single-char Sendcomment, we can't do much about it apart from
+          // skipping the char. For 2-char endcomments, we could try again,
+          // taking both chars as separate entities, but it's a lot of
+          // trouble. We could also always just skip the entire comment-end.
+          if (found) from = out_charpos;
+          break;
+
+        case Scomment_fence:
+        case Sstring_fence:
+          while (true) {
+            if (from == stop) goto lose;
+            --from;
+            if (!char_quoted(from)) {
+              c = FETCH(from);
+              if (syntax_multibyte(from, multibyte_symbol_p) == code) break;
+            }
+          }
+          if (code == Sstring_fence && !depth && sexpflag) goto done2;
+          break;
+
+        case Sstring:
+          stringterm = FETCH(from);
+          while (true) {
+            if (from == stop) goto lose;
+            --from;
+            if (!char_quoted(from)) {
+              c = FETCH(from);
+              if (c == stringterm && (syntax_multibyte(from, multibyte_symbol_p) == Sstring)) break;
+            }
+          }
+          if (!depth && sexpflag) goto done2;
+          break;
+        default:
+          // Ignore whitespace, punctuation, quote, endcomment.
+          break;
+      }
+    }
+
+    // Reached start of buffer. Error if within object, return nil if
+    // between.
+    if (depth) goto lose;
+    return Qnil;
+
+  done2:
+    count++;
+  }
+
+  return make_fixnum(from);
+
+lose:
+  xsignal_scan("Unbalanced parentheses", last_good, from);
+}
+
+// syntax.c in_2char_comment_start: does the char at PREV_FROM (with syntax
+// PREV_FROM_SYNTAX) and the one at FROM start a 2-char comment?
+static bool in_2char_comment_start(Ctx& c, lisp_parse_state* state, int prev_from_syntax, int64_t prev_from,
+                                   int64_t from) {
+  int c1, syntax;
+  if (COMSTART_FIRST(prev_from_syntax) && (c1 = c.FETCH(from), syntax = c.SWF(from), COMSTART_SECOND(syntax))) {
+    // Record the comment style we have entered so that only the
+    // comment-end sequence of the same style actually terminates the
+    // comment section.
+    state->comstyle = COMMENT_STYLE(syntax, prev_from_syntax);
+    bool comnested = COMMENT_NESTED(prev_from_syntax) || COMMENT_NESTED(syntax);
+    state->incomment = comnested ? 1 : -1;
+    state->comstr_start = prev_from;
+    (void)c1;
+    return true;
+  }
+  return false;
+}
+
+static void scan_sexps_forward(Ctx& c, lisp_parse_state* state, int64_t from, int64_t end, int64_t targetdepth,
+                               bool stopbefore, int commentstop) {
+  int code;
+  struct level {
+    int64_t last, prev;
+  };
+  level levelstart[100];
+  level* curlevel = levelstart;
+  level* endlevel = levelstart + 100;
+  int64_t depth;        // Paren depth of current scanning location.
+  int64_t mindepth;     // Lowest DEPTH value seen.
+  bool start_quoted;    // True means starting after a char quote.
+  Value tem;
+  int64_t prev_from;    // Keep one character before FROM.
+  int prev_from_syntax, prev_prev_from_syntax;
+  bool boundary_stop = commentstop == -1;
+  bool nofence;
+  bool found;
+  int64_t out_charpos;
+
+  prev_from = from;
+  if (from != c.BEGV()) --prev_from;
+
+  // Use this instead of `from++'.
+  auto INC_FROM = [&] {
+    prev_from = from;
+    prev_prev_from_syntax = prev_from_syntax;
+    prev_from_syntax = c.SWF(prev_from);
+    ++from;
+  };
+
+  depth = state->depth;
+  start_quoted = state->quoted;
+  prev_prev_from_syntax = Smax;
+  prev_from_syntax = state->prev_syntax;
+
+  tem = state->levelstarts;
+  while (!nilp(tem)) {   // >= second enclosing sexps.
+    Value temhd = car(tem);
+    if (fixnump(temhd)) curlevel->last = xfixnum(temhd);
+    if (++curlevel == endlevel) curlevel--;   // error ("Nesting too deep for parser");
+    curlevel->prev = -1;
+    curlevel->last = -1;
+    tem = cdr(tem);
+  }
+  curlevel->prev = -1;
+  curlevel->last = -1;
+
+  state->quoted = false;
+  mindepth = depth;
+
+  // Enter the loop at a place appropriate for initial state.
+  if (state->incomment) goto startincomment;
+  if (state->instring >= 0) {
+    nofence = state->instring != ST_STRING_STYLE;
+    if (start_quoted) goto startquotedinstring;
+    goto startinstring;
+  } else if (start_quoted)
+    goto startquoted;
+  else if (from < end && in_2char_comment_start(c, state, prev_from_syntax, prev_from, from)) {
+    INC_FROM();
+    prev_from_syntax = Smax;   // the syntax has already been "used up".
+    goto atcomment;
+  }
+
+  while (from < end) {
+    INC_FROM();
+
+    if (from < end && in_2char_comment_start(c, state, prev_from_syntax, prev_from, from)) {
+      INC_FROM();
+      prev_from_syntax = Smax;   // the syntax has already been "used up".
+      goto atcomment;
+    }
+
+    if (PREFIX(prev_from_syntax)) continue;
+    code = prev_from_syntax & 0xff;
+    switch (code) {
+      case Sescape:
+      case Scharquote:
+        if (stopbefore) goto stop;   // this arg means stop at sexp start
+        curlevel->last = prev_from;
+      startquoted:
+        if (from == end) goto endquoted;
+        INC_FROM();
+        goto symstarted;
+        // treat following character as a word constituent
+      case Sword:
+      case Ssymbol:
+        if (stopbefore) goto stop;   // this arg means stop at sexp start
+        curlevel->last = prev_from;
+      symstarted:
+        while (from < end) {
+          if (in_2char_comment_start(c, state, prev_from_syntax, prev_from, from)) {
+            INC_FROM();
+            prev_from_syntax = Smax;   // the syntax has already been "used up".
+            goto atcomment;
+          }
+          switch (c.SYN(from)) {
+            case Scharquote:
+            case Sescape:
+              INC_FROM();
+              if (from == end) goto endquoted;
+              break;
+            case Sword:
+            case Ssymbol:
+            case Squote:
+              break;
+            default:
+              goto symdone;
+          }
+          INC_FROM();
+        }
+      symdone:
+        curlevel->prev = curlevel->last;
+        break;
+
+      case Scomment_fence:
+        // Record the comment style we have entered so that only the
+        // comment-end sequence of the same style actually terminates the
+        // comment section.
+        state->comstyle = ST_COMMENT_STYLE;
+        state->incomment = -1;
+        state->comstr_start = prev_from;
+        goto atcomment;
+      case Scomment:
+        state->comstyle = COMMENT_STYLE(prev_from_syntax, 0);
+        state->incomment = (COMMENT_NESTED(prev_from_syntax) ? 1 : -1);
+        state->comstr_start = prev_from;
+      atcomment:
+        if (commentstop || boundary_stop) goto done;
+      startincomment:
+        // The (from == BEGV) test was to enter the loop in the middle so
+        // that we find a 2-char comment ender even if we start in the
+        // middle of it. We don't want to do that if we're just at the
+        // beginning of the comment (think of (*) ... (*)).
+        found = c.forw_comment(from, end, state->incomment, state->comstyle, from == c.BEGV() ? 0 : prev_from_syntax,
+                               &out_charpos, &state->incomment, &prev_from_syntax);
+        from = out_charpos;
+        // Beware! prev_from and friends (except prev_from_syntax) are
+        // invalid now. Luckily, the `done' doesn't use them and the
+        // INC_FROM sets them to a sane value without looking at them.
+        if (!found) {
+          if ((prev_from_syntax & 0xff) == Sescape || (prev_from_syntax & 0xff) == Scharquote)
+            goto endquoted;
+          else
+            goto done;
+        }
+        INC_FROM();
+        state->incomment = 0;
+        state->comstyle = 0;       // reset the comment style
+        prev_from_syntax = Smax;   // For the comment closer
+        if (boundary_stop) goto done;
+        break;
+
+      case Sopen:
+        if (stopbefore) goto stop;   // this arg means stop at sexp start
+        depth++;
+        curlevel->last = prev_from;
+        if (++curlevel == endlevel) curlevel--;   // error ("Nesting too deep for parser");
+        curlevel->prev = -1;
+        curlevel->last = -1;
+        if (targetdepth == depth) goto done;
+        break;
+
+      case Sclose:
+        depth--;
+        if (depth < mindepth) mindepth = depth;
+        if (curlevel != levelstart) curlevel--;
+        curlevel->prev = curlevel->last;
+        if (targetdepth == depth) goto done;
+        break;
+
+      case Sstring:
+      case Sstring_fence:
+        state->comstr_start = from - 1;
+        if (stopbefore) goto stop;   // this arg means stop at sexp start
+        curlevel->last = prev_from;
+        state->instring = (code == Sstring ? c.FETCH(prev_from) : ST_STRING_STYLE);
+        if (boundary_stop) goto done;
+      startinstring : {
+        nofence = state->instring != ST_STRING_STYLE;
+        while (true) {
+          int ch;
+          int c_code;
+          if (from >= end) goto done;
+          ch = c.FETCH(from);
+          c_code = c.SYN(from);
+          // Check C_CODE here so that if the char has a syntax-table
+          // property which says it is NOT a string character, it does not
+          // end the string.
+          if (nofence && ch == state->instring && c_code == Sstring) break;
+          switch (c_code) {
+            case Sstring_fence:
+              if (!nofence) goto string_end;
+              break;
+            case Scharquote:
+            case Sescape:
+              INC_FROM();
+            startquotedinstring:
+              if (from >= end) goto endquoted;
+              break;
+            default:
+              break;
+          }
+          INC_FROM();
+        }
+      }
+      string_end:
+        state->instring = -1;
+        curlevel->prev = curlevel->last;
+        INC_FROM();
+        if (boundary_stop) goto done;
+        break;
+
+      case Smath:
+        // FIXME: We should do something with it.
+        break;
       default:
-        ++pos;
+        // Ignore whitespace, punctuation, quote, endcomment.
         break;
     }
   }
-  st.stop = pos;
-  return st;
+  goto done;
+
+stop:   // Here if stopping before start of sexp.
+  from = prev_from;   // We have just fetched the char that starts it;
+  prev_from_syntax = prev_prev_from_syntax;
+  goto done;   // but return the position before it.
+
+endquoted:
+  state->quoted = true;
+done:
+  state->depth = depth;
+  state->mindepth = mindepth;
+  state->thislevelstart = curlevel->prev;
+  state->prevlevelstart = (curlevel == levelstart) ? -1 : (curlevel - 1)->last;
+  state->location = from;
+  state->levelstarts = Qnil;
+  while (curlevel > levelstart) state->levelstarts = cons(make_fixnum((--curlevel)->last), state->levelstarts);
+  state->prev_syntax = (COMSTARTEND_FIRST(prev_from_syntax) || state->quoted) ? prev_from_syntax : Smax;
 }
+
+// Convert a (lisp) parse state to the internal form used in
+// scan_sexps_forward.
+static void internalize_parse_state(Value external, lisp_parse_state* state) {
+  Value tem;
+  if (nilp(external)) {
+    *state = lisp_parse_state{};
+    return;
+  }
+  tem = car(external);
+  state->depth = fixnump(tem) ? xfixnum(tem) : 0;
+
+  external = cdr(external);
+  external = cdr(external);
+  external = cdr(external);
+  tem = car(external);
+  // Check whether we are inside string_fence-style string:
+  state->instring =
+      (!nilp(tem) ? (fixnump(tem) && xfixnum(tem) >= 0 && xfixnum(tem) <= 0x3FFFFF ? int(xfixnum(tem)) : ST_STRING_STYLE)
+                  : -1);
+
+  external = cdr(external);
+  tem = car(external);
+  state->incomment = (!nilp(tem) ? (fixnump(tem) ? xfixnum(tem) : -1) : 0);
+
+  external = cdr(external);
+  tem = car(external);
+  state->quoted = !nilp(tem);
+
+  // if the eighth element of the list is nil, we are in comment style a.
+  // If it is non-nil, we are in comment style b
+  external = cdr(external);
+  external = cdr(external);
+  tem = car(external);
+  state->comstyle =
+      (nilp(tem) ? 0 : (fixnump(tem) && xfixnum(tem) >= 0 && xfixnum(tem) <= ST_COMMENT_STYLE ? int(xfixnum(tem)) : ST_COMMENT_STYLE));
+
+  external = cdr(external);
+  tem = car(external);
+  state->comstr_start = fixnump(tem) ? xfixnum(tem) : -1;
+  external = cdr(external);
+  tem = car(external);
+  state->levelstarts = tem;
+
+  external = cdr(external);
+  tem = car(external);
+  state->prev_syntax = nilp(tem) ? Smax : int(xfixnum(tem));
+}
+
+}  // namespace
 
 EL_INIT(init_syntax) {
   defvar_lisp("parse-sexp-ignore-comments", Qnil);
@@ -570,68 +1040,183 @@ EL_INIT(init_syntax) {
   defvar_lisp("comment-end-can-be-escaped", Qnil);
   defvar_lisp("syntax-propertize--done", make_fixnum(-1));
   defvar_lisp("comment-use-syntax-ppss", Qt);
+  defvar_lisp("multibyte-syntax-as-symbol", Qnil);
+  defvar_lisp("open-paren-in-column-0-is-defun-start", Qt);
+  defvar_lisp("words-include-escapes", Qnil);
   set_default(Q<"syntax-propertize--done">, make_fixnum(-1));
 
   DEFUN("scan-lists", (Value from, Int64 count, Int64 depth) -> Value {
-    Scanner sc(current_buffer());
-    int64_t r = sc.scan_lists(position_arg(from), count.get(), depth.get(), false);
-    return r < 0 ? Qnil : make_fixnum(r);
+    Ctx c(current_buffer());
+    return c.scan_lists(position_arg(from), count.get(), depth.get(), false);
   });
   DEFUN("scan-sexps", (Value from, Int64 count) -> Value {
-    Scanner sc(current_buffer());
-    int64_t r = sc.scan_lists(position_arg(from), count.get(), 0, true);
-    return r < 0 ? Qnil : make_fixnum(r);
+    Ctx c(current_buffer());
+    return c.scan_lists(position_arg(from), count.get(), 0, true);
   });
-  DEFUN("forward-comment", (Value count) -> bool {
+  // syntax.c Fforward_comment.
+  DEFUN("forward-comment", (Value count) -> Value {
     BufferObj* b = current_buffer();
-    Scanner sc(b);
-    sc.ignore_comments = true;
-    int64_t n = as<Fixnum>(count).get();
-    while (n > 0) {
-      int64_t p = b->pt;
-      while (p < b->zv && sc.syn(p).cls == S_WS) ++p;
-      int st;
-      bool nested;
-      int len = sc.comment_start_at(p, b->zv, &st, &nested);
-      if (!len) {
-        // An end-comment char that is whitespace-like (newline) counts too.
-        b->pt = p;
-        if (p < b->zv && sc.syn(p).cls == S_ENDCOMMENT) { b->pt = p + 1; --n; continue; }
-        return false;
+    Ctx cx(b);
+    int64_t count1 = as<Fixnum>(count).get();
+    int64_t from = b->pt;
+    int64_t stop = count1 > 0 ? cx.ZV() : cx.BEGV();
+    int c, c1;
+    int code;
+    int comstyle = 0;    // style of comment encountered
+    bool comnested = false;   // whether the comment is nestable or not
+    bool found;
+    int64_t out_charpos;
+    int64_t dummy;
+    int dummy2;
+
+    while (count1 > 0) {
+      do {
+        bool comstart_first;
+        int syntax, other_syntax;
+        if (from == stop) {
+          b->pt = from;
+          return Qnil;
+        }
+        c = cx.FETCH(from);
+        syntax = cx.SWF(from);
+        code = syntax & 0xff;
+        comstart_first = COMSTART_FIRST(syntax);
+        comnested = COMMENT_NESTED(syntax);
+        comstyle = COMMENT_STYLE(syntax, 0);
+        ++from;
+        if (from < stop && comstart_first && (c1 = cx.FETCH(from), other_syntax = cx.SWF(from), COMSTART_SECOND(other_syntax))) {
+          // We have encountered a comment start sequence and we are
+          // ignoring all text inside comments. We must record the
+          // comment style this sequence begins so that later, only a
+          // comment end of the same style actually ends the comment
+          // section.
+          code = Scomment;
+          comstyle = COMMENT_STYLE(other_syntax, syntax);
+          comnested |= COMMENT_NESTED(other_syntax);
+          ++from;
+        }
+      } while (code == Swhitespace || (code == Sendcomment && c == '\n'));
+
+      if (code == Scomment_fence)
+        comstyle = ST_COMMENT_STYLE;
+      else if (code != Scomment) {
+        b->pt = from - 1;
+        return Qnil;
       }
-      int64_t e = sc.forw_comment(p + len, b->zv, st, nested, 1);
-      if (e < 0) { b->pt = b->zv; return false; }
-      b->pt = e;
-      --n;
+      // We're at the start of a comment.
+      found = cx.forw_comment(from, stop, comnested, comstyle, 0, &out_charpos, &dummy, &dummy2);
+      from = out_charpos;
+      if (!found) {
+        b->pt = from;
+        return Qnil;
+      }
+      ++from;
+      // We have skipped one comment.
+      count1--;
     }
-    while (n < 0) {
-      int64_t p = b->pt;
-      while (p > b->begv && (sc.syn(p - 1).cls == S_WS ||
-                             (sc.syn(p - 1).cls == S_ENDCOMMENT && sc.back_comment(p) < 0)))
-        --p;
-      if (p <= b->begv) { b->pt = p; return false; }
-      int64_t cstart = sc.back_comment(p);
-      if (cstart < 0) { b->pt = p; return false; }
-      b->pt = cstart;
-      ++n;
+
+    while (count1 < 0) {
+      while (true) {
+        int syntax;
+        if (from <= stop) {
+          b->pt = cx.BEGV();
+          return Qnil;
+        }
+        --from;
+        // char_quoted does UPDATE_SYNTAX_TABLE_BACKWARD (from).
+        bool quoted = cx.char_quoted(from);
+        c = cx.FETCH(from);
+        syntax = cx.SWF(from);
+        code = syntax & 0xff;
+        comstyle = 0;
+        comnested = COMMENT_NESTED(syntax);
+        if (code == Sendcomment) comstyle = COMMENT_STYLE(syntax, 0);
+        if (from > stop && COMEND_SECOND(syntax) && cx.prev_char_comend_first(from) && !cx.char_quoted(from - 1)) {
+          int other_syntax;
+          // We must record the comment style encountered so that later,
+          // we can match only the proper comment begin sequence of the
+          // same style.
+          --from;
+          other_syntax = cx.SWF(from);
+          code = Sendcomment;
+          comstyle = COMMENT_STYLE(other_syntax, syntax);
+          comnested |= COMMENT_NESTED(other_syntax);
+        }
+
+        if (code == Scomment_fence) {
+          // Skip until first preceding unquoted comment_fence.
+          bool fence_found = false;
+          int64_t ini = from;
+          while (true) {
+            if (from == stop) break;
+            --from;
+            c = cx.FETCH(from);
+            if (cx.SYN(from) == Scomment_fence && !cx.char_quoted(from)) {
+              fence_found = true;
+              break;
+            }
+          }
+          if (!fence_found) {
+            from = ini;   // Set point to ini + 1.
+            goto leave;
+          } else
+            // We have skipped one comment.
+            break;
+        } else if (code == Sendcomment) {
+          found = cx.back_comment(from, stop, comnested, comstyle, &out_charpos);
+          if (!found) {
+            if (c == '\n')
+              // This end-of-line is not an end-of-comment. Treat it like
+              // a whitespace.
+              continue;
+            else {
+              // Failure: we should go back to the end of this
+              // not-quite-endcomment.
+              if (cx.SYN(from) != code)
+                // It was a two-char Sendcomment.
+                ++from;
+              goto leave;
+            }
+          } else {
+            // We have skipped one comment.
+            from = out_charpos;
+            break;
+          }
+        } else if (code != Swhitespace || quoted) {
+        leave:
+          b->pt = from + 1;
+          return Qnil;
+        }
+      }
+      count1++;
     }
-    return true;
+    b->pt = from;
+    return Qt;
   });
-  DEFUN("parse-partial-sexp", (Value from, Value to, Opt<Value> target, Opt<Value> stopbefore,
+  DEFUN("parse-partial-sexp", (Value from, Value to, Opt<Value> targetdepth, Opt<Value> stopbefore,
                                Opt<Value> oldstate, Opt<Value> commentstop) -> Value {
     BufferObj* b = current_buffer();
-    Scanner sc(b);
-    sc.ignore_comments = true;
-    int64_t a = position_arg(from), e = position_arg(to);
-    if (e < a) error("End position is smaller than start position");
-    a = std::clamp(a, b->begv, b->zv);
-    e = std::clamp(e, b->begv, b->zv);
-    int64_t td = target && fixnump(*target) ? xfixnum(*target) : INT64_MIN;
-    // Track the stop position by re-scanning: parse_partial advances `pos'
-    // internally; we recompute by scanning again with the same state.
-    ParseState st = parse_partial(sc, a, e, td, bool(stopbefore), oldstate.value_or(Qnil), commentstop.value_or(Qnil));
-    b->pt = st.stop;
-    return state_to_lisp(st);
+    Ctx c(b);
+    int64_t target = INT64_MIN;
+    if (targetdepth && !nilp(*targetdepth)) target = as<Fixnum>(*targetdepth).get();
+    int64_t f = position_arg(from), t = position_arg(to);
+    if (t < f) error("End position is smaller than start position");
+    if (f < b->begv || t > b->zv) args_out_of_range(from, to);
+    lisp_parse_state state;
+    internalize_parse_state(oldstate.value_or(Qnil), &state);
+    Value cs = commentstop.value_or(Qnil);
+    scan_sexps_forward(c, &state, f, t, target, stopbefore && !nilp(*stopbefore),
+                       nilp(cs) ? 0 : (cs == Q<"syntax-table"> ? -1 : 1));
+    b->pt = state.location;
+    GcRoot keep(state.levelstarts);
+    return list({make_fixnum(state.depth), state.prevlevelstart < 0 ? Qnil : make_fixnum(state.prevlevelstart),
+                 state.thislevelstart < 0 ? Qnil : make_fixnum(state.thislevelstart),
+                 state.instring >= 0 ? (state.instring == ST_STRING_STYLE ? Qt : make_fixnum(state.instring)) : Qnil,
+                 state.incomment < 0 ? Qt : (state.incomment == 0 ? Qnil : make_fixnum(state.incomment)),
+                 boolv(state.quoted), make_fixnum(state.mindepth),
+                 state.comstyle ? (state.comstyle == ST_COMMENT_STYLE ? Q<"syntax-table"> : make_fixnum(state.comstyle)) : Qnil,
+                 (state.incomment || state.instring >= 0) ? make_fixnum(state.comstr_start) : Qnil, state.levelstarts,
+                 state.prev_syntax == Smax ? Qnil : make_fixnum(state.prev_syntax)});
   });
 }
 

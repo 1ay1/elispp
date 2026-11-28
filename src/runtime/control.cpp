@@ -332,7 +332,11 @@ EL_INIT_PRIO(init_control, 20) {
   defvar_lisp("backtrace-on-redisplay-error", Qnil);
   defvar_lisp("debug-early--handler", Qnil);
 
-  DEFUN("signal", (Value sym, Value data) -> Value { xsignal(sym, data); });
+  // Emacs 31: (signal ERROR-OBJECT) re-signals an error object (DATA optional).
+  DEFUN("signal", (Value sym, Opt<Value> data) -> Value {
+    if (!data && consp(sym)) xsignal(Qnil, sym);
+    xsignal(sym, data.value_or(Qnil));
+  });
   DEFUN("throw", (Value tag, Value v) -> Value { lisp_throw(tag, v); });
   DEFUN("funcall", (Value fn, Rest r) -> Value { return funcall(fn, r.p, r.n); });
   DEFUN("apply", (Value fn, Rest r) -> Value {

@@ -250,7 +250,11 @@ EL_INIT_PRIO(init_unidata, 25) {
   });
   DEFUN("char-syntax", (Char c) -> int64_t {
     static const char cls[] = " .w_()'\"$\\/<>@!|";
-    int k = syntax_class_of(c);
+    // syntax.c: in a unibyte buffer, bytes 128..255 mean raw-byte chars.
+    int64_t ch = c.get();
+    BufferObj* b = current_buffer();
+    if (b && !b->multibyte && ch >= 0x80 && ch < 0x100) ch = 0x3FFF00 + ch;
+    int k = syntax_class_of(ch);
     return cls[k & 15];
   });
   DEFUN("syntax-class-to-char", (Nat n) -> int64_t {
