@@ -173,6 +173,62 @@ static void run_change_hook(Value hook, std::initializer_list<Value> args) {
 
 static bool hooks_inhibited() { return truthy(find_symbol_value(Q<"inhibit-modification-hooks">)); }
 
+// report_overlay_modification: hooks collected before the change are called
+// again after it, even if their overlay got deleted meanwhile.
+static Value pending_ov_hooks = Qnil;   // list of (FN . OVERLAY), in call order
+static BufferObj* pending_ov_buf = nullptr;
+
+static void call_ov_hooks(Value list, std::initializer_list<Value> args) {
+  size_t depth = specpdl.size();
+  specbind(Q<"inhibit-modification-hooks">, Qt);
+  GcRoot keep(list);
+  for (Value l = list; consp(l); l = XCDR(l)) {
+    Value buf[6];
+    int64_t n = 0;
+    buf[n++] = XCAR(XCAR(l));
+    buf[n++] = XCDR(XCAR(l));
+    for (Value a : args) buf[n++] = a;
+    funcall(buf[0], buf + 1, n - 1);
+  }
+  unbind_to(depth);
+}
+
+static void overlay_hooks_before(BufferObj* b, int64_t start, int64_t end) {
+  pending_ov_hooks = Qnil;
+  pending_ov_buf = nullptr;
+  if (b->overlays.empty()) return;
+  bool insertion = start == end;
+  Value out = Qnil;
+  auto add = [&](Value prop, Value ov) {
+    for (Value l = prop; consp(l); l = XCDR(l)) out = cons(cons(XCAR(l), ov), out);
+  };
+  std::vector<Value> ovs = b->overlays;
+  for (Value v : ovs) {
+    OverlayObj* o = native_of<OverlayObj>(v);
+    int64_t ob = o->start, oe = o->end;
+    if (insertion ? (oe < start || ob > end) : (oe <= start || ob >= end)) continue;
+    if (insertion && (start == ob || end == ob)) add(textget(o->plist, Q<"insert-in-front-hooks">), v);
+    if (insertion && (start == oe || end == oe)) add(textget(o->plist, Q<"insert-behind-hooks">), v);
+    if (!insertion || (end > ob && start < oe)) add(textget(o->plist, Q<"modification-hooks">), v);
+  }
+  if (nilp(out)) return;
+  out = nreverse_list(out);
+  call_ov_hooks(out, {Qnil, make_fixnum(start), make_fixnum(end)});
+  pending_ov_hooks = out;
+  pending_ov_buf = b;
+}
+
+static void overlay_hooks_after(BufferObj* b, int64_t start, int64_t end, int64_t oldlen) {
+  if (pending_ov_buf != b || nilp(pending_ov_hooks)) return;
+  Value list = pending_ov_hooks;
+  pending_ov_hooks = Qnil;
+  pending_ov_buf = nullptr;
+  Value live = Qnil;
+  for (Value l = list; consp(l); l = XCDR(l))
+    if (native_of<OverlayObj>(XCDR(XCAR(l)))->buf) live = cons(XCAR(l), live);
+  call_ov_hooks(nreverse_list(live), {Qt, make_fixnum(start), make_fixnum(end), make_fixnum(oldlen)});
+}
+
 void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change) {
   CurrentBuffer cb(b);
   barf_if_read_only(b, start);
@@ -180,6 +236,7 @@ void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change) {
   if (hooks_inhibited()) return;
   if (b->modiff <= b->save_modiff) run_change_hook(Q<"first-change-hook">, {});
   run_change_hook(Q<"before-change-functions">, {make_fixnum(start), make_fixnum(end)});
+  overlay_hooks_before(b, start, end);
   (void)text_change;
 }
 
@@ -187,13 +244,15 @@ void modify_end(BufferObj* b, int64_t start, int64_t end, int64_t oldlen, bool t
   ++b->modiff;
   if (text_change) b->chars_modiff = b->modiff;
   b->modified = true;
-  if (hooks_inhibited()) return;
+  if (hooks_inhibited()) { if (pending_ov_buf == b) { pending_ov_hooks = Qnil; pending_ov_buf = nullptr; } return; }
   CurrentBuffer cb(b);
   run_change_hook(Q<"after-change-functions">, {make_fixnum(start), make_fixnum(end), make_fixnum(oldlen)});
+  overlay_hooks_after(b, start, end, oldlen);
 }
 
 EL_INIT(init_insdel) {
   staticpro(&last_boundary_buffer);
+  staticpro(&pending_ov_hooks);
   defvar_lisp("before-change-functions", Qnil);
   defvar_lisp("after-change-functions", Qnil);
   defvar_lisp("first-change-hook", Qnil);
