@@ -7,6 +7,7 @@
 #include "compiler/compiler.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
+#include "libs/libobj.hpp"
 
 namespace el {
 
@@ -335,6 +336,7 @@ Value type_of(Value v) {
         case PVec::Obarray: return intern("obarray");
         case PVec::Overlay: return intern("overlay");
         case PVec::Finalizer: return intern("finalizer");
+        case PVec::Lib: return native_of<LibObj>(v)->type_symbol();
         default: return intern("compiled-code");
       }
     }

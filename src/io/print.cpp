@@ -8,6 +8,7 @@
 #include "io/print.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
+#include "libs/libobj.hpp"
 
 namespace el {
 
@@ -313,6 +314,7 @@ struct Printer {
       case PVec::Frame: str(frame_print_desc(v)); return;
       case PVec::Window: str(window_print_desc(v)); return;
       case PVec::Process: str(process_print_desc(v)); return;
+      case PVec::Lib: str(native_of<LibObj>(v)->print_desc()); return;
       case PVec::Obarray: str("#<obarray>"); return;
       default: {
         std::string d = window_config_print_desc(v);

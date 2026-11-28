@@ -65,6 +65,27 @@ target_compile_options(elispp_lisp PRIVATE ${ELISPP_WARNINGS} ${ELISPP_OPT})
 target_compile_definitions(elispp_lisp PRIVATE ELISPP_LISP_DIR="${PROJECT_SOURCE_DIR}/lisp")
 target_link_libraries(elispp_lisp PUBLIC gmp z nettle)
 
+# ------------------------------------------------------------ optional libraries
+# Each is optional: ELISPP_WITH_<X> (default ON) links it when found and
+# defines ELISPP_HAVE_<X>=1; otherwise the *-available-p predicate is nil.
+find_package(PkgConfig)
+foreach(lib SQLITE3:sqlite3 LIBXML2:libxml-2.0 GNUTLS:gnutls LCMS2:lcms2 TREESIT:tree-sitter)
+  string(REPLACE ":" ";" parts ${lib})
+  list(GET parts 0 var)
+  list(GET parts 1 pkg)
+  option(ELISPP_WITH_${var} "Link ${pkg}" ON)
+  set(have 0)
+  if(ELISPP_WITH_${var} AND PKG_CONFIG_FOUND)
+    pkg_check_modules(ELPKG_${var} IMPORTED_TARGET ${pkg})
+    if(ELPKG_${var}_FOUND)
+      target_link_libraries(elispp_lisp PUBLIC PkgConfig::ELPKG_${var})
+      set(have 1)
+    endif()
+  endif()
+  target_compile_definitions(elispp_lisp PRIVATE ELISPP_HAVE_${var}=${have})
+endforeach()
+target_link_libraries(elispp_lisp PUBLIC ${CMAKE_DL_LIBS})
+
 # ------------------------------------------------------------ batch CLI
 if(ELISPP_BUILD_CLI)
   add_executable(elispp cli/main.cpp)
