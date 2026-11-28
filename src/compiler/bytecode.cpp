@@ -655,9 +655,9 @@ Value NBytecode::run(Node* n_, Frame* f) {
       Value conditions = get(e.sym, Qerror_conditions);
       size_t i = st.hs.size();
       while (i-- > 0)
-        if (!st.hs[i].is_catch && error_matches(conditions, st.hs[i].tag)) break;
+        if (!st.hs[i].is_catch && st.hs[i].ghand == e.target && error_matches(conditions, st.hs[i].tag)) break;
       if (i == size_t(-1)) { unwind_inline(st, 0); throw; }
-      Value err = cons(e.sym, e.data);
+      Value err = e.err();
       GcRoot keep(err);
       resume_at(st, i, err);
     }
@@ -669,13 +669,17 @@ static void parse_dynamic_arglist(Code* code, Value arglist) {
   int state = 0;
   for (Value l = arglist; consp(l); l = XCDR(l)) {
     Value a = XCAR(l);
-    if (a == Qand_optional) { state = 1; continue; }
-    if (a == Qand_rest) { state = 2; continue; }
+    if (a == Qand_optional) { if (state != 0) xsignal1(Qinvalid_function, arglist); state = 1; continue; }
+    if (a == Qand_rest) { if (state == 2) xsignal1(Qinvalid_function, arglist); state = 2; continue; }
     if (state == 0) ++code->nreq;
     else if (state == 1) ++code->nopt;
-    else code->rest = true;
+    else {
+      if (code->rest) xsignal1(Qinvalid_function, arglist);
+      code->rest = true;
+    }
     code->param_syms.push_back(a);
   }
+  if (state == 2 && !code->rest) xsignal1(Qinvalid_function, arglist);
   code->nparams = int32_t(code->param_syms.size());
   code->param_mode.assign(size_t(code->nparams), PMode::Special);
 }

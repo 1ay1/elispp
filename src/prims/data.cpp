@@ -520,17 +520,33 @@ EL_INIT(init_data) {
   });
   DEFUN("defvaralias", (Sym n, Sym base, Opt<Value> doc) -> Value {
     if (n->trap == Trap::NoWrite) error("Cannot make a constant an alias: %s", std::string(symbol_name(n.value())).c_str());
-    for (Value b = base.value(); xsymbol(b)->redirect == Redirect::Varalias; b = xsymbol(b)->val)
+    for (Value b = base.value();; b = xsymbol(b)->val) {
       if (b == n.value()) xsignal1(Qcyclic_variable_indirection, base.value());
-    if (base.value() == n.value()) xsignal1(Qcyclic_variable_indirection, base.value());
+      if (xsymbol(b)->redirect != Redirect::Varalias) break;
+    }
     if (base->redirect == Redirect::Plain && base->val == Qunbound && n->redirect == Redirect::Plain)
       base->val = n->val;
+    else if (n->redirect != Redirect::Varalias) {
+      Value nv = find_symbol_value(n.value()), bv = find_symbol_value(base.value());
+      if (nv != Qunbound && bv != Qunbound && nv != bv)
+        funcall_lisp(Q<"display-warning">,
+                     {list3(Q<"defvaralias">, Q<"losing-value">, n.value()),
+                      funcall_lisp(Q<"format-message">, {make_string_auto("Overwriting value of `%s' by aliasing to `%s'"),
+                                                         n.value(), base.value()})});
+    }
     n->special = true;
     base->special = true;
     n->redirect = Redirect::Varalias;
     n->val = base.value();
     if (doc) put(n.value(), Qvariable_documentation, *doc);
     return base.value();
+  });
+  DEFUN("internal-delete-indirect-variable", (Sym n) -> Value {
+    if (n->redirect != Redirect::Varalias) wrong_type(Q<"special-variable-p">, n.value());
+    n->redirect = Redirect::Plain;
+    n->val = Qunbound;
+    put(n.value(), Qvariable_documentation, Qnil);
+    return Qnil;
   });
   DEFUN("indirect-variable", (Value s) -> Value { return symbolp(s) ? indirect_variable(s) : s; });
   DEFUN("indirect-function", (Value f, Opt<Value> noerr) -> Value { return indirect_function(f); });

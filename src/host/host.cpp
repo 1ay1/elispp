@@ -13,6 +13,7 @@
 #include "gc/heap.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
+#include "editor/buffer.hpp"
 
 namespace el {
 void flush_output();
@@ -71,7 +72,27 @@ static double seconds_arg(Value v) {
   wrong_type(Qnumberp, v);
 }
 
+// funcall-with-delayed-message: the pending message is emitted once its
+// deadline has passed, checked whenever output happens or the call returns.
+struct DelayedMsg { double deadline; Value msg; bool shown; };
+static std::vector<DelayedMsg> delayed_msgs;
+static double now_s() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static Value message_impl(Rest r);
+static void flush_delayed() {
+  if (delayed_msgs.empty()) return;
+  double t = now_s();
+  for (auto& d : delayed_msgs)
+    if (!d.shown && t >= d.deadline) {
+      d.shown = true;
+      Value a[2] = {make_string_auto("%s"), d.msg};
+      message_impl(Rest{a, 2});
+    }
+}
+
 static Value message_impl(Rest r) {
+  flush_delayed();
   if (r.n == 0 || nilp(r[0])) {
     elispp::current_message = Qnil;
     host().clear_message();
@@ -79,6 +100,24 @@ static Value message_impl(Rest r) {
   }
   Value s = Fformat(r.p, r.n, true);
   elispp::current_message = s;
+  Value mlm = find_symbol_value(Q<"message-log-max">);
+  if (!nilp(mlm) && mlm != Qunbound) {
+    GcRoot ks(s);
+    Value mb = funcall_lisp(Q<"get-buffer">, {make_string_auto("*Messages*")});
+    if (!nilp(mb)) {
+      Value old = current_buffer_value();
+      GcRoot ko(old);
+      funcall_lisp(Q<"set-buffer">, {mb});
+      size_t cnt = specpdl.size();
+      specbind(Q<"inhibit-read-only">, Qt);
+      try {
+        funcall_lisp(Q<"goto-char">, {funcall_lisp(Q<"point-max">, {})});
+        funcall_lisp(Q<"insert">, {s, make_string_auto("\n")});
+      } catch (...) { unbind_to(cnt); funcall_lisp(Q<"set-buffer">, {old}); throw; }
+      unbind_to(cnt);
+      funcall_lisp(Q<"set-buffer">, {old});
+    }
+  }
   Value inhibit = find_symbol_value(Q<"inhibit-message">);
   if (nilp(inhibit) || inhibit == Qunbound) host().message(xstring(s)->sv());
   return s;
@@ -94,6 +133,16 @@ EL_INIT(init_host) {
   defvar_lisp("echo-keystrokes", make_fixnum(1));
 
   DEFUN("message", (Rest r) -> Value { return message_impl(r); });
+  DEFUN("funcall-with-delayed-message", (Value timeout, Value msg, Value fn) -> Value {
+    if (!stringp(msg)) wrong_type(Qstringp, msg);
+    double d = seconds_arg(timeout);
+    GcRoot keepm(msg);
+    delayed_msgs.push_back({now_s() + d, msg, false});
+    struct Pop { ~Pop() { delayed_msgs.pop_back(); } } pop;
+    Value v = funcall(fn, nullptr, 0);
+    GcRoot keep(v);
+    return v;
+  });
   DEFUN("current-message", () -> Value { return elispp::current_message; });
   DEFUN("ding", (Opt<Value> arg) -> Value { host().ding(); return Qnil; });
   DEFALIAS("beep", "ding");
