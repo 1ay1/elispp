@@ -19,7 +19,7 @@ namespace el {
 void flush_output();
 
 // ------------------------------------------------------------ files
-static bool read_file(const std::string& path, std::string* out) {
+bool read_file(const std::string& path, std::string* out) {
   if (path.ends_with(".gz")) {
     gzFile f = gzopen(path.c_str(), "rb");
     if (!f) return false;
@@ -297,10 +297,9 @@ EL_INIT(init_load) {
   defvar_lisp("exec-directory", make_string_auto("/usr/lib/emacs/31.1/"));
   defvar_lisp("source-directory", make_string_auto("/usr/share/emacs/31.1/"));
   defvar_lisp("purify-flag", Qnil);
-  defvar_lisp("default-directory", make_string_auto(cwd()));
   defvar_lisp("process-environment", Qnil);
   defvar_lisp("exec-path", Qnil);
-  defvar_lisp("shell-file-name", make_string_auto("/bin/sh"));
+  defvar_lisp("shell-file-name", make_string_auto(std::getenv("SHELL") && *std::getenv("SHELL") ? std::getenv("SHELL") : "/bin/sh"));
   defvar_lisp("path-separator", make_string_auto(":"));
   defvar_lisp("temporary-file-directory", make_string_auto(std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) + "/" : "/tmp/"));
   defvar_lisp("initial-environment", Qnil);
@@ -426,56 +425,7 @@ EL_INIT(init_load) {
   DEFUN("file-writable-p", (Str f) -> bool { return access(expand_file_name(str(f), "").c_str(), W_OK) == 0; });
   DEFUN("file-directory-p", (Str f) -> bool { return dir_exists(expand_file_name(str(f), "")); });
   DEFUN("file-regular-p", (Str f) -> bool { return file_exists(expand_file_name(str(f), "")); });
-  DEFUN("file-symlink-p", (Str f) -> Value { return Qnil; });
-  DEFUN("file-truename", (Str f, Opt<Value> c, Opt<Value> p) -> Value {
-    char buf[PATH_MAX];
-    std::string e = expand_file_name(str(f), "");
-    if (realpath(e.c_str(), buf)) return make_string_auto(buf);
-    return make_string_auto(e);
-  });
   DEFUN("find-file-name-handler", (Value f, Value op) -> Value { return Qnil; });
-  DEFUN("substitute-in-file-name", (Str f) -> Value { return f; });
-  DEFUN("insert-file-contents", (Str f, Opt<Value> visit, Opt<Value> beg, Opt<Value> end, Opt<Value> replace) -> Value {
-    std::string text;
-    std::string p = expand_file_name(str(f), "");
-    if (!read_file(p, &text))
-      xsignal3(Qfile_missing, make_string_auto("Opening input file"), make_string_auto("No such file or directory"), f);
-    bool na;
-    std::string mb = bytes_to_multibyte(text, &na);
-    Value s = make_string(mb, true);
-    Value pt = funcall_lisp(Q<"point">, {});
-    funcall_lisp(Q<"insert">, {s});
-    funcall_lisp(Q<"goto-char">, {pt});
-    return list2(make_string_auto(p), make_fixnum(xstring(s)->size));
-  });
-  DEFUN("write-region", (Value start, Value end, Str file, Opt<Value> append, Opt<Value> visit, Opt<Value> lockname, Opt<Value> mustbenew) -> Value {
-    Value s = stringp(start) ? start
-              : nilp(start) ? funcall_lisp(Q<"buffer-string">, {})
-                            : funcall_lisp(Q<"buffer-substring">, {start, end});
-    std::string p = expand_file_name(str(file), "");
-    FILE* fp = fopen(p.c_str(), append ? "ab" : "wb");
-    if (!fp) xsignal2(Qfile_error, make_string_auto("Opening output file"), file);
-    std::string out;
-    for (int64_t c : string_to_chars(s)) {
-      if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
-      else append_char(out, c);
-    }
-    fwrite(out.data(), 1, out.size(), fp);
-    fclose(fp);
-    return Qnil;
-  });
-  DEFUN("delete-file-internal", (Str f) -> Value { unlink(expand_file_name(str(f), "").c_str()); return Qnil; });
-  DEFUN("make-directory-internal", (Str d) -> Value { mkdir(expand_file_name(str(d), "").c_str(), 0777); return Qnil; });
-  DEFUN("directory-files", (Str d, Opt<Value> full, Opt<Value> match, Opt<Value> nosort, Opt<Value> count) -> Value {
-    return Qnil;
-  });
-  DEFUN("file-attributes", (Str f, Opt<Value> idfmt) -> Value {
-    struct stat st;
-    if (stat(expand_file_name(str(f), "").c_str(), &st) != 0) return Qnil;
-    return list({boolv(S_ISDIR(st.st_mode)), make_fixnum(int64_t(st.st_nlink)), make_fixnum(st.st_uid),
-                 make_fixnum(st.st_gid), Qnil, Qnil, Qnil, make_fixnum(int64_t(st.st_size)),
-                 make_string_auto("-rw-r--r--"), Qt, make_fixnum(int64_t(st.st_ino)), make_fixnum(int64_t(st.st_dev))});
-  });
   DEFUN("file-newer-than-file-p", (Str a, Str b) -> bool {
     struct stat sa, sb;
     if (stat(expand_file_name(str(a), "").c_str(), &sa) != 0) return false;

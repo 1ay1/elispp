@@ -1,0 +1,952 @@
+// host/process.cpp — subprocesses, the event loop, and timers.
+//
+// One event loop (wait_events) serves accept-process-output, sleep-for,
+// sit-for, and the embedding host: it polls every process pipe, delivers
+// output to filters, reaps children and runs sentinels with Emacs's status
+// messages, and fires due timers from `timer-list' / `timer-idle-list'
+// through timer-event-handler, as keyboard.c's timer_check does.
+// Hosts integrate via elispp::Runtime::event_fds() / dispatch_events().
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include "core/chars.hpp"
+#include "editor/buffer.hpp"
+#include "elispp/elispp.hpp"
+#include "gc/heap.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+extern char** environ;
+
+namespace el {
+
+std::string expand_file_name(std::string name, std::string dir);
+
+struct ProcObj final : NativeObj {
+  Value name = Qnil, command = Qnil, buffer = Qnil, mark = Qnil, filter = Qnil, sentinel = Qnil;
+  Value plist = Qnil, self = Qnil, coding = Qnil, stderr_target = Qnil;
+  pid_t pid = -1;
+  int in_fd = -1, out_fd = -1, err_fd = -1;   // our ends: write to child / read from child
+  enum class St { Run, Stop, Exit, Signal, Closed } status = St::Run;
+  int code = 0;
+  bool query_on_exit = true, status_changed = false, reaped = false;
+  std::string pending;   // undecoded bytes (partial UTF-8 sequences)
+  void trace(Tracer& t) override {
+    for (Value v : {name, command, buffer, mark, filter, sentinel, plist, coding, stderr_target}) t.mark(v);
+  }
+};
+
+static std::vector<Value> processes;   // live + not-yet-deleted process objects (GC roots)
+
+void mark_process_roots(Tracer& t) { t.mark_range(processes.data(), processes.size()); }
+
+static ProcObj* proc(Value p) {
+  if (!pvecp(p, PVec::Process)) {
+    if (stringp(p) || pvecp(p, PVec::Buffer)) {
+      Value r = funcall_lisp(Q<"get-process">, {p});
+      if (!nilp(r)) return native_of<ProcObj>(r);
+    }
+    wrong_type(Q<"processp">, p);
+  }
+  return native_of<ProcObj>(p);
+}
+
+std::string process_print_desc(Value p) { return "#<process " + std::string(xstring(native_of<ProcObj>(p)->name)->sv()) + ">"; }
+
+// ------------------------------------------------------------ helpers
+static std::string str(Value s) { return std::string(xstring(s)->sv()); }
+
+static std::string find_program(const std::string& prog) {
+  if (prog.find('/') != std::string::npos) {
+    std::string p = expand_file_name(prog, "");
+    return access(p.c_str(), X_OK) == 0 ? p : "";
+  }
+  std::vector<std::string> dirs;
+  for (Value l = find_symbol_value(Q<"exec-path">); consp(l); l = XCDR(l))
+    if (stringp(XCAR(l))) dirs.push_back(str(XCAR(l)));
+  if (dirs.empty()) {
+    const char* path = std::getenv("PATH");
+    std::string s = path ? path : "/usr/bin:/bin";
+    size_t i = 0;
+    while (i <= s.size()) {
+      size_t j = s.find(':', i);
+      if (j == std::string::npos) j = s.size();
+      dirs.push_back(s.substr(i, j - i));
+      i = j + 1;
+    }
+  }
+  for (auto& d : dirs) {
+    std::string p = (d.empty() ? "." : d) + "/" + prog;
+    struct stat sb;
+    if (stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode) && access(p.c_str(), X_OK) == 0) return p;
+  }
+  return "";
+}
+
+static std::vector<std::string> env_strings() {
+  std::vector<std::string> env;
+  for (Value l = find_symbol_value(Q<"process-environment">); consp(l); l = XCDR(l))
+    if (stringp(XCAR(l))) {
+      std::string e = str(XCAR(l));
+      if (e.find('=') != std::string::npos) env.push_back(e);   // "VAR" alone means unset
+    }
+  return env;
+}
+
+static std::string working_dir() {
+  Value dd = find_symbol_value(Q<"default-directory">);
+  std::string d = stringp(dd) ? expand_file_name(str(dd), "") : "/";
+  struct stat sb;
+  if (stat(d.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+    xsignal3(Qfile_missing, make_string_auto("Setting current directory"), make_string_auto("No such file or directory"), dd);
+  }
+  return d;
+}
+
+// Decode child output (utf-8 unless a coding system says otherwise).
+static Value decode_output(ProcObj* p, std::string_view bytes) {
+  std::string all = p->pending + std::string(bytes);
+  p->pending.clear();
+  // Keep a trailing incomplete UTF-8 sequence for the next read.
+  size_t keep = 0;
+  for (size_t k = 1; k <= 4 && k <= all.size(); ++k) {
+    unsigned char c = static_cast<unsigned char>(all[all.size() - k]);
+    if ((c & 0xC0) == 0x80) continue;
+    if (c >= 0xC0) {
+      size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+      if (need > k) keep = k;
+    }
+    break;
+  }
+  if (keep) { p->pending = all.substr(all.size() - keep); all.resize(all.size() - keep); }
+  Value coding = p->coding;
+  if (symbolp(coding) && !nilp(coding) && !(coding == Q<"utf-8">) && !(coding == Q<"utf-8-unix">) &&
+      !(coding == Q<"undecided">)) {
+    Value raw = make_string(all, false);
+    return funcall_lisp(Q<"decode-coding-string">, {raw, coding});
+  }
+  bool na;
+  std::string m = bytes_to_multibyte(all, &na);
+  return make_string(m, na);
+}
+
+// ------------------------------------------------------------ status
+static std::string status_message(ProcObj* p) {
+  switch (p->status) {
+    case ProcObj::St::Exit:
+      return p->code == 0 ? "finished\n" : "exited abnormally with code " + std::to_string(p->code) + "\n";
+    case ProcObj::St::Signal: {
+      const char* s = strsignal(p->code);
+      std::string m = s ? s : "signal";
+      if (!m.empty()) m[0] = char(std::tolower(m[0]));
+      return m + (WCOREDUMP(p->code) ? " (core dumped)\n" : "\n");
+    }
+    case ProcObj::St::Stop: return "stopped\n";
+    case ProcObj::St::Closed: return "deleted\n";
+    default: return "run\n";
+  }
+}
+
+static Value status_symbol(ProcObj* p) {
+  switch (p->status) {
+    case ProcObj::St::Run: return Q<"run">;
+    case ProcObj::St::Stop: return Q<"stop">;
+    case ProcObj::St::Exit: return Q<"exit">;
+    case ProcObj::St::Signal: return Q<"signal">;
+    case ProcObj::St::Closed: return Q<"closed">;
+  }
+  return Qnil;
+}
+
+static void run_filter(ProcObj* p, Value text) {
+  GcRoot keep(text);
+  Value f = p->filter;
+  if (nilp(f) || f == Q<"internal-default-process-filter">) {
+    funcall_lisp(Q<"internal-default-process-filter">, {p->self, text});
+    return;
+  }
+  if (f == Qt) return;
+  // Filters run with inhibit-quit and the match data saved, like Emacs.
+  size_t depth = specpdl.size();
+  specbind(Q<"inhibit-quit">, Qt);
+  Value md = funcall_lisp(Q<"match-data">, {});
+  GcRoot keepmd(md);
+  try {
+    funcall_lisp(f, {p->self, text});
+  } catch (...) {
+    funcall_lisp(Q<"set-match-data">, {md});
+    unbind_to(depth);
+    throw;
+  }
+  funcall_lisp(Q<"set-match-data">, {md});
+  unbind_to(depth);
+}
+
+static void run_sentinel(ProcObj* p) {
+  Value msg = make_string_auto(status_message(p));
+  GcRoot keep(msg);
+  Value s = p->sentinel;
+  if (nilp(s) || s == Q<"internal-default-process-sentinel">) {
+    funcall_lisp(Q<"internal-default-process-sentinel">, {p->self, msg});
+    return;
+  }
+  size_t depth = specpdl.size();
+  specbind(Q<"inhibit-quit">, Qt);
+  Value md = funcall_lisp(Q<"match-data">, {});
+  GcRoot keepmd(md);
+  try {
+    funcall_lisp(s, {p->self, msg});
+  } catch (...) {
+    funcall_lisp(Q<"set-match-data">, {md});
+    unbind_to(depth);
+    throw;
+  }
+  funcall_lisp(Q<"set-match-data">, {md});
+  unbind_to(depth);
+}
+
+// Read available output from P. Returns bytes read (0 at EOF, -1 if none).
+static ssize_t read_process(ProcObj* p) {
+  if (p->out_fd < 0) return 0;
+  char buf[65536];
+  ssize_t n = ::read(p->out_fd, buf, sizeof buf);
+  if (n > 0) {
+    Value text = decode_output(p, {buf, size_t(n)});
+    run_filter(p, text);
+    return n;
+  }
+  if (n == 0) {
+    close(p->out_fd);
+    p->out_fd = -1;
+    return 0;
+  }
+  return errno == EAGAIN || errno == EINTR ? -1 : 0;
+}
+
+static void reap_children() {
+  for (Value v : std::vector<Value>(processes)) {
+    ProcObj* p = native_of<ProcObj>(v);
+    if (p->pid <= 0 || p->reaped) continue;
+    int st;
+    pid_t r = waitpid(p->pid, &st, WNOHANG | WUNTRACED);
+    if (r != p->pid) continue;
+    if (WIFEXITED(st)) { p->status = ProcObj::St::Exit; p->code = WEXITSTATUS(st); p->reaped = true; }
+    else if (WIFSIGNALED(st)) { p->status = ProcObj::St::Signal; p->code = WTERMSIG(st); p->reaped = true; }
+    else if (WIFSTOPPED(st)) p->status = ProcObj::St::Stop;
+    p->status_changed = true;
+  }
+}
+
+// Deliver sentinels for processes whose status changed and whose output is drained.
+static bool status_notify() {
+  bool any = false;
+  for (Value v : std::vector<Value>(processes)) {
+    ProcObj* p = native_of<ProcObj>(v);
+    if (!p->status_changed) continue;
+    if (p->status != ProcObj::St::Stop && p->out_fd >= 0) {
+      // Drain remaining output first, so the sentinel sees all of it.
+      while (read_process(p) > 0) {}
+      if (p->out_fd >= 0) continue;
+    }
+    p->status_changed = false;
+    if (p->in_fd >= 0 && p->status != ProcObj::St::Stop && p->status != ProcObj::St::Run) {
+      close(p->in_fd);
+      p->in_fd = -1;
+    }
+    // process.c: a terminated process leaves process-list before its sentinel runs.
+    if ((p->status == ProcObj::St::Exit || p->status == ProcObj::St::Signal) &&
+        !nilp(find_symbol_value(Q<"delete-exited-processes">)))
+      std::erase(processes, v);
+    GcRoot keep(v);
+    run_sentinel(p);
+    any = true;
+  }
+  return any;
+}
+
+// ------------------------------------------------------------ timers
+static double now_seconds() {
+  using namespace std::chrono;
+  return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() / 1e9;
+}
+
+static double timer_time(Value t) {
+  // [TRIGGERED HIGH LOW USECS REPEAT FUNCTION ARGS IDLE PSECS INTEGRAL-MULTIPLE]
+  Vector* v = xvector(t);
+  if (v->size < 9) return INFINITY;
+  Value* f = v->items();
+  if (!fixnump(f[1]) || !fixnump(f[2])) return INFINITY;
+  double s = double(xfixnum(f[1])) * 65536.0 + double(xfixnum(f[2]));
+  if (fixnump(f[3])) s += double(xfixnum(f[3])) / 1e6;
+  if (fixnump(f[8])) s += double(xfixnum(f[8])) / 1e12;
+  return s;
+}
+
+static bool in_timer = false;
+
+// Run due timers once; return seconds until the next one (or INFINITY).
+static double run_timers() {
+  if (in_timer) return INFINITY;
+  Value handler = xsymbol(Q<"timer-event-handler">)->function;
+  if (nilp(handler)) return INFINITY;
+  double next = INFINITY;
+  for (int pass = 0; pass < 64; ++pass) {
+    Value list = find_symbol_value(Q<"timer-list">);
+    if (!consp(list)) break;
+    double t = now_seconds();
+    Value due = Qnil;
+    for (Value l = list; consp(l); l = XCDR(l)) {
+      Value tm = XCAR(l);
+      if (!recordp(tm) && !vectorp(tm)) continue;
+      if (!nilp(xvector(tm)->items()[0])) continue;   // already triggered
+      double when = timer_time(tm);
+      if (when <= t) { due = tm; break; }
+      next = std::min(next, when - t);
+    }
+    if (nilp(due)) break;
+    in_timer = true;
+    try {
+      funcall_lisp(Q<"timer-event-handler">, {due});
+    } catch (...) {
+      in_timer = false;
+      throw;
+    }
+    in_timer = false;
+  }
+  return next;
+}
+
+// ------------------------------------------------------------ event loop
+// Wait up to TIMEOUT seconds (negative: forever) for process output or a
+// timer. WAIT_PROC: return as soon as that process produced output.
+// Returns true if any process output was handled.
+static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) {
+  bool got = false;
+  double deadline = timeout < 0 ? INFINITY : now_seconds() + timeout;
+  for (;;) {
+    double next_timer = run_timers();
+    reap_children();
+    if (status_notify()) got = true;
+    std::vector<pollfd> fds;
+    std::vector<ProcObj*> owners;
+    for (Value v : processes) {
+      ProcObj* p = native_of<ProcObj>(v);
+      if (p->out_fd < 0) continue;
+      if (just_this_one && wait_proc && p != wait_proc) continue;
+      fds.push_back({p->out_fd, POLLIN, 0});
+      owners.push_back(p);
+    }
+    double remaining = deadline - now_seconds();
+    if (remaining < 0) remaining = 0;
+    double wait = std::min(remaining, next_timer);
+    // Poll children periodically for exit even without output.
+    bool live_children = std::any_of(processes.begin(), processes.end(),
+                                     [](Value v) { return native_of<ProcObj>(v)->pid > 0 && !native_of<ProcObj>(v)->reaped; });
+    if (live_children) wait = std::min(wait, 0.02);
+    if (fds.empty() && !live_children && !std::isfinite(next_timer) && !std::isfinite(deadline)) return got;
+    int ms = std::isfinite(wait) ? int(std::ceil(wait * 1000)) : -1;
+    int r = fds.empty() ? (ms > 0 ? (usleep(useconds_t(ms) * 1000), 0) : 0) : poll(fds.data(), fds.size(), ms);
+    if (r > 0) {
+      for (size_t i = 0; i < fds.size(); ++i) {
+        if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        ssize_t n = read_process(owners[i]);
+        if (n != 0 || owners[i]->out_fd < 0) got = true;
+        if (wait_proc && owners[i] == wait_proc && n > 0) {
+          reap_children();
+          status_notify();
+          return true;
+        }
+      }
+    }
+    reap_children();
+    if (status_notify()) got = true;
+    if (wait_proc && (wait_proc->out_fd < 0 && wait_proc->reaped && !wait_proc->status_changed)) return got;
+    if (got && !wait_proc && timeout >= 0) return got;
+    if (now_seconds() >= deadline) return got;
+  }
+}
+
+// ------------------------------------------------------------ spawning
+struct Spawned {
+  pid_t pid;
+  int in_fd, out_fd, err_fd;
+};
+
+static Spawned spawn(const std::vector<std::string>& argv, int stdin_fd, int stdout_fd, int stderr_fd,
+                     bool pipes_in, bool pipes_out, bool separate_err) {
+  std::string prog = find_program(argv[0]);
+  if (prog.empty())
+    xsignal3(Qfile_missing, make_string_auto("Searching for program"), make_string_auto("No such file or directory"),
+             make_string_auto(argv[0]));
+  int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1};
+  if (pipes_in && pipe2(in_pipe, O_CLOEXEC) != 0) error("pipe failed");
+  if (pipes_out && pipe2(out_pipe, O_CLOEXEC) != 0) error("pipe failed");
+  if (separate_err && pipe2(err_pipe, O_CLOEXEC) != 0) error("pipe failed");
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  if (pipes_in) posix_spawn_file_actions_adddup2(&fa, in_pipe[0], 0);
+  else if (stdin_fd >= 0) posix_spawn_file_actions_adddup2(&fa, stdin_fd, 0);
+  else posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+  if (pipes_out) posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
+  else if (stdout_fd >= 0) posix_spawn_file_actions_adddup2(&fa, stdout_fd, 1);
+  else posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  if (separate_err) posix_spawn_file_actions_adddup2(&fa, err_pipe[1], 2);
+  else if (stderr_fd >= 0) posix_spawn_file_actions_adddup2(&fa, stderr_fd, 2);
+  else if (pipes_out) posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 2);
+  else if (stdout_fd >= 0) posix_spawn_file_actions_adddup2(&fa, stdout_fd, 2);
+  else posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+  std::string cwd = working_dir();
+  posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  sigset_t def;
+  sigemptyset(&def);
+  sigaddset(&def, SIGPIPE);
+  sigaddset(&def, SIGCHLD);
+  posix_spawnattr_setsigdefault(&attr, &def);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setpgroup(&attr, 0);
+  std::vector<char*> args;
+  for (auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+  args.push_back(nullptr);
+  std::vector<std::string> env = env_strings();
+  std::vector<char*> envp;
+  for (auto& e : env) envp.push_back(const_cast<char*>(e.c_str()));
+  envp.push_back(nullptr);
+  pid_t pid;
+  int rc = posix_spawn(&pid, prog.c_str(), &fa, &attr, args.data(), env.empty() ? environ : envp.data());
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&attr);
+  if (pipes_in) close(in_pipe[0]);
+  if (pipes_out) close(out_pipe[1]);
+  if (separate_err) close(err_pipe[1]);
+  if (rc != 0) {
+    if (pipes_in) close(in_pipe[1]);
+    if (pipes_out) close(out_pipe[0]);
+    if (separate_err) close(err_pipe[0]);
+    xsignal3(Qfile_error, make_string_auto("Spawning child process"), make_string_auto(strerror(rc)), make_string_auto(argv[0]));
+  }
+  return {pid, pipes_in ? in_pipe[1] : -1, pipes_out ? out_pipe[0] : -1, separate_err ? err_pipe[0] : -1};
+}
+
+static std::vector<std::string> argv_of(Value program, Rest args) {
+  std::vector<std::string> argv{str(as<String>(program))};
+  for (Value a : args) argv.push_back(str(as<String>(a)));
+  return argv;
+}
+
+// Insert decoded text at point in BUFFER (current buffer if t).
+static void insert_text(Value buffer, std::string_view bytes) {
+  bool na;
+  std::string m = bytes_to_multibyte(bytes, &na);
+  Value s = make_string(m, na);
+  if (buffer == Qt) { funcall_lisp(Q<"insert">, {s}); return; }
+  Value saved = current_buffer_value();
+  funcall_lisp(Q<"set-buffer">, {buffer});
+  funcall_lisp(Q<"insert">, {s});
+  funcall_lisp(Q<"set-buffer">, {saved});
+}
+
+static Value call_process(Value program, Value infile, Value dest, Value display, Rest args, Value region) {
+  std::vector<std::string> argv = argv_of(program, args);
+  // DESTINATION: t | nil | 0 | BUFFER | (:file FILE) | (REAL STDERR)
+  Value real = dest, err_dest = Qt;   // Qt: stderr goes with stdout
+  if (consp(dest) && !(XCAR(dest) == Q<":file">)) {
+    real = car(dest);
+    err_dest = car(cdr(dest));
+  }
+  bool discard = nilp(real) || (fixnump(real) && xfixnum(real) == 0);
+  bool async = fixnump(real) && xfixnum(real) == 0;
+  int out_file = -1;
+  if (consp(real) && XCAR(real) == Q<":file">) {
+    std::string path = expand_file_name(str(car(cdr(real))), "");
+    out_file = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (out_file < 0) xsignal2(Qfile_error, make_string_auto("Opening output file"), car(cdr(real)));
+  }
+  Value out_buffer = Qnil;
+  if (!discard && out_file < 0) {
+    if (real == Qt) out_buffer = Qt;
+    else {
+      out_buffer = funcall_lisp(Q<"get-buffer-create">, {real});
+    }
+  }
+  int err_file = -1;
+  bool err_discard = nilp(err_dest);
+  if (stringp(err_dest)) {
+    std::string path = expand_file_name(str(err_dest), "");
+    err_file = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+  }
+  int in_file = -1;
+  if (stringp(infile)) {
+    std::string path = expand_file_name(str(infile), "");
+    in_file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in_file < 0) xsignal3(Qfile_missing, make_string_auto("Opening process input file"), make_string_auto("No such file or directory"), infile);
+  }
+  bool feed_region = stringp(region);
+  int null_fd = -1;
+  if ((discard && !async) || err_discard) null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+  int stderr_fd = err_file >= 0 ? err_file : err_discard ? null_fd : -1;
+  Spawned s = spawn(argv, in_file, out_file >= 0 ? out_file : (discard ? null_fd : -1), stderr_fd, feed_region,
+                    !discard && out_file < 0, false);
+  if (in_file >= 0) close(in_file);
+  if (out_file >= 0) close(out_file);
+  if (err_file >= 0) close(err_file);
+  if (null_fd >= 0) close(null_fd);
+  if (feed_region) {
+    std::string data;
+    for (int64_t c : string_to_chars(region)) {
+      if (char_byte8_p(c)) data.push_back(char(char_to_byte8(c)));
+      else append_char(data, c);
+    }
+    size_t off = 0;
+    while (off < data.size()) {
+      ssize_t w = ::write(s.in_fd, data.data() + off, data.size() - off);
+      if (w <= 0) break;
+      off += size_t(w);
+    }
+    close(s.in_fd);
+  }
+  if (async) return Qnil;
+  if (s.out_fd >= 0) {
+    std::string pending;
+    char buf[65536];
+    for (;;) {
+      ssize_t n = ::read(s.out_fd, buf, sizeof buf);
+      if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+      pending.append(buf, size_t(n));
+      if (pending.size() > (1 << 20)) {   // insert incrementally for big outputs
+        size_t cut = pending.size();
+        while (cut > 0 && (static_cast<unsigned char>(pending[cut - 1]) & 0xC0) == 0x80) --cut;
+        if (cut > 0 && static_cast<unsigned char>(pending[cut - 1]) >= 0xC0) --cut;
+        insert_text(out_buffer, std::string_view(pending).substr(0, cut));
+        pending.erase(0, cut);
+      }
+    }
+    if (!pending.empty()) insert_text(out_buffer, pending);
+    close(s.out_fd);
+  }
+  int st;
+  while (waitpid(s.pid, &st, 0) < 0 && errno == EINTR) {}
+  if (WIFEXITED(st)) return make_fixnum(WEXITSTATUS(st));
+  if (WIFSIGNALED(st)) {
+    const char* m = strsignal(WTERMSIG(st));
+    return make_string_auto(m ? m : "signal");
+  }
+  return make_fixnum(-1);
+}
+
+static Value register_process(ProcObj* p) {
+  Value v = make_native(PVec::Process, p);
+  p->self = v;
+  processes.push_back(v);
+  return v;
+}
+
+static Value unique_name(Value name) {
+  std::string base = str(name), n = base;
+  for (int i = 1;; ++i) {
+    bool taken = false;
+    for (Value v : processes) if (str(native_of<ProcObj>(v)->name) == n) { taken = true; break; }
+    if (!taken) return make_string_auto(n);
+    n = base + "<" + std::to_string(i) + ">";
+  }
+}
+
+static Value plist_get_kw(Rest r, const char* kw) {
+  for (int64_t i = 0; i + 1 < r.n; i += 2)
+    if (symbolp(r[i]) && symbol_name(r[i]) == kw) return r[i + 1];
+  return Qunbound;
+}
+
+static Value make_process(Rest r) {
+  auto get = [&](const char* k) { Value v = plist_get_kw(r, k); return v == Qunbound ? Qnil : v; };
+  Value name = get(":name"), command = get(":command"), buffer = get(":buffer");
+  if (!stringp(name)) error(":name value not a string");
+  if (!consp(command)) error(":command value not a list");
+  std::vector<std::string> argv;
+  for (Value l = command; consp(l); l = XCDR(l)) argv.push_back(str(as<String>(XCAR(l))));
+  Value stderr_v = get(":stderr");
+  bool separate = !nilp(stderr_v);
+  Spawned s = spawn(argv, -1, -1, -1, true, true, separate);
+  auto* p = new ProcObj;
+  p->name = unique_name(name);
+  p->command = command;
+  p->buffer = nilp(buffer) ? Qnil : funcall_lisp(Q<"get-buffer-create">, {buffer});
+  p->pid = s.pid;
+  p->in_fd = s.in_fd;
+  p->out_fd = s.out_fd;
+  fcntl(p->out_fd, F_SETFL, fcntl(p->out_fd, F_GETFL) | O_NONBLOCK);
+  p->filter = plist_get_kw(r, ":filter") == Qunbound ? Qnil : get(":filter");
+  p->sentinel = plist_get_kw(r, ":sentinel") == Qunbound ? Qnil : get(":sentinel");
+  Value noquery = get(":noquery");
+  p->query_on_exit = nilp(noquery);
+  p->coding = get(":coding");
+  if (consp(p->coding)) p->coding = XCAR(p->coding);
+  Value v = register_process(p);
+  GcRoot keep(v);
+  Value m = funcall_lisp(Q<"make-marker">, {});
+  if (pvecp(p->buffer, PVec::Buffer)) {
+    Value saved = current_buffer_value();
+    funcall_lisp(Q<"set-buffer">, {p->buffer});
+    funcall_lisp(Q<"set-marker">, {m, funcall_lisp(Q<"point-max">, {}), p->buffer});
+    funcall_lisp(Q<"set-buffer">, {saved});
+  }
+  p->mark = m;
+  if (separate) {
+    if (pvecp(stderr_v, PVec::Process)) {
+      // Not supported: piping into another process; deliver to its filter.
+      p->stderr_target = stderr_v;
+    } else {
+      // A pipe process feeding a buffer, like make-process :stderr BUFFER.
+      auto* e = new ProcObj;
+      e->name = unique_name(make_string_auto(str(p->name) + " stderr"));
+      e->buffer = funcall_lisp(Q<"get-buffer-create">, {stderr_v});
+      e->out_fd = s.err_fd;
+      e->pid = -1;
+      e->reaped = true;
+      fcntl(e->out_fd, F_SETFL, fcntl(e->out_fd, F_GETFL) | O_NONBLOCK);
+      Value ev = register_process(e);
+      Value em = funcall_lisp(Q<"make-marker">, {});
+      funcall_lisp(Q<"set-marker">, {em, make_fixnum(1), e->buffer});
+      e->mark = em;
+      (void)ev;
+    }
+  }
+  return v;
+}
+
+// ------------------------------------------------------------ public API
+}  // namespace el
+
+namespace elispp {
+std::vector<int> Runtime::event_fds() {
+  std::vector<int> fds;
+  for (el::Value v : el::processes) {
+    auto* p = el::native_of<el::ProcObj>(v);
+    if (p->out_fd >= 0) fds.push_back(p->out_fd);
+  }
+  return fds;
+}
+bool Runtime::dispatch_events(double timeout) { return el::wait_events(timeout, nullptr, false); }
+double Runtime::next_timer_delay() {
+  el::Value list = el::find_symbol_value(el::Q<"timer-list">);
+  double best = INFINITY, t = el::now_seconds();
+  for (el::Value l = list; el::consp(l); l = el::XCDR(l))
+    if (el::recordp(el::XCAR(l)) || el::vectorp(el::XCAR(l))) best = std::min(best, el::timer_time(el::XCAR(l)) - t);
+  return std::isfinite(best) ? std::max(0.0, best) : -1;
+}
+}  // namespace elispp
+
+namespace el {
+
+bool wait_events_for_sleep(double seconds) { return wait_events(seconds, nullptr, false); }
+
+EL_INIT_PRIO(init_process, 150) {
+  signal(SIGPIPE, SIG_IGN);
+  defvar_lisp("exec-path", Qnil);
+  {
+    const char* path = std::getenv("PATH");
+    std::string s = path ? path : "/usr/bin:/bin";
+    Value l = Qnil;
+    size_t i = 0;
+    std::vector<std::string> parts;
+    while (i <= s.size()) {
+      size_t j = s.find(':', i);
+      if (j == std::string::npos) j = s.size();
+      parts.push_back(s.substr(i, j - i));
+      i = j + 1;
+    }
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) l = cons(make_string_auto(*it), l);
+    set_default(Q<"exec-path">, l);
+  }
+  defvar_lisp("exec-suffixes", list1(make_string_auto("")));
+  defvar_lisp("process-connection-type", Qt);
+  defvar_lisp("process-adaptive-read-buffering", Qt);
+  defvar_lisp("process-error-pause-time", make_fixnum(1));
+  defvar_lisp("read-process-output-max", make_fixnum(65536));
+  defvar_lisp("process-prioritize-lower-fds", Qnil);
+  defvar_lisp("delete-exited-processes", Qt);
+  defvar_lisp("internal--daemon-sockname", Qnil);
+  defvar_lisp("timer-list", Qnil);
+  defvar_lisp("timer-idle-list", Qnil);
+
+  DEFUN("call-process", (Str program, Opt<Value> infile, Opt<Value> dest, Opt<Value> display, Rest args) -> Value {
+    return call_process(program, infile.value_or(Qnil), dest.value_or(Qnil), display.value_or(Qnil), args, Qnil);
+  });
+  DEFUN("call-process-region", (Value start, Value end, Str program, Opt<Value> del, Opt<Value> dest,
+                                Opt<Value> display, Rest args) -> Value {
+    Value text = stringp(start) ? start
+                 : nilp(start) ? funcall_lisp(Q<"buffer-string">, {})
+                               : funcall_lisp(Q<"buffer-substring-no-properties">, {start, end});
+    GcRoot keep(text);
+    if (del && !nilp(*del) && !stringp(start)) {
+      if (nilp(start)) funcall_lisp(Q<"erase-buffer">, {});
+      else funcall_lisp(Q<"delete-region">, {start, end});
+    }
+    return call_process(program, Qnil, dest.value_or(Qnil), display.value_or(Qnil), args, text);
+  });
+  DEFUN("make-process", (Rest r) -> Value { return make_process(r); });
+  DEFUN("processp", (Value p) -> bool { return pvecp(p, PVec::Process); });
+  DEFUN("process-list", () -> Value {
+    Value l = Qnil;
+    for (auto it = processes.rbegin(); it != processes.rend(); ++it) l = cons(*it, l);
+    return l;
+  });
+  DEFUN("get-process", (Value name) -> Value {
+    if (pvecp(name, PVec::Process)) return name;
+    if (pvecp(name, PVec::Buffer)) {
+      for (Value v : processes) if (native_of<ProcObj>(v)->buffer == name) return v;
+      return Qnil;
+    }
+    for (Value v : processes) if (equal(native_of<ProcObj>(v)->name, name)) return v;
+    return Qnil;
+  });
+  DEFUN("get-buffer-process", (Value b) -> Value {
+    Value buf = funcall_lisp(Q<"get-buffer">, {b});
+    if (nilp(buf)) return Qnil;
+    for (Value v : processes) {
+      ProcObj* p = native_of<ProcObj>(v);
+      if (p->buffer == buf && p->status == ProcObj::St::Run) return v;
+    }
+    for (Value v : processes) if (native_of<ProcObj>(v)->buffer == buf) return v;
+    return Qnil;
+  });
+  DEFUN("process-name", (Value p) -> Value { return proc(p)->name; });
+  DEFUN("process-command", (Value p) -> Value { return proc(p)->command; });
+  DEFUN("process-id", (Value p) -> Value { return proc(p)->pid > 0 ? make_fixnum(proc(p)->pid) : Qnil; });
+  DEFUN("process-buffer", (Value p) -> Value { return proc(p)->buffer; });
+  DEFUN("set-process-buffer", (Value p, Value b) -> Value {
+    proc(p)->buffer = b;
+    return b;
+  });
+  DEFUN("process-mark", (Value p) -> Value { return proc(p)->mark; });
+  DEFUN("process-filter", (Value p) -> Value {
+    Value f = proc(p)->filter;
+    return nilp(f) ? Q<"internal-default-process-filter"> : f;
+  });
+  DEFUN("set-process-filter", (Value p, Value f) -> Value { return proc(p)->filter = f; });
+  DEFUN("process-sentinel", (Value p) -> Value {
+    Value s = proc(p)->sentinel;
+    return nilp(s) ? Q<"internal-default-process-sentinel"> : s;
+  });
+  DEFUN("set-process-sentinel", (Value p, Value s) -> Value { return proc(p)->sentinel = s; });
+  DEFUN("process-status", (Value p) -> Value {
+    if (stringp(p)) {
+      Value r = funcall_lisp(Q<"get-process">, {p});
+      if (nilp(r)) return Qnil;
+      p = r;
+    }
+    ProcObj* x = proc(p);
+    reap_children();
+    return status_symbol(x);
+  });
+  DEFUN("process-exit-status", (Value p) -> int64_t {
+    ProcObj* x = proc(p);
+    reap_children();
+    return x->status == ProcObj::St::Exit || x->status == ProcObj::St::Signal ? x->code : 0;
+  });
+  DEFUN("process-live-p", (Value p) -> Value {
+    if (!pvecp(p, PVec::Process)) return Qnil;
+    ProcObj* x = native_of<ProcObj>(p);
+    reap_children();
+    // Live until reaped *and* its output drained, like Emacs (status open/run/stop).
+    bool live = x->status == ProcObj::St::Run || x->status == ProcObj::St::Stop;
+    return live ? cons(status_symbol(x), Qnil) : Qnil;
+  });
+  DEFUN("process-type", (Value p) -> Value { return proc(p)->pid > 0 ? Q<"real"> : Q<"pipe">; });
+  DEFUN("process-plist", (Value p) -> Value { return proc(p)->plist; });
+  DEFUN("set-process-plist", (Value p, Value pl) -> Value { return proc(p)->plist = pl; });
+  DEFUN("process-get", (Value p, Value prop) -> Value { return funcall_lisp(Q<"plist-get">, {proc(p)->plist, prop}); });
+  DEFUN("process-put", (Value p, Value prop, Value v) -> Value {
+    ProcObj* x = proc(p);
+    x->plist = funcall_lisp(Q<"plist-put">, {x->plist, prop, v});
+    return v;
+  });
+  DEFUN("process-query-on-exit-flag", (Value p) -> bool { return proc(p)->query_on_exit; });
+  DEFUN("set-process-query-on-exit-flag", (Value p, Value f) -> Value { proc(p)->query_on_exit = !nilp(f); return f; });
+  DEFUN("process-coding-system", (Value p) -> Value {
+    Value c = nilp(proc(p)->coding) ? Q<"utf-8-unix"> : proc(p)->coding;
+    return cons(c, c);
+  });
+  DEFUN("set-process-coding-system", (Value p, Opt<Value> dec, Opt<Value> enc) -> Value {
+    proc(p)->coding = dec.value_or(Qnil);
+    return Qnil;
+  });
+  DEFUN("process-tty-name", (Value p, Opt<Value> stream) -> Value { return Qnil; });
+  DEFUN("process-contact", (Value p, Opt<Value> key, Opt<Value> nb) -> Value { return Qt; });
+  DEFUN("process-thread", (Value p) -> Value { return Qnil; });
+  DEFUN("set-process-thread", (Value p, Value t) -> Value { return t; });
+  DEFUN("set-process-window-size", (Value p, Value h, Value w) -> Value { return Qnil; });
+  DEFUN("process-running-child-p", (Opt<Value> p) -> Value { return Qnil; });
+  DEFUN("process-send-string", (Value p, Str s) -> Value {
+    ProcObj* x = proc(p);
+    if (x->in_fd < 0) error("Process %s not running", str(x->name).c_str());
+    std::string data;
+    for (int64_t c : string_to_chars(s)) {
+      if (char_byte8_p(c)) data.push_back(char(char_to_byte8(c)));
+      else append_char(data, c);
+    }
+    size_t off = 0;
+    while (off < data.size()) {
+      ssize_t w = ::write(x->in_fd, data.data() + off, data.size() - off);
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0 && errno == EAGAIN) { wait_events(0.01, nullptr, false); continue; }
+      if (w <= 0) error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+      off += size_t(w);
+    }
+    return Qnil;
+  });
+  DEFUN("process-send-region", (Value p, Value a, Value b) -> Value {
+    return funcall_lisp(Q<"process-send-string">, {p, funcall_lisp(Q<"buffer-substring-no-properties">, {a, b})});
+  });
+  DEFUN("process-send-eof", (Opt<Value> p) -> Value {
+    ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->in_fd >= 0) { close(x->in_fd); x->in_fd = -1; }
+    return x->self;
+  });
+  auto sig = [](Value p, int s, bool group) -> Value {
+    ProcObj* x = proc(p);
+    if (x->pid > 0 && !x->reaped) {
+      if (group) kill(-x->pid, s);
+      else kill(x->pid, s);
+    }
+    return x->self;
+  };
+  (void)sig;
+  DEFUN("internal-default-signal-process", (Value p, Value s, Opt<Value> remote) -> Value {
+    int signo = fixnump(s) ? int(xfixnum(s)) : SIGTERM;
+    if (symbolp(s)) {
+      std::string n(symbol_name(s));
+      if (n.starts_with("SIG")) n = n.substr(3);
+      static const std::pair<const char*, int> names[] = {{"HUP", SIGHUP}, {"INT", SIGINT}, {"QUIT", SIGQUIT},
+          {"KILL", SIGKILL}, {"TERM", SIGTERM}, {"USR1", SIGUSR1}, {"USR2", SIGUSR2}, {"STOP", SIGSTOP},
+          {"CONT", SIGCONT}, {"TSTP", SIGTSTP}, {"ALRM", SIGALRM}, {"CHLD", SIGCHLD}, {"PIPE", SIGPIPE}};
+      for (auto& [k, v] : names) if (n == k) signo = v;
+    }
+    pid_t pid = fixnump(p) ? pid_t(xfixnum(p)) : (proc(p)->pid);
+    return make_fixnum(pid > 0 && kill(pid, signo) == 0 ? 0 : -1);
+  });
+  DEFUN("signal-process", (Value p, Value s, Opt<Value> remote) -> Value {
+    return funcall_lisp(Q<"internal-default-signal-process">, {p, s});
+  });
+  DEFUN("kill-process", (Opt<Value> p, Opt<Value> group) -> Value {
+    ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->pid > 0 && !x->reaped) kill(x->pid, SIGKILL);
+    return x->self;
+  });
+  DEFUN("interrupt-process", (Opt<Value> p, Opt<Value> group) -> Value {
+    ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->pid > 0 && !x->reaped) kill(x->pid, SIGINT);
+    return x->self;
+  });
+  DEFUN("internal-default-interrupt-process", (Opt<Value> p, Opt<Value> group) -> Value {
+    return funcall_lisp(Q<"interrupt-process">, {p.value_or(Qnil)});
+  });
+  DEFUN("quit-process", (Opt<Value> p, Opt<Value> group) -> Value {
+    ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->pid > 0 && !x->reaped) kill(x->pid, SIGQUIT);
+    return x->self;
+  });
+  DEFUN("stop-process", (Opt<Value> p, Opt<Value> group) -> Value {
+    ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->pid > 0 && !x->reaped) kill(x->pid, SIGSTOP);
+    return x->self;
+  });
+  DEFUN("continue-process", (Opt<Value> p, Opt<Value> group) -> Value {
+    ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->pid > 0 && !x->reaped) kill(x->pid, SIGCONT);
+    x->status = ProcObj::St::Run;
+    return x->self;
+  });
+  DEFUN("delete-process", (Opt<Value> p) -> Value {
+    Value pv = p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()});
+    if (nilp(pv)) return Qnil;
+    ProcObj* x = proc(pv);
+    if (x->pid > 0 && !x->reaped) {
+      kill(x->pid, SIGKILL);
+      int st;
+      waitpid(x->pid, &st, 0);
+      x->reaped = true;
+      x->status = ProcObj::St::Signal;
+      x->code = SIGKILL;
+    }
+    if (x->in_fd >= 0) close(x->in_fd);
+    if (x->out_fd >= 0) close(x->out_fd);
+    x->in_fd = x->out_fd = -1;
+    bool was_running = !x->status_changed;
+    x->status = ProcObj::St::Signal;
+    std::erase(processes, x->self);
+    if (was_running) {
+      GcRoot keep(x->self);
+      x->status_changed = false;
+      // Emacs runs the sentinel with "killed\n" when deleting a live process.
+      run_sentinel(x);
+    }
+    return Qnil;
+  });
+  DEFUN("accept-process-output", (Opt<Value> p, Opt<Value> secs, Opt<Value> ms, Opt<Value> just_this) -> bool {
+    double t = 0;
+    bool have_timeout = false;
+    if (secs && numberp(*secs)) { t = fixnump(*secs) ? double(xfixnum(*secs)) : xfloat(*secs); have_timeout = true; }
+    if (ms && fixnump(*ms)) { t += double(xfixnum(*ms)) / 1000.0; have_timeout = true; }
+    ProcObj* x = p && !nilp(*p) ? proc(*p) : nullptr;
+    if (x && x->out_fd < 0 && x->reaped && !x->status_changed) return false;
+    return wait_events(have_timeout ? t : (x ? -1 : 0), x, just_this && !nilp(*just_this));
+  });
+  DEFUN("internal-default-process-filter", (Value p, Str text) -> Value {
+    ProcObj* x = proc(p);
+    if (!pvecp(x->buffer, PVec::Buffer) || nilp(funcall_lisp(Q<"buffer-live-p">, {x->buffer}))) return Qnil;
+    Value saved = current_buffer_value();
+    funcall_lisp(Q<"set-buffer">, {x->buffer});
+    BufferObj* b = current_buffer();
+    int64_t opoint = b->pt;
+    Value mp = funcall_lisp(Q<"marker-position">, {x->mark});
+    int64_t mark = fixnump(mp) ? xfixnum(mp) : b->zv;
+    bool at_mark = opoint == mark;
+    size_t depth = specpdl.size();
+    specbind(Q<"inhibit-read-only">, Qt);
+    b->pt = mark;
+    funcall_lisp(Q<"insert-before-markers-and-inherit">, {text});
+    funcall_lisp(Q<"set-marker">, {x->mark, make_fixnum(b->pt)});
+    if (!at_mark) b->pt = opoint >= mark ? opoint + xstring(text)->size : opoint;
+    unbind_to(depth);
+    funcall_lisp(Q<"set-buffer">, {saved});
+    return Qnil;
+  });
+  DEFUN("internal-default-process-sentinel", (Value p, Str msg) -> Value {
+    ProcObj* x = proc(p);
+    if (!pvecp(x->buffer, PVec::Buffer) || nilp(funcall_lisp(Q<"buffer-live-p">, {x->buffer}))) return Qnil;
+    Value saved = current_buffer_value();
+    funcall_lisp(Q<"set-buffer">, {x->buffer});
+    BufferObj* b = current_buffer();
+    int64_t opoint = b->pt;
+    size_t depth = specpdl.size();
+    specbind(Q<"inhibit-read-only">, Qt);
+    b->pt = b->zv;
+    std::string m = "\nProcess " + str(x->name) + " " + std::string(msg->sv());
+    funcall_lisp(Q<"insert-before-markers">, {make_string_auto(m)});
+    b->pt = opoint;
+    unbind_to(depth);
+    funcall_lisp(Q<"set-buffer">, {saved});
+    return Qnil;
+  });
+  DEFUN("waiting-for-user-input-p", () -> bool { return false; });
+  DEFUN("list-system-processes", () -> Value { return Qnil; });
+  DEFUN("process-attributes", (Value pid) -> Value { return Qnil; });
+  DEFUN("num-processors", (Opt<Value> query) -> int64_t { return sysconf(_SC_NPROCESSORS_ONLN); });
+  DEFUN("gnutls-available-p", () -> Value { return Qnil; });
+  DEFUN("network-interface-list", (Opt<Value> full, Opt<Value> family) -> Value { return Qnil; });
+  DEFUN("make-pipe-process", (Rest r) -> Value { error("make-pipe-process is not supported yet"); });
+  DEFUN("make-network-process", (Rest r) -> Value { error("Network processes are not supported yet"); });
+  DEFUN("make-serial-process", (Rest r) -> Value { error("Serial processes are not supported"); });
+}
+
+}  // namespace el

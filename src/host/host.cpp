@@ -5,6 +5,7 @@
 // the engine may assume a display exists.
 #include <poll.h>
 #include <unistd.h>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <thread>
@@ -109,7 +110,14 @@ EL_INIT(init_host) {
   DEFUN("input-pending-p", (Opt<Value> check_timers) -> bool { return host().input_pending(); });
   DEFUN("sleep-for", (Value secs, Opt<Value> ms) -> Value {
     double s = seconds_arg(secs) + (ms ? seconds_arg(*ms) / 1000.0 : 0);
-    if (s > 0) std::this_thread::sleep_for(std::chrono::duration<double>(s));
+    // Like Emacs: timers and process output keep running while sleeping.
+    extern bool wait_events_for_sleep(double);
+    using clock = std::chrono::steady_clock;
+    auto end = clock::now() + std::chrono::duration<double>(s);
+    while (s > 0) {
+      wait_events_for_sleep(s);
+      s = std::chrono::duration<double>(end - clock::now()).count();
+    }
     return Qnil;
   });
   DEFUN("sit-for-internal-placeholder", () -> Value { return Qnil; });

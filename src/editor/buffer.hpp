@@ -20,12 +20,14 @@ struct BufferObj final : NativeObj {
   Value syntax_table = Qnil;
   Value case_table = Qnil;
   Value category_table = Qnil;
+  Value mark = Qnil;                  // the mark marker, created on first use
   Value locals_case_table() const { return case_table; }
   bool live = true;
   bool modified = false;
   bool multibyte = true;
   bool watched = false;   // host display wants change events for this buffer
   int64_t modiff = 1, chars_modiff = 1, save_modiff = 1, autosave_modiff = 0;
+  int64_t visited_modtime_sec = 0, visited_modtime_nsec = 0;   // 0: unknown, -1: nonexistent
   std::vector<MarkerObj*> markers;
   PropList props;                  // text properties, 0-based
   std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
@@ -37,6 +39,7 @@ struct BufferObj final : NativeObj {
     t.mark(syntax_table);
     t.mark(case_table);
     t.mark(category_table);
+    t.mark(mark);
     props.trace(t);
     t.mark_range(overlays.data(), overlays.size());
   }

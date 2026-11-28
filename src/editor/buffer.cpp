@@ -1,7 +1,9 @@
 // editor/buffer.cpp — buffers, markers, narrowing, buffer-local variables.
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <vector>
+#include <unistd.h>
 #include "editor/buffer.hpp"
 #include "editor/insdel.hpp"
 #include "elispp/elispp.hpp"
@@ -287,6 +289,20 @@ static Value find_buffer(Value name) {
   return Qnil;
 }
 
+// The startup directory, abbreviated like startup.el's command-line does.
+static Value initial_directory() {
+  char buf[4096];
+  std::string d = getcwd(buf, sizeof buf) ? std::string(buf) : "/";
+  if (!d.ends_with('/')) d += '/';
+  const char* home = std::getenv("HOME");
+  if (home && *home && std::string_view(home) != "/") {
+    std::string h = home;
+    if (h.ends_with('/')) h.pop_back();
+    if (d.starts_with(h) && (d.size() == h.size() || d[h.size()] == '/')) d = "~" + d.substr(h.size());
+  }
+  return make_string_auto(d);
+}
+
 static Value new_buffer(Value name) {
   auto* b = new BufferObj;
   b->name = name;
@@ -296,6 +312,12 @@ static Value new_buffer(Value name) {
   // Like Emacs: buffers whose names start with a space don't record undo.
   if (stringp(name) && xstring(name)->nbytes() > 0 && xstring(name)->data[0] == ' ')
     b->locals = cons(cons(Q<"buffer-undo-list">, Qt), b->locals);
+  // buffer.c: a new buffer's directory is the current buffer's.
+  Value dir = Qnil;
+  if (!nilp(current_buffer_v))
+    for (Value l = native_of<BufferObj>(current_buffer_v)->locals; consp(l); l = XCDR(l))
+      if (XCAR(XCAR(l)) == Q<"default-directory">) { dir = XCDR(XCAR(l)); break; }
+  b->locals = cons(cons(Q<"default-directory">, nilp(dir) ? initial_directory() : dir), b->locals);
   return v;
 }
 
@@ -633,6 +655,11 @@ EL_INIT_PRIO(init_buffers, 30) {
   // markers
   DEFUN("markerp", (Value m) -> bool { return markerp(m); });
   DEFUN("make-marker", () -> Value { return marker_object(new MarkerObj); });
+  // Each buffer owns one mark marker; it points nowhere until the mark is set.
+  DEFUN("mark-marker", () -> Value {
+    if (nilp(cur()->mark)) cur()->mark = marker_object(new MarkerObj);
+    return cur()->mark;
+  });
   DEFUN("point-marker", () -> Value {
     auto* m = new MarkerObj;
     m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->pt;

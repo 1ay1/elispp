@@ -134,6 +134,15 @@ class Runtime {
   void watch_buffer(Value buffer, bool on = true);
   Value find_buffer(std::string_view name);   // nil if none
 
+  // Event loop integration. A host's main loop polls event_fds() (process
+  // pipes) together with its own input, sleeping at most next_timer_delay()
+  // seconds (-1: no timer pending), then calls dispatch_events(0) to run
+  // process filters, sentinels and due timers. Returns true if any process
+  // output was handled.
+  std::vector<int> event_fds();
+  double next_timer_delay();
+  bool dispatch_events(double timeout_s = 0);
+
   Host& host();
   static Runtime* current();
 

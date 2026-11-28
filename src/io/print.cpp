@@ -17,6 +17,7 @@ std::string marker_print_desc(Value m);
 std::string overlay_print_desc(Value o);
 std::string frame_print_desc(Value f);
 std::string window_print_desc(Value w);
+std::string process_print_desc(Value p);
 std::string window_config_print_desc(Value c);
 Value char_table_header(Value ct);
 bool bool_vector_p(Value v);
@@ -311,6 +312,7 @@ struct Printer {
       case PVec::Overlay: str(overlay_print_desc(v)); return;
       case PVec::Frame: str(frame_print_desc(v)); return;
       case PVec::Window: str(window_print_desc(v)); return;
+      case PVec::Process: str(process_print_desc(v)); return;
       case PVec::Obarray: str("#<obarray>"); return;
       default: {
         std::string d = window_config_print_desc(v);
