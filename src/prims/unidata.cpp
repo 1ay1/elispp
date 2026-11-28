@@ -1,0 +1,348 @@
+// prims/unidata.cpp — case tables, char widths, syntax tables, categories.
+//
+// data/unidata.tsv is dumped from GNU Emacs by tools/gen-unidata.el and
+// embedded at build time, so the *standard* tables are identical to Emacs's.
+// They are real char-tables: Lisp may modify them (characters.el does) and
+// the engine's case conversion, regexps and syntax scanning see the change.
+#include <charconv>
+#include <string_view>
+#include "editor/buffer.hpp"
+#include "prims/chartab.hpp"
+#include "prims/defun.hpp"
+#include "prims/strings.hpp"
+
+namespace el {
+
+static constexpr char kUnidata[] = {
+#embed "../../data/unidata.tsv"
+    , 0};
+
+Value make_bool_vector(int64_t n, bool init);
+bool bool_vector_ref(Value v, int64_t i);
+void bool_vector_set(Value v, int64_t i, bool b);
+
+static Value std_case = Qnil, std_syntax = Qnil, std_category = Qnil, width_table = Qnil;
+static Value syntax_entries[16];   // shared (CODE) cons per plain class, like Emacs
+
+template <class F>
+static void each_record(char tag, F&& f) {
+  std::string_view all(kUnidata);
+  size_t i = 0;
+  while (i < all.size()) {
+    size_t nl = all.find('\n', i);
+    if (nl == std::string_view::npos) nl = all.size();
+    std::string_view line = all.substr(i, nl - i);
+    i = nl + 1;
+    if (line.empty() || line[0] != tag) continue;
+    int64_t v[4] = {0, 0, 0, 0};
+    const char* p = line.data() + 2;
+    const char* end = line.data() + line.size();
+    for (int k = 0; k < 4 && p < end; ++k) {
+      auto r = std::from_chars(p, end, v[k]);
+      p = r.ptr;
+      while (p < end && *p == ' ') ++p;
+    }
+    f(v[0], v[1], v[2], v[3]);
+  }
+}
+
+// ------------------------------------------------------------ case
+static CharTableObj* case_table_of_buffer() {
+  BufferObj* b = current_buffer();
+  Value t = b ? b->locals_case_table() : Qnil;
+  return xchartab(char_table_p(t) ? t : std_case);
+}
+
+int64_t downcase_char(int64_t c) {
+  if (nilp(std_case)) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+  Value v = case_table_of_buffer()->get(c);
+  return fixnump(v) ? xfixnum(v) : c;
+}
+
+int64_t upcase_char(int64_t c) {
+  if (nilp(std_case)) return c >= 'a' && c <= 'z' ? c - 32 : c;
+  CharTableObj* ct = case_table_of_buffer();
+  Value up = ct->extras.empty() ? Qnil : ct->extras[0];
+  if (!char_table_p(up)) return c;
+  Value v = xchartab(up)->get(c);
+  return fixnump(v) ? xfixnum(v) : c;
+}
+
+static void build_case_table() {
+  put(Q<"case-table">, Q<"char-table-extra-slots">, make_fixnum(3));
+  std_case = make_char_table(Q<"case-table">, Qnil);
+  Value up = make_char_table(Q<"case-table">, Qnil);
+  CharTableObj* down = xchartab(std_case);
+  CharTableObj* upt = xchartab(up);
+  // Identity for ASCII, like Emacs's init_casetab_once.
+  for (int64_t c = 0; c < 128; ++c) {
+    down->set(c, make_fixnum(c >= 'A' && c <= 'Z' ? c + 32 : c));
+    upt->set(c, make_fixnum(c >= 'a' && c <= 'z' ? c - 32 : c));
+  }
+  each_record('D', [&](int64_t a, int64_t b, int64_t d, int64_t) {
+    for (int64_t c = std::max<int64_t>(a, 128); c <= b; ++c) down->set(c, make_fixnum(c + d));
+  });
+  each_record('U', [&](int64_t a, int64_t b, int64_t d, int64_t) {
+    for (int64_t c = std::max<int64_t>(a, 128); c <= b; ++c) upt->set(c, make_fixnum(c + d));
+  });
+  down->extras[0] = up;
+}
+
+static bool case_table_p(Value t) {
+  if (!char_table_p(t) || !(xchartab(t)->purpose == Q<"case-table">)) return false;
+  for (Value e : xchartab(t)->extras)
+    if (!nilp(e) && !(char_table_p(e) && xchartab(e)->purpose == Q<"case-table">)) return false;
+  return true;
+}
+
+// ------------------------------------------------------------ width
+int64_t char_width(int64_t c) {
+  if (c == '\t') {
+    Value tw = find_symbol_value(Q<"tab-width">);
+    return fixnump(tw) ? xfixnum(tw) : 8;
+  }
+  if (c < 0x20 || c == 0x7F) return 2;           // ^X
+  if (c < 0x7F) return 1;
+  if (c > 0x3FFF7F) return 4;                    // raw byte: \NNN
+  Value v = xchartab(width_table)->get(c);
+  return fixnump(v) ? xfixnum(v) : 1;
+}
+
+// ------------------------------------------------------------ syntax
+// Class codes: 0 ws 1 punct 2 word 3 symbol 4 open 5 close 6 quote 7 string
+// 8 math 9 escape 10 charquote 11 comment 12 endcomment 13 inherit
+// 14 generic-comment 15 generic-string.
+static Value syntax_entry(int64_t code, int64_t match) {
+  if (match < 0 && code < 16) return syntax_entries[code];
+  return cons(make_fixnum(code), match < 0 ? Qnil : make_fixnum(match));
+}
+
+static void build_syntax_table() {
+  put(Q<"syntax-table">, Q<"char-table-extra-slots">, make_fixnum(1));
+  for (int64_t k = 0; k < 16; ++k) syntax_entries[k] = list1(make_fixnum(k));
+  std_syntax = make_char_table(Q<"syntax-table">, syntax_entries[2]);
+  CharTableObj* st = xchartab(std_syntax);
+  each_record('S', [&](int64_t a, int64_t b, int64_t code, int64_t match) {
+    if (match < 0) st->set_range(a, b, syntax_entry(code, -1));
+    else for (int64_t c = a; c <= b; ++c) st->set(c, syntax_entry(code, match));
+  });
+  st->set_range(0x3FFF80, 0x3FFFFF, syntax_entries[1]);   // raw bytes: punctuation
+}
+
+Value standard_syntax_table() { return std_syntax; }
+
+// The syntax entry of C in the current buffer's syntax table.
+Value syntax_entry_of(int64_t c) {
+  BufferObj* b = current_buffer();
+  Value t = b && char_table_p(b->syntax_table) ? b->syntax_table : std_syntax;
+  Value e = xchartab(t)->get(c);
+  if (consp(e) && fixnump(XCAR(e)) && (xfixnum(XCAR(e)) & 0xFFFF) == 13)   // inherit
+    e = xchartab(std_syntax)->get(c);
+  return e;
+}
+
+int syntax_class_of(int64_t c) {
+  if (nilp(std_syntax)) return c < 128 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) ? 2 : 1;
+  Value e = syntax_entry_of(c);
+  if (!consp(e) || !fixnump(XCAR(e))) return 2;
+  return int(xfixnum(XCAR(e)) & 0xFFFF);
+}
+
+// ------------------------------------------------------------ categories
+// Category table: char-table whose values are 128-bit bool-vectors.
+// Extra slot 0: vector of 95 docstrings (categories ' '..'~').
+static Value category_table_arg(Value t) {
+  if (nilp(t)) {
+    Value c = current_buffer() ? current_buffer()->category_table : Qnil;
+    return char_table_p(c) ? c : std_category;
+  }
+  if (!char_table_p(t) || !(xchartab(t)->purpose == Q<"category-table">)) wrong_type(Q<"category-table-p">, t);
+  return t;
+}
+
+static Value empty_category_set() { return make_bool_vector(128, false); }
+
+static void build_category_table() {
+  put(Q<"category-table">, Q<"char-table-extra-slots">, make_fixnum(2));
+  std_category = make_char_table(Q<"category-table">, Qnil);
+  xchartab(std_category)->extras[0] = make_vector(95, Qnil);
+  xchartab(std_category)->dflt = empty_category_set();
+}
+
+bool char_has_category(int64_t c, int64_t cat) {
+  Value set = xchartab(category_table_arg(Qnil))->get(c);
+  return pvecp(set, PVec::BoolVector) && cat >= 0 && cat < 128 && bool_vector_ref(set, cat);
+}
+
+static Value case_or_buffer_table(Value t) { return t; }
+
+EL_INIT_PRIO(init_unidata, 25) {
+  staticpro(&std_case);
+  staticpro(&std_syntax);
+  staticpro(&std_category);
+  staticpro(&width_table);
+  for (Value& v : syntax_entries) staticpro(&v);
+  build_case_table();
+  build_syntax_table();
+  build_category_table();
+  width_table = make_char_table(Qnil, Qnil);
+  each_record('W', [&](int64_t a, int64_t b, int64_t w, int64_t) { xchartab(width_table)->set_range(a, b, make_fixnum(w)); });
+  defvar_lisp("char-width-table", width_table);
+  set_default(Q<"char-width-table">, width_table);
+  defvar_lisp("ambiguous-width-chars", make_char_table(Qnil, Qnil));
+  defvar_lisp("printable-chars", make_char_table(Qnil, Qt));
+  defvar_lisp("word-combining-categories", Qnil);
+  defvar_lisp("word-separating-categories", Qnil);
+
+  DEFUN("standard-case-table", () -> Value { return std_case; });
+  DEFUN("current-case-table", () -> Value {
+    Value t = current_buffer()->locals_case_table();
+    return char_table_p(t) ? t : std_case;
+  });
+  DEFUN("case-table-p", (Value t) -> bool { return case_table_p(t); });
+  DEFUN("set-case-table", (Value t) -> Value {
+    if (!case_table_p(t)) wrong_type(Q<"case-table-p">, t);
+    current_buffer()->case_table = t;
+    return t;
+  });
+  DEFUN("set-standard-case-table", (Value t) -> Value {
+    if (!case_table_p(t)) wrong_type(Q<"case-table-p">, t);
+    std_case = t;
+    return t;
+  });
+  DEFUN("char-width", (Char c) -> int64_t { return char_width(c.get()); });
+  DEFUN("string-width", (Str s, Opt<Value> from, Opt<Value> to) -> int64_t {
+    std::vector<int64_t> cs = string_to_chars(s);
+    int64_t a = from ? as<Fixnum>(*from).get() : 0, b = to ? as<Fixnum>(*to).get() : int64_t(cs.size());
+    if (a < 0) a += int64_t(cs.size());
+    if (b < 0) b += int64_t(cs.size());
+    int64_t w = 0;
+    for (int64_t i = a; i < b && i < int64_t(cs.size()); ++i) w += cs[size_t(i)] == '\t' ? 8 : char_width(cs[size_t(i)]);
+    return w;
+  });
+
+  // syntax tables
+  DEFUN("standard-syntax-table", () -> Value { return std_syntax; });
+  DEFUN("syntax-table", () -> Value {
+    BufferObj* b = current_buffer();
+    return char_table_p(b->syntax_table) ? b->syntax_table : std_syntax;
+  });
+  DEFUN("set-syntax-table", (Value t) -> Value {
+    if (!char_table_p(t) || !(xchartab(t)->purpose == Q<"syntax-table">)) wrong_type(Q<"syntax-table-p">, t);
+    current_buffer()->syntax_table = t;
+    return t;
+  });
+  DEFUN("syntax-table-p", (Value t) -> bool {
+    return char_table_p(t) && xchartab(t)->purpose == Q<"syntax-table">;
+  });
+  DEFUN("copy-syntax-table", (Opt<Value> table) -> Value {
+    extern Value copy_char_table(Value);
+    Value src = table ? *table : std_syntax;
+    Value c = copy_char_table(src);
+    // Like Emacs: the copy inherits from the standard table unless it is it.
+    if (nilp(xchartab(c)->parent) && !(src == std_syntax)) {}
+    else if (src == std_syntax) { xchartab(c)->set_range(0, 0x3FFFFF, Qnil); xchartab(c)->parent = std_syntax; }
+    return c;
+  });
+  DEFUN("char-syntax", (Char c) -> int64_t {
+    static const char cls[] = " .w_()'\"$\\/<>@!|";
+    int k = syntax_class_of(c);
+    return cls[k & 15];
+  });
+  DEFUN("syntax-class-to-char", (Nat n) -> int64_t {
+    static const char cls[] = " .w_()'\"$\\/<>@!|";
+    if (n.get() > 15) args_out_of_range(n, make_fixnum(15));
+    return cls[n.get()];
+  });
+  DEFUN("internal--syntax-entry", (Char c) -> Value { return syntax_entry_of(c); });
+
+  // categories
+  DEFUN("standard-category-table", () -> Value { return std_category; });
+  DEFUN("category-table", () -> Value { return category_table_arg(Qnil); });
+  DEFUN("category-table-p", (Value t) -> bool { return char_table_p(t) && xchartab(t)->purpose == Q<"category-table">; });
+  DEFUN("set-category-table", (Value t) -> Value {
+    current_buffer()->category_table = category_table_arg(t);
+    return t;
+  });
+  DEFUN("make-category-table", () -> Value {
+    Value t = make_char_table(Q<"category-table">, Qnil);
+    xchartab(t)->extras[0] = make_vector(95, Qnil);
+    xchartab(t)->dflt = empty_category_set();
+    return t;
+  });
+  DEFUN("copy-category-table", (Opt<Value> t) -> Value {
+    extern Value copy_char_table(Value);
+    Value c = copy_char_table(category_table_arg(t.value_or(Qnil)));
+    Value docs = xchartab(c)->extras[0];
+    if (vectorp(docs)) xchartab(c)->extras[0] = funcall_lisp(Q<"copy-sequence">, {docs});
+    return c;
+  });
+  DEFUN("define-category", (Char cat, Str doc, Opt<Value> table) -> Value {
+    Value t = category_table_arg(table.value_or(Qnil));
+    if (cat.get() < ' ' || cat.get() > '~') error("Invalid category character");
+    Value docs = xchartab(t)->extras[0];
+    if (!nilp(xvector(docs)->items()[cat.get() - ' '])) error("Category `%c' is already defined", char(cat.get()));
+    xvector(docs)->items()[cat.get() - ' '] = doc;
+    return Qnil;
+  });
+  DEFUN("category-docstring", (Char cat, Opt<Value> table) -> Value {
+    Value t = category_table_arg(table.value_or(Qnil));
+    if (cat.get() < ' ' || cat.get() > '~') return Qnil;
+    return xvector(xchartab(t)->extras[0])->items()[cat.get() - ' '];
+  });
+  DEFUN("get-unused-category", (Opt<Value> table) -> Value {
+    Value t = category_table_arg(table.value_or(Qnil));
+    Value docs = xchartab(t)->extras[0];
+    for (int64_t i = 0; i < 95; ++i)
+      if (nilp(xvector(docs)->items()[i])) return make_fixnum(i + ' ');
+    return Qnil;
+  });
+  DEFUN("modify-category-entry", (Value range, Char cat, Opt<Value> table, Opt<Value> reset) -> Value {
+    Value t = category_table_arg(table.value_or(Qnil));
+    CharTableObj* ct = xchartab(t);
+    int64_t from, to;
+    if (consp(range)) { from = as<Character>(XCAR(range)).get(); to = as<Character>(XCDR(range)).get(); }
+    else from = to = as<Character>(range).get();
+    // Rewrite each run of shared sets once (sets stay shared like Emacs's).
+    std::vector<std::pair<Value, Value>> memo;
+    GcVec keep;
+    std::vector<std::tuple<int64_t, int64_t, Value>> runs;
+    ct->for_each_run([&](int64_t a, int64_t b, Value v) {
+      int64_t x = std::max(a, from), y = std::min(b, to);
+      if (x <= y) runs.push_back({x, y, v});
+    });
+    for (auto& [a, b, v] : runs) {
+      Value old = nilp(v) ? ct->dflt : v;
+      Value nv = Qnil;
+      for (auto& [o, n] : memo) if (o == old) nv = n;
+      if (nilp(nv)) {
+        nv = make_bool_vector(128, false);
+        if (pvecp(old, PVec::BoolVector))
+          for (int64_t i = 0; i < 128; ++i) bool_vector_set(nv, i, bool_vector_ref(old, i));
+        bool_vector_set(nv, cat.get(), !reset);
+        memo.push_back({old, nv});
+        keep.push_back(nv);
+      }
+      ct->set_range(a, b, nv);
+    }
+    return Qnil;
+  });
+  DEFUN("char-category-set", (Char c) -> Value {
+    Value s = xchartab(category_table_arg(Qnil))->get(c.get());
+    return pvecp(s, PVec::BoolVector) ? s : empty_category_set();
+  });
+  DEFUN("category-set-mnemonics", (Value set) -> Value {
+    std::string out;
+    for (int64_t i = ' '; i <= '~'; ++i)
+      if (bool_vector_ref(set, i)) out.push_back(char(i));
+    return make_string_auto(out);
+  });
+  DEFUN("make-category-set", (Str cats) -> Value {
+    Value s = empty_category_set();
+    for (int64_t c : string_to_chars(cats)) if (c >= 0 && c < 128) bool_vector_set(s, c, true);
+    return s;
+  });
+  (void)case_or_buffer_table;
+}
+
+}  // namespace el

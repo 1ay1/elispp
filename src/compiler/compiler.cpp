@@ -652,6 +652,8 @@ struct Compiler {
           try {
             form = expand_macro(c, XCDR(fn), args);
           } catch (LispSignal&) {
+            // Executing now (top level / deferred form): a real error, like Emacs.
+            if (!c->ahead) throw;
             return deferred(c, form);
           }
           continue;

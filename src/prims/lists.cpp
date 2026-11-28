@@ -1,6 +1,7 @@
 // prims/lists.cpp — lists and generic sequence functions.
 #include <algorithm>
 #include "compiler/compiler.hpp"
+#include "prims/chartab.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -12,6 +13,7 @@ int64_t bool_vector_size(Value v);
 bool bool_vector_ref(Value v, int64_t i);
 Value make_bool_vector(int64_t n, bool init);
 void bool_vector_set(Value v, int64_t i, bool b);
+Value copy_char_table(Value ct);
 
 // Visit each element of any sequence, in order.
 template <class F>
@@ -99,11 +101,7 @@ static Value copy_sequence(Value s) {
           for (int64_t i = 0; i < bool_vector_size(o); ++i) bool_vector_set(r, i, bool_vector_ref(o, i));
           return r;
         }
-        if (pvecp(o, PVec::CharTable)) {
-          Value r = make_pvec(PVec::CharTable, int64_t(xvec(o)->size), Qnil);
-          std::copy_n(xvector(o)->items(), xvec(o)->size, xvector(r)->items());
-          return r;
-        }
+        if (pvecp(o, PVec::CharTable)) return copy_char_table(o);
         wrong_type(Qsequencep, o);
       });
 }
@@ -532,8 +530,7 @@ EL_INIT(init_lists) {
     else if (stringp(a)) for (int64_t i = 0; i < xstring(a)->size; ++i) string_set_char(a, i, as<Character>(x));
     else if (bool_vector_p(a)) for (int64_t i = 0; i < bool_vector_size(a); ++i) bool_vector_set(a, i, !nilp(x));
     else if (pvecp(a, PVec::CharTable)) {
-      Vector* v = xvector(a);
-      std::fill_n(v->items(), v->size, x);
+      xchartab(a)->set_range(0, MAX_CHAR, x);
     } else wrong_type(Qarrayp, a);
     return a;
   });

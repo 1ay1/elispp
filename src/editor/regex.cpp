@@ -12,7 +12,8 @@
 
 namespace el {
 
-int syntax_class_of(int64_t c);   // editor/search.cpp: 0 ws,1 punct,2 word,3 symbol,4 open,5 close,...
+int syntax_class_of(int64_t c);   // prims/unidata.cpp: 0 ws,1 punct,2 word,3 symbol,4 open,5 close,...
+bool char_has_category(int64_t c, int64_t cat);
 
 enum Op : uint8_t {
   CHAR, ANY, SET, NSET, SPLIT, JMP, SAVE, MATCH, BOL, EOL, BUFBEG, BUFEND, POINT,
@@ -461,17 +462,7 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
         case NCATEGORY: {
           if (pos >= limit) { ok = false; break; }
           int64_t c = text[size_t(pos)];
-          bool hit;
-          switch (in.a) {
-            case 'a': hit = c < 0x80; break;
-            case 'l': hit = c >= 0x80 && c < 0x100; break;
-            case 'g': hit = c >= 0x370 && c < 0x400; break;
-            case 'y': hit = c >= 0x400 && c < 0x530; break;
-            case 'j': case 'C': case 'c': case 'h': hit = c >= 0x3000 && c < 0xA000; break;
-            case '^': hit = c >= 0x300 && c < 0x370; break;
-            case '|': hit = c >= 0x2E80; break;
-            default: hit = c >= 0x80; break;
-          }
+          bool hit = char_has_category(c, in.a);
           if (hit == (in.op == CATEGORY)) { ++pos; ++pc; } else ok = false;
           break;
         }

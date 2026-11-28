@@ -7,38 +7,9 @@
 
 namespace el {
 
+int syntax_class_of(int64_t c);   // prims/unidata.cpp
+
 // ------------------------------------------------------------ syntax
-// Standard syntax table for ASCII, exactly as GNU Emacs initializes it.
-static constexpr char kAsciiSyntax[] =
-    ".........  .  .................. .\".ww_.()__._._wwwwwwwwww..___..wwwwwwwwwwwwwwwwwwwwwwwwww(\\)._."
-    "wwwwwwwwwwwwwwwwwwwwwwwwww(_)..";
-static_assert(sizeof(kAsciiSyntax) == 129);
-
-static int code_of(char c) {
-  switch (c) {
-    case ' ': return 0;
-    case '.': return 1;
-    case 'w': return 2;
-    case '_': return 3;
-    case '(': return 4;
-    case ')': return 5;
-    case '"': return 7;
-    case '\\': return 9;
-    default: return 1;
-  }
-}
-
-int syntax_class_of(int64_t c) {
-  if (c < 128) return code_of(kAsciiSyntax[c]);
-  if (c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200B) || c == 0x202F || c == 0x205F) return 0;
-  if ((c >= 0xA1 && c <= 0xBF && c != 0xAA && c != 0xB5 && c != 0xBA) || c == 0xD7 || c == 0xF7) return 1;
-  if ((c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E) || (c >= 0x3001 && c <= 0x3003) ||
-      (c >= 0x3008 && c <= 0x3011) || (c >= 0xFF01 && c <= 0xFF0F))
-    return 1;
-  if (c > 0x3FFF7F) return 1;   // raw bytes
-  return 2;
-}
-
 static const char kClassChars[] = " .w_()'\"$\\/<>@!|";
 
 // ------------------------------------------------------------ match data
@@ -419,8 +390,6 @@ EL_INIT(init_search) {
   DEFUN("skip-chars-backward", (Str s, Opt<Value> lim) -> int64_t { return skip_chars(s, lim.value_or(Qnil), false, false); });
   DEFUN("skip-syntax-forward", (Str s, Opt<Value> lim) -> int64_t { return skip_chars(s, lim.value_or(Qnil), true, true); });
   DEFUN("skip-syntax-backward", (Str s, Opt<Value> lim) -> int64_t { return skip_chars(s, lim.value_or(Qnil), false, true); });
-  DEFUN("char-syntax", (Char c) -> int64_t { return kClassChars[syntax_class_of(c)]; });
-  DEFUN("syntax-class-to-char", (Nat n) -> int64_t { return n < 16 ? kClassChars[n.get()] : ' '; });
   DEFUN("string-to-syntax", (Str s) -> Value {
     std::vector<int64_t> cs = string_to_chars(s);
     if (cs.empty()) return Qnil;
@@ -442,24 +411,6 @@ EL_INIT(init_search) {
     }
     return cons(make_fixnum(code), match);
   });
-  DEFUN("standard-syntax-table", () -> Value {
-    static Value table = Qnil;
-    if (nilp(table)) {
-      staticpro(&table);
-      put(Q<"syntax-table">, Q<"char-table-extra-slots">, make_fixnum(1));
-      table = funcall_lisp(Q<"make-char-table">, {Q<"syntax-table">, Qnil});
-    }
-    return table;
-  });
-  DEFUN("syntax-table", () -> Value {
-    BufferObj* b = current_buffer();
-    if (nilp(b->syntax_table)) b->syntax_table = funcall_lisp(Q<"standard-syntax-table">, {});
-    return b->syntax_table;
-  });
-  DEFUN("set-syntax-table", (Value t) -> Value { current_buffer()->syntax_table = t; return t; });
-  DEFUN("syntax-table-p", (Value t) -> bool {
-    return pvecp(t, PVec::CharTable) && funcall_lisp(Q<"char-table-subtype">, {t}) == Q<"syntax-table">;
-  });
   DEFUN("modify-syntax-entry", (Value c, Str newentry, Opt<Value> table) -> Value {
     Value t = table ? *table : funcall_lisp(Q<"syntax-table">, {});
     Value entry = funcall_lisp(Q<"string-to-syntax">, {newentry});
@@ -467,6 +418,13 @@ EL_INIT(init_search) {
     return Qnil;
   });
   DEFUN("matching-paren", (Char c) -> Value {
+    extern Value syntax_entry_of(int64_t);
+    Value e = syntax_entry_of(c.get());
+    if (!consp(e) || !fixnump(XCAR(e))) return Qnil;
+    int64_t cls = xfixnum(XCAR(e)) & 0xFFFF;
+    return cls == 4 || cls == 5 ? XCDR(e) : Qnil;
+  });
+  DEFUN("matching-paren-old-placeholder", (Char c) -> Value {
     switch (c.get()) {
       case '(': return make_fixnum(')');
       case ')': return make_fixnum('(');

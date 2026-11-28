@@ -200,72 +200,6 @@ Value make_bool_vector_from_bytes(int64_t n, std::string_view bits) {
   return v;
 }
 
-// ------------------------------------------------------------ char-tables
-// Representation: slots [0]=default [1]=parent [2]=purpose [3]=ascii-cache
-// [4]=extra-slots-count, [5..5+extra) extra slots, then a Lisp hash table
-// mapping chars to values plus a sorted range list. Simple and exact.
-enum { CT_DEFAULT, CT_PARENT, CT_PURPOSE, CT_ASCII, CT_NEXTRA, CT_MAP, CT_RANGES, CT_FIXED };
-
-bool char_table_p(Value v) { return pvecp(v, PVec::CharTable); }
-
-static Value ct_slot(Value ct, int i) { return xvector(ct)->items()[i]; }
-
-Value make_char_table(Value purpose, Value init) {
-  int64_t extra = 0;
-  if (symbolp(purpose) && !nilp(purpose)) {
-    Value n = get(purpose, Q<"char-table-extra-slots">);
-    if (fixnump(n)) extra = xfixnum(n);
-  }
-  Value v = make_pvec(PVec::CharTable, CT_FIXED + extra, Qnil);
-  Value* it = xvector(v)->items();
-  it[CT_DEFAULT] = init;
-  it[CT_PURPOSE] = purpose;
-  it[CT_NEXTRA] = make_fixnum(extra);
-  it[CT_MAP] = new_hash_table({Qeq, Qnil, Qnil, 0}, Qnil);
-  it[CT_RANGES] = Qnil;
-  return v;
-}
-
-Value char_table_ref(Value ct, int64_t c) {
-  for (Value t = ct; char_table_p(t); t = ct_slot(t, CT_PARENT)) {
-    HashTable* h = native_of<HashTable>(ct_slot(t, CT_MAP));
-    int32_t i = h->lookup(make_fixnum(c));
-    if (i >= 0 && !nilp(h->vals[size_t(i)])) return h->vals[size_t(i)];
-    for (Value r = ct_slot(t, CT_RANGES); consp(r); r = XCDR(r)) {
-      Value e = XCAR(r);   // (FROM TO . VAL)
-      if (xfixnum(XCAR(e)) <= c && c <= xfixnum(XCAR(XCDR(e))) && !nilp(XCDR(XCDR(e)))) {
-        if (i < 0) return XCDR(XCDR(e));
-      }
-    }
-    if (!nilp(ct_slot(t, CT_DEFAULT))) return ct_slot(t, CT_DEFAULT);
-  }
-  return Qnil;
-}
-
-Value char_table_set(Value ct, int64_t c, Value v) {
-  native_of<HashTable>(ct_slot(ct, CT_MAP))->put(make_fixnum(c), v);
-  return v;
-}
-
-static void char_table_set_range(Value ct, int64_t from, int64_t to, Value v) {
-  if (to - from < 256) {
-    for (int64_t c = from; c <= to; ++c) char_table_set(ct, c, v);
-    return;
-  }
-  // Remove point entries in range so the range wins.
-  HashTable* h = native_of<HashTable>(ct_slot(ct, CT_MAP));
-  std::vector<Value> kill;
-  for (size_t i = 0; i < h->keys.size(); ++i)
-    if (fixnump(h->keys[i]) && xfixnum(h->keys[i]) >= from && xfixnum(h->keys[i]) <= to) kill.push_back(h->keys[i]);
-  for (Value k : kill) h->remove(k);
-  xvector(ct)->items()[CT_RANGES] = cons(cons(make_fixnum(from), cons(make_fixnum(to), v)), ct_slot(ct, CT_RANGES));
-}
-
-Value make_char_table_from_vector(Value v, bool sub) {
-  // Printed char-tables are not round-tripped exactly; produce an empty table.
-  return make_char_table(Qnil, Qnil);
-}
-
 // ------------------------------------------------------------ primitives
 EL_INIT(init_hash) {
   DEFUN("make-hash-table", (Rest r) -> Value {
@@ -335,49 +269,6 @@ EL_INIT(init_hash) {
     return n;
   });
 
-  DEFUN("make-char-table", (Value purpose, Opt<Value> init) -> Value {
-    return make_char_table(purpose, init.value_or(Qnil));
-  });
-  DEFUN("char-table-p", (Value v) -> bool { return char_table_p(v); });
-  DEFUN("char-table-subtype", (Value ct) -> Value { return ct_slot(ct, CT_PURPOSE); });
-  DEFUN("char-table-parent", (Value ct) -> Value { return ct_slot(ct, CT_PARENT); });
-  DEFUN("set-char-table-parent", (Value ct, Value p) -> Value { xvector(ct)->items()[CT_PARENT] = p; return p; });
-  DEFUN("char-table-extra-slot", (Value ct, Nat n) -> Value {
-    if (n >= xfixnum(ct_slot(ct, CT_NEXTRA))) args_out_of_range(ct, n);
-    return ct_slot(ct, int(CT_FIXED + n));
-  });
-  DEFUN("set-char-table-extra-slot", (Value ct, Nat n, Value v) -> Value {
-    if (n >= xfixnum(ct_slot(ct, CT_NEXTRA))) args_out_of_range(ct, n);
-    return xvector(ct)->items()[CT_FIXED + n] = v;
-  });
-  DEFUN("char-table-range", (Value ct, Value range) -> Value {
-    if (nilp(range)) return ct_slot(ct, CT_DEFAULT);
-    if (fixnump(range)) return char_table_ref(ct, xfixnum(range));
-    if (consp(range)) return char_table_ref(ct, xfixnum(XCAR(range)));
-    return Qnil;
-  });
-  DEFUN("set-char-table-range", (Value ct, Value range, Value v) -> Value {
-    if (nilp(range)) xvector(ct)->items()[CT_DEFAULT] = v;
-    else if (range == Qt) char_table_set_range(ct, 0, MAX_CHAR, v);
-    else if (fixnump(range)) char_table_set(ct, xfixnum(range), v);
-    else if (consp(range)) char_table_set_range(ct, xfixnum(XCAR(range)), xfixnum(XCDR(range)), v);
-    return v;
-  });
-  DEFUN("map-char-table", (Value fn, Value ct) -> Value {
-    HashTable* h = native_of<HashTable>(ct_slot(ct, CT_MAP));
-    GcVec ks, vs;
-    for (size_t i = 0; i < h->keys.size(); ++i)
-      if (!(h->keys[i] == Qunbound) && !nilp(h->vals[i])) { ks.push_back(h->keys[i]); vs.push_back(h->vals[i]); }
-    for (Value r = ct_slot(ct, CT_RANGES); consp(r); r = XCDR(r)) {
-      Value e = XCAR(r);
-      ks.push_back(cons(XCAR(e), XCAR(XCDR(e))));
-      vs.push_back(XCDR(XCDR(e)));
-    }
-    for (size_t i = 0; i < ks.size(); ++i) funcall_lisp(fn, {ks[i], vs[i]});
-    return Qnil;
-  });
-  DEFUN("optimize-char-table", (Value ct, Opt<Value> test) -> Value { return Qnil; });
-  DEFUN("unicode-property-table-internal", (Value p) -> Value { return Qnil; });
 }
 
 }  // namespace el

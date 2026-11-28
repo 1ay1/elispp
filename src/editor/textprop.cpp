@@ -1,0 +1,527 @@
+// editor/textprop.cpp — text property intervals and their primitives.
+#include "editor/textprop.hpp"
+#include <algorithm>
+#include "editor/buffer.hpp"
+#include "elispp/elispp.hpp"
+#include "gc/heap.hpp"
+#include "prims/defun.hpp"
+
+namespace el {
+
+static Value copy_list_shallow(Value l) {
+  Value head = Qnil, tail = Qnil;
+  for (; consp(l); l = XCDR(l)) {
+    Value c = cons(XCAR(l), Qnil);
+    if (nilp(head)) head = c;
+    else xcons(tail)->cdr = c;
+    tail = c;
+  }
+  return head;
+}
+
+static Value plist_lookup(Value plist, Value prop, bool* found) {
+  for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+    if (XCAR(l) == prop) { *found = true; return XCAR(XCDR(l)); }
+  *found = false;
+  return Qnil;
+}
+
+bool plists_equal(Value a, Value b) {
+  int64_t na = 0, nb = 0;
+  for (Value l = a; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+    ++na;
+    bool found;
+    Value v = plist_lookup(b, XCAR(l), &found);
+    if (!found || !(v == XCAR(XCDR(l)))) return false;
+  }
+  for (Value l = b; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) ++nb;
+  return na == nb;
+}
+
+Value textget(Value plist, Value prop) {
+  bool found;
+  Value v = plist_lookup(plist, prop, &found);
+  if (found) return v;
+  Value cat = plist_lookup(plist, Q<"category">, &found);
+  if (found && symbolp(cat) && !nilp(cat)) {
+    Value cv = plist_lookup(xsymbol(cat)->plist, prop, &found);
+    if (found) return cv;
+  }
+  Value alias = find_symbol_value(Q<"char-property-alias-alist">);
+  if (consp(alias)) {
+    Value entry = assq_value(prop, alias);
+    for (Value l = cdr(entry); consp(l); l = XCDR(l)) {
+      Value av = plist_lookup(plist, XCAR(l), &found);
+      if (found) return av;
+    }
+  }
+  Value dflt = find_symbol_value(Q<"default-text-properties">);
+  if (consp(dflt)) return plist_lookup(dflt, prop, &found);
+  return Qnil;
+}
+
+// ------------------------------------------------------------ PropList
+int64_t PropList::index_at(int64_t pos) const {
+  auto it = std::upper_bound(runs.begin(), runs.end(), pos, [](int64_t p, const PropRun& r) { return p < r.end; });
+  if (it == runs.end() || it->start > pos) return -1;
+  return int64_t(it - runs.begin());
+}
+
+Value PropList::plist_at(int64_t pos) const {
+  int64_t i = index_at(pos);
+  return i < 0 ? Qnil : runs[size_t(i)].plist;
+}
+
+void PropList::ensure(int64_t len) {
+  if (runs.empty() && len > 0) runs.push_back({0, len, Qnil});
+}
+
+void PropList::split_at(int64_t pos) {
+  int64_t i = index_at(pos);
+  if (i < 0) return;
+  PropRun& r = runs[size_t(i)];
+  if (r.start == pos) return;
+  PropRun right{pos, r.end, copy_list_shallow(r.plist)};
+  r.end = pos;
+  runs.insert(runs.begin() + i + 1, right);
+}
+
+bool PropList::modify(int64_t len, int64_t a, int64_t b, Value plist, int mode) {
+  if (a >= b) return false;
+  if (runs.empty()) {
+    if (mode == 2 || (mode == 1 && nilp(plist))) return false;
+    ensure(len);
+  }
+  // Check first whether anything would change, so unchanged ranges aren't split
+  // (Emacs's add_text_properties does the same scan).
+  bool any = false;
+  for (const PropRun& r : runs) {
+    if (r.end <= a || r.start >= b) continue;
+    if (mode == 1) { if (!plists_equal(r.plist, plist)) any = true; }
+    else {
+      for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
+        bool found;
+        Value v = plist_lookup(r.plist, XCAR(l), &found);
+        if (mode == 0 ? (!found || !(v == car(XCDR(l)))) : found) any = true;
+      }
+    }
+    if (any) break;
+  }
+  if (!any) return false;
+  split_at(a);
+  split_at(b);
+  for (PropRun& r : runs) {
+    if (r.end <= a || r.start >= b) continue;
+    if (mode == 1) { r.plist = copy_list_shallow(plist); continue; }
+    for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
+      Value prop = XCAR(l), val = car(XCDR(l));
+      if (mode == 0) {
+        bool done = false;
+        for (Value p = r.plist; consp(p) && consp(XCDR(p)); p = XCDR(XCDR(p)))
+          if (XCAR(p) == prop) { xcons(XCDR(p))->car = val; done = true; break; }
+        if (!done) r.plist = cons(prop, cons(val, r.plist));
+      } else {
+        Value prev = Qnil;
+        for (Value p = r.plist; consp(p) && consp(XCDR(p)); p = XCDR(XCDR(p))) {
+          if (XCAR(p) == prop) {
+            if (nilp(prev)) r.plist = XCDR(XCDR(p));
+            else xcons(prev)->cdr = XCDR(XCDR(p));
+            break;
+          }
+          prev = XCDR(p);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool PropList::add_face(int64_t len, int64_t a, int64_t b, Value prop, Value face, bool append) {
+  if (a >= b) return false;
+  ensure(len);
+  split_at(a);
+  split_at(b);
+  for (PropRun& r : runs) {
+    if (r.end <= a || r.start >= b) continue;
+    bool found;
+    Value old = plist_lookup(r.plist, prop, &found);
+    Value nv;
+    if (!found || nilp(old)) nv = face;
+    else {
+      // A face list vs. a single anonymous face plist like (:weight bold).
+      bool old_list = consp(old) && !(symbolp(car(old)) && symbol_name(car(old)).starts_with(':')) &&
+                      !(car(old) == Q<"foreground-color">) && !(car(old) == Q<"background-color">);
+      Value ol = old_list ? old : list1(old);
+      if (append) {
+        Value copy = copy_list_shallow(ol);
+        nv = funcall_lisp(Q<"append">, {copy, list1(face)});
+      } else {
+        nv = cons(face, ol);
+      }
+    }
+    bool done = false;
+    for (Value p = r.plist; consp(p) && consp(XCDR(p)); p = XCDR(XCDR(p)))
+      if (XCAR(p) == prop) { xcons(XCDR(p))->car = nv; done = true; break; }
+    if (!done) r.plist = cons(prop, cons(nv, r.plist));
+  }
+  return true;
+}
+
+static Value sticky_plist(const PropList& pl, int64_t pos) {
+  // Properties inherited by text inserted at POS (Emacs's default:
+  // rear-sticky, not front-sticky), honoring text-property-default-nonsticky.
+  GcVec pairs;
+  Value dflt_ns = find_symbol_value(Q<"text-property-default-nonsticky">);
+  if (pos > 0) {
+    Value left = pl.plist_at(pos - 1);
+    Value rns = textget(left, Q<"rear-nonsticky">);
+    if (!(rns == Qt)) {
+      for (Value l = left; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+        Value p = XCAR(l);
+        if (consp(rns) && !nilp(memq_value(p, rns))) continue;
+        Value e = consp(dflt_ns) ? assq_value(p, dflt_ns) : Qnil;
+        if (consp(e) && !nilp(XCDR(e))) continue;
+        pairs.push_back(p);
+        pairs.push_back(XCAR(XCDR(l)));
+      }
+    }
+  }
+  Value right = pl.plist_at(pos);
+  Value fs = textget(right, Q<"front-sticky">);
+  for (Value l = right; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+    Value p = XCAR(l);
+    if (!(fs == Qt || (consp(fs) && !nilp(memq_value(p, fs))))) continue;
+    bool dup = false;
+    for (size_t k = 0; k < pairs.size(); k += 2) if (pairs[k] == p) dup = true;
+    if (!dup) { pairs.push_back(p); pairs.push_back(XCAR(XCDR(l))); }
+  }
+  Value out = Qnil;
+  for (size_t k = pairs.size(); k >= 2; k -= 2) out = cons(pairs[k - 2], cons(pairs[k - 1], out));
+  return out;
+}
+
+void PropList::insert_gap(int64_t pos, int64_t n, bool inherit) {
+  if (runs.empty() || n <= 0) return;
+  Value inherited = inherit ? sticky_plist(*this, pos) : Qnil;
+  int64_t i = index_at(pos > 0 ? pos - 1 : 0);
+  bool extend = false;
+  if (pos > 0 && i >= 0 && runs[size_t(i)].end == pos) {
+    // At a boundary (or the end): join the left run if it would get the same plist.
+    extend = inherit ? plists_equal(runs[size_t(i)].plist, inherited) : nilp(runs[size_t(i)].plist);
+  } else if (pos == 0 && !runs.empty()) {
+    extend = false;
+  } else if (i >= 0 && inherit && plists_equal(runs[size_t(i)].plist, inherited)) {
+    extend = true;   // strictly inside a run whose properties are all sticky
+  }
+  for (PropRun& r : runs) {
+    if (r.start >= pos && !(extend && &r == &runs[size_t(i)])) r.start += n;
+    if (r.end > pos || (extend && &r == &runs[size_t(i)])) r.end += n;
+  }
+  if (extend) return;
+  // Create a new run [pos, pos+n), splitting the run that contained pos.
+  int64_t j = index_at(pos);
+  if (j >= 0 && runs[size_t(j)].start < pos) {
+    // The containing run was stretched over the gap: split it into three.
+    PropRun& r = runs[size_t(j)];
+    PropRun right{pos + n, r.end, copy_list_shallow(r.plist)};
+    r.end = pos;
+    runs.insert(runs.begin() + j + 1, right);
+  }
+  auto at = std::lower_bound(runs.begin(), runs.end(), pos, [](const PropRun& r, int64_t p) { return r.start < p; });
+  runs.insert(at, PropRun{pos, pos + n, copy_list_shallow(inherited)});
+}
+
+void PropList::delete_range(int64_t a, int64_t b) {
+  if (runs.empty() || a >= b) return;
+  int64_t n = b - a;
+  std::vector<PropRun> out;
+  out.reserve(runs.size());
+  for (PropRun r : runs) {
+    int64_t s = r.start, e = r.end;
+    auto map = [&](int64_t p) { return p <= a ? p : p >= b ? p - n : a; };
+    s = map(s);
+    e = map(e);
+    if (e > s) out.push_back({s, e, r.plist});
+  }
+  runs.swap(out);
+}
+
+PropList PropList::slice(int64_t a, int64_t b) const {
+  PropList out;
+  for (const PropRun& r : runs) {
+    int64_t s = std::max(r.start, a), e = std::min(r.end, b);
+    if (e > s) out.runs.push_back({s - a, e - a, copy_list_shallow(r.plist)});
+  }
+  return out;
+}
+
+void PropList::graft(int64_t len, const PropList& other, int64_t offset) {
+  for (const PropRun& r : other.runs)
+    if (!nilp(r.plist)) modify(len, r.start + offset, r.end + offset, r.plist, 1);
+}
+
+Value PropList::to_flat() const {
+  Value out = Qnil;
+  for (auto it = runs.rbegin(); it != runs.rend(); ++it)
+    if (!nilp(it->plist)) out = cons(make_fixnum(it->start), cons(make_fixnum(it->end), cons(it->plist, out)));
+  return out;
+}
+
+PropList PropList::from_flat(Value flat, int64_t len) {
+  PropList p;
+  int64_t pos = 0;
+  for (Value l = flat; consp(l) && consp(XCDR(l)) && consp(XCDR(XCDR(l))); l = XCDR(XCDR(XCDR(l)))) {
+    int64_t s = xfixnum(XCAR(l)), e = xfixnum(XCAR(XCDR(l)));
+    if (s > pos) p.runs.push_back({pos, s, Qnil});
+    if (e > s) p.runs.push_back({s, e, XCAR(XCDR(XCDR(l)))});
+    pos = std::max(pos, e);
+  }
+  if (!p.runs.empty() && pos < len) p.runs.push_back({pos, len, Qnil});
+  return p;
+}
+
+void PropList::trace(Tracer& t) const {
+  for (const PropRun& r : runs) t.mark(r.plist);
+}
+
+PropList string_props(Value s) { return PropList::from_flat(xstring(s)->plist, xstring(s)->size); }
+void set_string_props(Value s, const PropList& p) { xstring(s)->plist = p.to_flat(); }
+PropList& buffer_props(BufferObj* b) { return b->props; }
+
+void notify_prop_change(BufferObj* b, int64_t s, int64_t e) {
+  b->modified = true;
+  if (!b->watched) return;
+  for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, s, e, e});
+}
+
+void insert_string_props(BufferObj* b, Value s, int64_t at1) {
+  if (!stringp(s) || nilp(xstring(s)->plist)) return;
+  PropList sp = string_props(s);
+  b->props.graft(int64_t(b->text.size()), sp, at1 - 1);
+}
+
+// ------------------------------------------------------------ object dispatch
+// A text-property "object": a string (0-based positions) or a buffer (1-based).
+struct PropObj {
+  Value obj;
+  BufferObj* buf = nullptr;
+  PropList strprops;
+  bool is_string = false;
+  int64_t lo, hi;        // valid position range in the object's own coordinates
+  int64_t base;          // subtract to get 0-based index
+
+  static PropObj of(Value object) {
+    PropObj o;
+    if (nilp(object)) object = current_buffer_value();
+    o.obj = object;
+    if (stringp(object)) {
+      o.is_string = true;
+      o.strprops = string_props(object);
+      o.lo = 0;
+      o.hi = xstring(object)->size;
+      o.base = 0;
+    } else {
+      o.buf = as<BufferObj>(object).ptr();
+      o.lo = o.buf->begv;
+      o.hi = o.buf->zv;
+      o.base = 1;
+    }
+    return o;
+  }
+  PropList& props() { return is_string ? strprops : buf->props; }
+  int64_t len() const { return is_string ? xstring(obj)->size : int64_t(buf->text.size()); }
+  int64_t pos(Value v) const {
+    int64_t p = is_string ? as<Fixnum>(v).get() : position_arg(v);
+    if (p < lo || p > hi) args_out_of_range(v, v);
+    return p;
+  }
+  void commit(int64_t a, int64_t b) {
+    if (is_string) set_string_props(obj, strprops);
+    else notify_prop_change(buf, a, b);
+  }
+};
+
+static Value modify_props(Value start, Value end, Value plist, Value object, int mode) {
+  PropObj o = PropObj::of(object);
+  int64_t a = o.pos(start), b = o.pos(end);
+  if (a > b) std::swap(a, b);
+  bool changed = o.props().modify(o.len(), a - o.base, b - o.base, plist, mode);
+  if (changed) o.commit(a, b);
+  return boolv(changed);
+}
+
+// Scan for the next position where SAME(plist_here, plist_there) fails.
+// Returns nil (or LIMIT) if nothing changes before the end of the object.
+template <class Same>
+static Value scan_change(Value pos, Value object, Value limit, bool forward, Same same) {
+  PropObj o = PropObj::of(object);
+  int64_t p = o.pos(pos);
+  int64_t lim = nilp(limit) ? 0 : (o.is_string ? as<Fixnum>(limit).get() : position_arg(limit));
+  PropList& pl = o.props();
+  auto at = [&](int64_t q) { return pl.plist_at(q - o.base); };
+  auto run_end = [&](int64_t q) {
+    int64_t i = pl.index_at(q - o.base);
+    return i < 0 ? o.hi : std::min(pl.runs[size_t(i)].end + o.base, o.hi);
+  };
+  auto run_start = [&](int64_t q) {
+    int64_t i = pl.index_at(q - o.base);
+    return i < 0 ? o.lo : std::max(pl.runs[size_t(i)].start + o.base, o.lo);
+  };
+  if (forward) {
+    if (p >= o.hi) return limit;
+    Value here = at(p);
+    int64_t q = p;
+    for (;;) {
+      q = run_end(q);
+      if (q >= o.hi) return limit;
+      if (!same(here, at(q))) break;
+    }
+    return !nilp(limit) && lim < q ? limit : make_fixnum(q);
+  }
+  if (p <= o.lo) return limit;
+  Value here = at(p - 1);
+  int64_t q = p - 1;
+  for (;;) {
+    int64_t s = run_start(q);
+    if (s <= o.lo) return limit;
+    if (!same(here, at(s - 1))) return !nilp(limit) && lim > s ? limit : make_fixnum(s);
+    q = s - 1;
+  }
+}
+
+// get-char-property: overlays (by priority) then text properties.
+Value overlay_char_property(BufferObj* b, int64_t pos, Value prop, Value* which);   // overlay.cpp
+
+static Value get_char_property(Value pos, Value prop, Value object, Value* overlay) {
+  if (overlay) *overlay = Qnil;
+  if (nilp(object) || pvecp(object, PVec::Buffer)) {
+    BufferObj* b = nilp(object) ? current_buffer() : as<BufferObj>(object).ptr();
+    int64_t p = position_arg(pos);
+    Value which = Qnil;
+    Value v = overlay_char_property(b, p, prop, &which);
+    if (!nilp(which)) { if (overlay) *overlay = which; return v; }
+    if (p < 1 || p >= b->z()) return Qnil;
+    return textget(b->props.plist_at(p - 1), prop);
+  }
+  PropObj o = PropObj::of(object);
+  int64_t p = o.pos(pos);
+  if (p >= o.hi) return Qnil;
+  return textget(o.props().plist_at(p - o.base), prop);
+}
+
+EL_INIT(init_textprop) {
+  defvar_lisp("char-property-alias-alist", Qnil);
+  defvar_lisp("default-text-properties", Qnil);
+  defvar_lisp("text-property-default-nonsticky",
+              list({cons(Q<"syntax-table">, Qt), cons(Q<"display">, Qt), cons(Q<"composition">, Qt),
+                    cons(Q<"cursor">, Qt)}));
+  defvar_lisp("inhibit-point-motion-hooks", Qt);
+
+  DEFUN("text-properties-at", (Value pos, Opt<Value> object) -> Value {
+    PropObj o = PropObj::of(object.value_or(Qnil));
+    int64_t p = o.pos(pos);
+    if (p >= o.hi) return Qnil;
+    return o.props().plist_at(p - o.base);
+  });
+  DEFUN("get-text-property", (Value pos, Value prop, Opt<Value> object) -> Value {
+    PropObj o = PropObj::of(object.value_or(Qnil));
+    int64_t p = o.pos(pos);
+    if (p >= o.hi) return Qnil;
+    return textget(o.props().plist_at(p - o.base), prop);
+  });
+  DEFUN("get-char-property", (Value pos, Value prop, Opt<Value> object) -> Value {
+    return get_char_property(pos, prop, object.value_or(Qnil), nullptr);
+  });
+  DEFUN("get-pos-property", (Value pos, Value prop, Opt<Value> object) -> Value {
+    return get_char_property(pos, prop, object.value_or(Qnil), nullptr);
+  });
+  DEFUN("get-char-property-and-overlay", (Value pos, Value prop, Opt<Value> object) -> Value {
+    Value ov;
+    Value v = get_char_property(pos, prop, object.value_or(Qnil), &ov);
+    return cons(v, ov);
+  });
+  DEFUN("put-text-property", (Value a, Value b, Value prop, Value val, Opt<Value> object) -> Value {
+    modify_props(a, b, list2(prop, val), object.value_or(Qnil), 0);
+    return Qnil;
+  });
+  DEFUN("add-text-properties", (Value a, Value b, Value plist, Opt<Value> object) -> Value {
+    return modify_props(a, b, plist, object.value_or(Qnil), 0);
+  });
+  DEFUN("set-text-properties", (Value a, Value b, Value plist, Opt<Value> object) -> Value {
+    PropObj o = PropObj::of(object.value_or(Qnil));
+    int64_t x = o.pos(a), y = o.pos(b);
+    if (x > y) std::swap(x, y);
+    // Setting nil on the whole object removes the tree entirely, like Emacs.
+    if (nilp(plist) && x == o.lo && y == o.hi && o.is_string) {
+      xstring(o.obj)->plist = Qnil;
+      return Qt;
+    }
+    o.props().modify(o.len(), x - o.base, y - o.base, plist, 1);
+    o.commit(x, y);
+    return Qt;
+  });
+  DEFUN("remove-text-properties", (Value a, Value b, Value plist, Opt<Value> object) -> Value {
+    return modify_props(a, b, plist, object.value_or(Qnil), 2);
+  });
+  DEFUN("remove-list-of-text-properties", (Value a, Value b, Value props, Opt<Value> object) -> Value {
+    Value plist = Qnil;
+    for (Value l = props; consp(l); l = XCDR(l)) plist = cons(XCAR(l), cons(Qnil, plist));
+    return modify_props(a, b, plist, object.value_or(Qnil), 2);
+  });
+  DEFUN("add-face-text-property", (Value a, Value b, Value face, Opt<Value> append, Opt<Value> object) -> Value {
+    PropObj o = PropObj::of(object.value_or(Qnil));
+    int64_t x = o.pos(a), y = o.pos(b);
+    if (x > y) std::swap(x, y);
+    if (o.props().add_face(o.len(), x - o.base, y - o.base, Q<"face">, face, bool(append))) o.commit(x, y);
+    return Qnil;
+  });
+  DEFUN("propertize", (Str s, Rest props) -> Value {
+    if (props.n & 1) xsignal2(Qwrong_number_of_arguments, Q<"propertize">, make_fixnum(props.n + 1));
+    Value r = make_string(s->sv(), s->multibyte());
+    xstring(r)->plist = s->plist;
+    PropList pl = string_props(r);
+    Value plist = Qnil;
+    for (int64_t i = 0; i < props.n; i += 2) plist = cons(props[i], cons(props[i + 1], plist));
+    pl.modify(s->size, 0, s->size, plist, 0);
+    set_string_props(r, pl);
+    return r;
+  });
+  DEFUN("next-property-change", (Value pos, Opt<Value> object, Opt<Value> limit) -> Value {
+    return scan_change(pos, object.value_or(Qnil), limit.value_or(Qnil), true, plists_equal);
+  });
+  DEFUN("previous-property-change", (Value pos, Opt<Value> object, Opt<Value> limit) -> Value {
+    return scan_change(pos, object.value_or(Qnil), limit.value_or(Qnil), false, plists_equal);
+  });
+  DEFUN("next-single-property-change", (Value pos, Value prop, Opt<Value> object, Opt<Value> limit) -> Value {
+    return scan_change(pos, object.value_or(Qnil), limit.value_or(Qnil), true,
+                       [prop](Value a, Value b) { return textget(a, prop) == textget(b, prop); });
+  });
+  DEFUN("previous-single-property-change", (Value pos, Value prop, Opt<Value> object, Opt<Value> limit) -> Value {
+    return scan_change(pos, object.value_or(Qnil), limit.value_or(Qnil), false,
+                       [prop](Value a, Value b) { return textget(a, prop) == textget(b, prop); });
+  });
+  DEFUN("text-property-any", (Value a, Value b, Value prop, Value val, Opt<Value> object) -> Value {
+    PropObj o = PropObj::of(object.value_or(Qnil));
+    int64_t x = o.pos(a), y = o.pos(b);
+    for (int64_t p = x; p < y; ++p)
+      if (textget(o.props().plist_at(p - o.base), prop) == val) return make_fixnum(p);
+    return Qnil;
+  });
+  DEFUN("text-property-not-all", (Value a, Value b, Value prop, Value val, Opt<Value> object) -> Value {
+    PropObj o = PropObj::of(object.value_or(Qnil));
+    int64_t x = o.pos(a), y = o.pos(b);
+    for (int64_t p = x; p < y; ++p)
+      if (!(textget(o.props().plist_at(p - o.base), prop) == val)) return make_fixnum(p);
+    return Qnil;
+  });
+  DEFUN("text-property-search-forward-placeholder", () -> Value { return Qnil; });
+  DEFUN("object-intervals", (Value object) -> Value {
+    PropObj o = PropObj::of(object);
+    Value out = Qnil;
+    for (auto it = o.props().runs.rbegin(); it != o.props().runs.rend(); ++it)
+      out = cons(list3(make_fixnum(it->start + o.base), make_fixnum(it->end + o.base), it->plist), out);
+    return out;
+  });
+}
+
+}  // namespace el

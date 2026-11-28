@@ -61,7 +61,7 @@ static bool equal_rec(Value a, Value b, int depth) {
         if (x->type != y->type) return false;
         switch (x->type) {
           case PVec::Bignum: return eql(a, b);
-          case PVec::Normal: case PVec::Record: case PVec::CharTable: case PVec::SubCharTable: {
+          case PVec::Normal: case PVec::Record: case PVec::SubCharTable: {
             if (x->size != y->size) return false;
             Value *p = static_cast<Vector*>(x)->items(), *q = static_cast<Vector*>(y)->items();
             for (uint64_t i = 0; i < x->size; ++i)

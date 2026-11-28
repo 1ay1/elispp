@@ -209,7 +209,6 @@ void trace_vec(Tracer& t, VecLike* v) {
   switch (v->type) {
     case PVec::Normal:
     case PVec::Record:
-    case PVec::CharTable:
     case PVec::SubCharTable:
       t.mark_range(static_cast<Vector*>(v)->items(), v->size);
       break;

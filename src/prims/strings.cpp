@@ -108,43 +108,6 @@ void append_as_multibyte(std::string& out, Value v) {
 Value build_string(std::string_view bytes, bool multibyte) { return make_string(bytes, multibyte); }
 std::string to_std(Value s) { return std::string(xstring(s)->sv()); }
 
-int64_t downcase_char(int64_t c) {
-  if (c >= 'A' && c <= 'Z') return c + 32;
-  if (c < 0x80) return c;
-  extern int64_t unicode_lower(int64_t);
-  return unicode_lower(c);
-}
-int64_t upcase_char(int64_t c) {
-  if (c >= 'a' && c <= 'z') return c - 32;
-  if (c < 0x80) return c;
-  extern int64_t unicode_upper(int64_t);
-  return unicode_upper(c);
-}
-
-// Simple case tables for Latin-1, Latin Extended-A, Greek, Cyrillic.
-int64_t unicode_lower(int64_t c) {
-  if ((c >= 0xC0 && c <= 0xDE && c != 0xD7)) return c + 32;
-  if (c >= 0x100 && c <= 0x17F && c != 0x130 && c != 0x131 && c != 0x138 && c != 0x149 && c != 0x17F) {
-    if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c + 1 : c;
-    return (c & 1) ? c : c + 1;
-  }
-  if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) return c + 32;
-  if (c >= 0x410 && c <= 0x42F) return c + 32;
-  if (c >= 0x400 && c <= 0x40F) return c + 80;
-  return c;
-}
-int64_t unicode_upper(int64_t c) {
-  if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;
-  if (c == 0xFF) return 0x178;
-  if (c >= 0x100 && c <= 0x17F && c != 0x130 && c != 0x131 && c != 0x138 && c != 0x149 && c != 0x17F) {
-    if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c : c - 1;
-    return (c & 1) ? c - 1 : c;
-  }
-  if (c >= 0x3B1 && c <= 0x3CB && c != 0x3C2) return c - 32;
-  if (c >= 0x430 && c <= 0x44F) return c - 32;
-  if (c >= 0x450 && c <= 0x45F) return c - 80;
-  return c;
-}
 
 // ---------------------------------------------------------------- concat / substring
 static void append_seq_chars(std::string& out, bool& mb, Value x) {

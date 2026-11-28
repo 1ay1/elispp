@@ -3,11 +3,13 @@
 #include <string>
 #include <vector>
 #include "core/types.hpp"
+#include "editor/textprop.hpp"
 #include "gc/heap.hpp"
 
 namespace el {
 
 struct MarkerObj;
+struct OverlayObj;
 
 struct BufferObj final : NativeObj {
   Value name = Qnil;
@@ -16,17 +18,38 @@ struct BufferObj final : NativeObj {
   Value locals = Qnil;                // alist (SYM . VAL)
   Value self = Qnil;
   Value syntax_table = Qnil;
+  Value case_table = Qnil;
+  Value category_table = Qnil;
+  Value locals_case_table() const { return case_table; }
   bool live = true;
   bool modified = false;
   bool multibyte = true;
   bool watched = false;   // host display wants change events for this buffer
   std::vector<MarkerObj*> markers;
+  PropList props;                  // text properties, 0-based
+  std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
   int64_t z() const { return int64_t(text.size()) + 1; }
   ~BufferObj() override;
   void trace(Tracer& t) override {
     t.mark(name);
     t.mark(locals);
     t.mark(syntax_table);
+    t.mark(case_table);
+    t.mark(category_table);
+    props.trace(t);
+    t.mark_range(overlays.data(), overlays.size());
+  }
+};
+
+struct OverlayObj final : NativeObj {
+  BufferObj* buf = nullptr;
+  Value bufv = Qnil;
+  int64_t start = 0, end = 0;      // 1-based
+  Value plist = Qnil;
+  bool front_advance = false, rear_advance = false;
+  void trace(Tracer& t) override {
+    t.mark(bufv);
+    t.mark(plist);
   }
 };
 
@@ -53,6 +76,19 @@ template <> struct TypeTraits<MarkerObj> {
   static MarkerObj* unbox(Value v) { return native_of<MarkerObj>(v); }
   static constexpr bool is_fixnum = false;
 };
+template <> struct TypeTraits<OverlayObj> {
+  static bool test(Value v) { return pvecp(v, PVec::Overlay); }
+  static Value predicate() { return Q<"overlayp">; }
+  static OverlayObj* unbox(Value v) { return native_of<OverlayObj>(v); }
+  static constexpr bool is_fixnum = false;
+};
+
+// Overlay maintenance on text edits (editor/overlay.cpp).
+void overlays_adjust_insert(BufferObj* b, int64_t pos, int64_t n, bool before_markers);
+void overlays_adjust_delete(BufferObj* b, int64_t from, int64_t to);
+void overlays_detach_all(BufferObj* b);
+// Inserting a string, with properties: used by every insertion primitive.
+void insert_string_props(BufferObj* b, Value s, int64_t at1);
 
 BufferObj* current_buffer();
 Value current_buffer_value();

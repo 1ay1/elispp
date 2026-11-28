@@ -14,6 +14,8 @@ namespace el {
 Value parse_number(std::string_view s, int base, bool lax);   // read.cpp
 std::string buffer_print_name(Value b);                         // buffer.cpp
 std::string marker_print_desc(Value m);
+std::string overlay_print_desc(Value o);
+Value char_table_header(Value ct);
 bool bool_vector_p(Value v);
 int64_t bool_vector_size(Value v);
 bool bool_vector_ref(Value v, int64_t i);
@@ -291,13 +293,19 @@ struct Printer {
         return;
       }
       case PVec::CharTable:
-      case PVec::SubCharTable:
-        str(x->type == PVec::CharTable ? "#^[" : "#^^[");
-        items(static_cast<Vector*>(x)->items(), std::min<uint64_t>(x->size, 4), v);
+        str("#^[");
+        {
+          Value h = char_table_header(v);
+          items(xvector(h)->items(), xvec(h)->size, h);
+        }
         str(" ...]");
+        return;
+      case PVec::SubCharTable:
+        str("#^^[...]");
         return;
       case PVec::Buffer: str(buffer_print_name(v)); return;
       case PVec::Marker: str(marker_print_desc(v)); return;
+      case PVec::Overlay: str(overlay_print_desc(v)); return;
       case PVec::Obarray: str("#<obarray>"); return;
       default: str("#<compiled-code>"); return;
     }

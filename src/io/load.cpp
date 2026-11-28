@@ -192,7 +192,25 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
   Value pathv = make_string_auto(path);
   GcRoot keep(pathv);
   static const bool trace = std::getenv("ELISPP_TRACE_LOAD") != nullptr;
-  if (trace) fprintf(stderr, "[load] %s (depth %lld)\n", path.c_str(), (long long)lisp_eval_depth);
+  if (trace) {
+    Value parent = find_symbol_value(Qload_file_name);
+    fprintf(stderr, "[load] %s (depth %lld) from %s\n", path.c_str(), (long long)lisp_eval_depth,
+            stringp(parent) ? std::string(xstring(parent)->sv()).c_str() : "-");
+    if (std::getenv("ELISPP_TRACE_LOAD")[0] == '2') {
+      extern Value function_owner(Value);
+      size_t n = backtrace_depth();
+      for (size_t i = n > 12 ? n - 12 : 0; i < n; ++i) {
+        Value o = function_owner(bt_base[i].fn);
+        std::string args;
+        for (int64_t k = 0; k < bt_base[i].nargs && k < 3; ++k) {
+          std::string a;
+          print_object(a, bt_base[i].args[k], true);
+          args += " " + a.substr(0, 60);
+        }
+        fprintf(stderr, "    %s%s\n", nilp(o) ? "<lambda>" : std::string(symbol_name(o)).c_str(), args.c_str());
+      }
+    }
+  }
   size_t depth = specpdl.size();
   specbind(Qload_file_name, pathv);
   specbind(Qload_true_file_name, pathv);

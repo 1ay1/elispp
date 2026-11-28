@@ -147,7 +147,7 @@ void finalize_vec(VecLike* v) {
   switch (v->type) {
     case PVec::Bignum: mpz_clear(static_cast<Bignum*>(v)->z); break;
     case PVec::Normal: case PVec::Record: case PVec::Closure: case PVec::Subr:
-    case PVec::BoolVector: case PVec::CharTable: case PVec::SubCharTable:
+    case PVec::BoolVector: case PVec::SubCharTable:
       break;
     default: {
       NativeBox* b = static_cast<NativeBox*>(v);

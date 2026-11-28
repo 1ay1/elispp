@@ -71,6 +71,7 @@ void mark_obarray_roots(Tracer& t) {
 
 // Debugging aid: the symbol whose function cell holds FN (directly or as a macro).
 Value function_owner(Value fn) {
+  if (nilp(fn)) return Qnil;
   for (auto& [k, v] : initial_obarray->map) {
     Value f = xsymbol(v)->function;
     if (f == fn || (consp(f) && XCDR(f) == fn)) return v;

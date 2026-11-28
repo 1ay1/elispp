@@ -59,11 +59,13 @@ static int64_t check_pos(int64_t p, Value orig) {
   return p;
 }
 
-static Value text_to_string(const BufferObj* b, int64_t from, int64_t to) {
+static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool props = false) {
   std::vector<int64_t> cs;
   cs.reserve(size_t(to - from));
   for (int64_t i = from; i < to; ++i) cs.push_back(int64_t(b->text[size_t(i - 1)]));
-  return chars_to_string(cs);
+  Value s = chars_to_string(cs);
+  if (props && !b->props.empty()) set_string_props(s, b->props.slice(from - 1, to - 1));
+  return s;
 }
 
 // Change notification for the embedding editor (incremental redisplay).
@@ -72,7 +74,8 @@ static void notify_change(BufferObj* b, int64_t start, int64_t old_end, int64_t 
   for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, start, old_end, new_end});
 }
 
-static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false) {
+static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false,
+                         bool inherit = false) {
   int64_t at = b->pt;
   std::u32string ins;
   ins.reserve(cs.size());
@@ -81,10 +84,19 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   int64_t n = int64_t(cs.size());
   for (MarkerObj* m : b->markers)
     if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
+  b->props.insert_gap(at - 1, n, inherit);
+  if (!b->overlays.empty()) overlays_adjust_insert(b, at, n, before_markers);
   b->zv += n;
   b->pt += n;
   b->modified = true;
   if (n) notify_change(b, at, at, at + n);
+}
+
+// Insert a Lisp string (with its text properties) at point.
+static void insert_string(BufferObj* b, Value s, bool before_markers, bool inherit) {
+  int64_t at = b->pt;
+  insert_chars(b, string_to_chars(s), before_markers, inherit);
+  insert_string_props(b, s, at);
 }
 
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {
@@ -98,6 +110,8 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   }
   if (b->pt >= to) b->pt -= n;
   else if (b->pt > from) b->pt = from;
+  b->props.delete_range(from - 1, to - 1);
+  if (!b->overlays.empty()) overlays_adjust_delete(b, from, to);
   b->zv -= n;
   b->modified = true;
   notify_change(b, from, to, from);
@@ -387,6 +401,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     buffer_list = nreverse_list(out);
     for (MarkerObj* m : bo->markers) { m->buf = nullptr; m->bufv = Qnil; }
     bo->markers.clear();
+    overlays_detach_all(bo);
     if (current_buffer_v == buf) {
       if (nilp(buffer_list)) buffer_list = list1(new_buffer(make_string_auto("*scratch*")));
       current_buffer_v = XCAR(buffer_list);
@@ -433,38 +448,49 @@ EL_INIT_PRIO(init_buffers, 30) {
   DEFUN("eolp", () -> bool { BufferObj* b = cur(); return b->pt == b->zv || b->text[size_t(b->pt - 1)] == U'\n'; });
   DEFUN("insert", (Rest r) -> Value {
     for (Value x : r) {
-      if (stringp(x)) insert_chars(cur(), string_to_chars(x));
+      if (stringp(x)) insert_string(cur(), x, false, false);
       else insert_chars(cur(), {as<Character>(x).get()});
     }
     return Qnil;
   });
   DEFUN("insert-before-markers", (Rest r) -> Value {
     for (Value x : r) {
-      if (stringp(x)) insert_chars(cur(), string_to_chars(x), true);
+      if (stringp(x)) insert_string(cur(), x, true, false);
       else insert_chars(cur(), {as<Character>(x).get()}, true);
     }
     return Qnil;
   });
-  DEFALIAS("insert-and-inherit", "insert");
+  DEFUN("insert-and-inherit", (Rest r) -> Value {
+    for (Value x : r) {
+      if (stringp(x)) insert_string(cur(), x, false, true);
+      else insert_chars(cur(), {as<Character>(x).get()}, false, true);
+    }
+    return Qnil;
+  });
+  DEFUN("insert-before-markers-and-inherit", (Rest r) -> Value {
+    for (Value x : r) {
+      if (stringp(x)) insert_string(cur(), x, true, true);
+      else insert_chars(cur(), {as<Character>(x).get()}, true, true);
+    }
+    return Qnil;
+  });
   DEFUN("insert-char", (Char c, Opt<Value> count, Opt<Value> inherit) -> Value {
     int64_t n = count ? as<Fixnum>(*count).get() : 1;
-    if (n > 0) insert_chars(cur(), std::vector<int64_t>(size_t(n), c.get()));
+    if (n > 0) insert_chars(cur(), std::vector<int64_t>(size_t(n), c.get()), false, bool(inherit));
     return Qnil;
   });
   DEFUN("insert-buffer-substring", (Value buf, Opt<Value> start, Opt<Value> end) -> Value {
     BufferObj* src = native_of<BufferObj>(buffer_arg(buf));
     int64_t a = start ? pos_arg(*start) : src->begv, e = end ? pos_arg(*end) : src->zv;
     if (a > e) std::swap(a, e);
-    std::vector<int64_t> cs;
-    for (int64_t i = a; i < e; ++i) cs.push_back(int64_t(src->text[size_t(i - 1)]));
-    insert_chars(cur(), cs);
+    insert_string(cur(), text_to_string(src, a, e, true), false, false);
     return Qnil;
   });
-  DEFUN("buffer-string", () -> Value { return text_to_string(cur(), cur()->begv, cur()->zv); });
+  DEFUN("buffer-string", () -> Value { return text_to_string(cur(), cur()->begv, cur()->zv, true); });
   DEFUN("buffer-substring", (Value a, Value b) -> Value {
     int64_t x = check_pos(pos_arg(a), a), y = check_pos(pos_arg(b), b);
     if (x > y) std::swap(x, y);
-    return text_to_string(cur(), x, y);
+    return text_to_string(cur(), x, y, true);
   });
   DEFUN("buffer-substring-no-properties", (Value a, Value b) -> Value {
     int64_t x = check_pos(pos_arg(a), a), y = check_pos(pos_arg(b), b);
@@ -479,7 +505,7 @@ EL_INIT_PRIO(init_buffers, 30) {
   DEFUN("delete-and-extract-region", (Value a, Value b) -> Value {
     int64_t x = check_pos(pos_arg(a), a), y = check_pos(pos_arg(b), b);
     if (x > y) std::swap(x, y);
-    Value s = text_to_string(cur(), x, y);
+    Value s = text_to_string(cur(), x, y, true);
     delete_range(cur(), x, y);
     return s;
   });
