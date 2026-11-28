@@ -64,7 +64,8 @@ struct Symbol {
 
 enum class PVec : uint8_t {
   Normal, Record, Closure, Subr, HashTable, Bignum, BoolVector, CharTable,
-  SubCharTable, Marker, Buffer, Obarray, Finalizer, Overlay, Frame, Window, Process, Other
+  SubCharTable, Marker, Buffer, Obarray, Finalizer, Overlay, Frame, Window, Process, Other,
+  Lib   // optional-library objects (src/libs/libobj.hpp)
 };
 
 struct VecLike {
