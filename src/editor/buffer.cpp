@@ -132,7 +132,10 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
 
 // Insert a Lisp string (with its text properties) at point.
 static void insert_string(BufferObj* b, Value s, bool before_markers, bool inherit) {
-  insert_chars(b, string_to_chars(s), before_markers, inherit, s);
+  auto cs = string_to_chars(s);
+  if (b->multibyte && !xstring(s)->multibyte())
+    for (auto& c : cs) if (c >= 0x80 && c < 0x100) c += 0x3FFF00;
+  insert_chars(b, cs, before_markers, inherit, s);
 }
 
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {

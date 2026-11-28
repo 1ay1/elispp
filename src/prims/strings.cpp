@@ -7,6 +7,7 @@
 #include "io/print.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
+#include "prims/tail.hpp"
 
 namespace el {
 
@@ -127,9 +128,14 @@ Value Fconcat(Value* args, int64_t n) {
     else if (consp(a) || vectorp(a)) {
       auto chk = [&](Value c) {
         if (!fixnump(c) || xfixnum(c) < 0 || xfixnum(c) > MAX_CHAR) wrong_type(Qcharacterp, c);
-        if (xfixnum(c) >= 0x80) mb = true;
+        if (xfixnum(c) >= 0x80 && xfixnum(c) < 0x3FFF80) mb = true;
       };
-      if (consp(a)) for (Value l = a; consp(l); l = XCDR(l)) chk(XCAR(l));
+      if (consp(a)) {
+        TailCheck tc(a);
+        Value l = a;
+        for (; consp(l); l = XCDR(l)) { chk(XCAR(l)); tc.step(XCDR(l)); }
+        if (!nilp(l)) wrong_type(Qlistp, l);
+      }
       else for (uint64_t k = 0; k < xvector(a)->size; ++k) chk(xvector(a)->items()[k]);
     } else if (!nilp(a)) wrong_type(Qsequencep, a);
   }
@@ -152,7 +158,7 @@ Value Fconcat(Value* args, int64_t n) {
     } else {
       auto put = [&](Value c) {
         if (mb) append_char(out, xfixnum(c));
-        else out.push_back(char(xfixnum(c)));
+        else out.push_back(char(xfixnum(c) >= 0x3FFF80 ? xfixnum(c) - 0x3FFF00 : xfixnum(c)));
         ++charpos;
       };
       if (consp(a)) for (Value l = a; consp(l); l = XCDR(l)) put(XCAR(l));
