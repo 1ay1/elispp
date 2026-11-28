@@ -440,7 +440,7 @@ op_symbolp: { TOP = boolv(symbolp(TOP)); NEXT; }
 op_consp: { TOP = boolv(consp(TOP)); NEXT; }
 op_stringp: { TOP = boolv(stringp(TOP)); NEXT; }
 op_listp: { TOP = boolv(listp(TOP)); NEXT; }
-op_eq: { Value b = POP; TOP = boolv(TOP == b); NEXT; }
+op_eq: { Value b = POP; TOP = inl::eq(TOP, b); NEXT; }
 op_memq: { Value l = POP; TOP = memq_value(TOP, l); NEXT; }
 op_not: { TOP = boolv(nilp(TOP)); NEXT; }
 op_car: { TOP = inl::car(TOP); NEXT; }

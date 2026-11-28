@@ -555,6 +555,9 @@ struct NP3 : Node {
   END_EV
 };
 
+extern bool symbols_with_pos_enabled_flag;   // runtime/symwithpos.cpp
+bool symbols_with_pos_eq(Value a, Value b);
+
 namespace inl {
 inline Value car(Value x) {
   if (consp(x)) [[likely]] return XCAR(x);
@@ -569,7 +572,13 @@ inline Value cdr(Value x) {
 inline Value car_safe(Value x) { return consp(x) ? XCAR(x) : Qnil; }
 inline Value cdr_safe(Value x) { return consp(x) ? XCDR(x) : Qnil; }
 inline Value cons_(Value a, Value b) { return el::cons(a, b); }
-inline Value eq(Value a, Value b) { return boolv(a == b); }
+// lisp.h EQ: when symbols-with-pos-enabled is non-nil a symbol with position
+// is eq to its bare symbol (rare; byte compiler only).
+inline Value eq(Value a, Value b) {
+  if (a == b) return Qt;
+  if (symbols_with_pos_enabled_flag) [[unlikely]] return boolv(symbols_with_pos_eq(a, b));
+  return Qnil;
+}
 inline Value eql_(Value a, Value b) { return boolv(a == b || el::eql(a, b)); }
 inline Value equal_(Value a, Value b) { return boolv(a == b || el::equal(a, b)); }
 inline Value not_(Value a) { return boolv(nilp(a)); }

@@ -101,9 +101,23 @@ void run_pending_finalizers() {
 
 void mark_finalizer_roots(Tracer& t) { t.mark(doomed); }
 
+bool symbols_with_pos_enabled_flag = false;
+
+// lisp.h EQ: with symbols-with-pos-enabled, a symbol with position is eq
+// to its bare symbol and to any other position of the same symbol.
+bool symbols_with_pos_eq(Value a, Value b) {
+  bool pa = symbol_with_pos_p(a), pb = symbol_with_pos_p(b);
+  if (!pa && !pb) return false;
+  if (!symbols_with_pos_enabled_flag) return false;
+  Value sa = pa ? symbol_with_pos_sym(a) : a, sb = pb ? symbol_with_pos_sym(b) : b;
+  return symbolp(sa) && sa == sb;
+}
+
 EL_INIT(init_symwithpos) {
   staticpro(&doomed);
-  defvar_lisp("symbols-with-pos-enabled", Qnil);
+  // DEFVAR_BOOL in data.c: a forwarded C bool, so let-binding it is cheap
+  // and the eq fast path reads a plain flag.
+  defvar_bool("symbols-with-pos-enabled", &symbols_with_pos_enabled_flag);
   DEFUN("symbol-with-pos-p", (Value v) -> bool { return symbol_with_pos_p(v); });
   DEFUN("symbol-with-pos-pos", (Value v) -> Value {
     if (!symbol_with_pos_p(v)) wrong_type(Q<"symbol-with-pos-p">, v);

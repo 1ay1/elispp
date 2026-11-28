@@ -63,7 +63,11 @@ static bool equal_seen(Value a, Value b, int depth, EqualMemo*& memo) {
 static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
   for (;;) {
     if (a == b) return true;
-    if ((a.bits & TAG_MASK) != (b.bits & TAG_MASK)) return false;
+    if ((a.bits & TAG_MASK) != (b.bits & TAG_MASK)) [[unlikely]] {
+      // A symbol with position vs a bare symbol: equal only when enabled.
+      extern bool symbols_with_pos_eq(Value a, Value b);
+      return symbols_with_pos_eq(a, b);
+    }
     if (equal_seen(a, b, depth, memo)) return true;
     switch (a.bits & TAG_MASK) {
       case T_CONS: {
@@ -128,6 +132,19 @@ static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
             if (x->buf != y->buf) return false;
             if (x->buf && (x->start != y->start || x->end != y->end)) return false;
             return equal_rec(x->plist, y->plist, depth + 1, memo);
+          }
+          case PVec::Lib: {
+            // fns.c internal_equal: symbols with position compare their
+            // symbol and position (or just the symbol when enabled).
+            extern bool symbol_with_pos_p(Value);
+            extern Value symbol_with_pos_sym(Value), symbol_with_pos_pos(Value);
+            extern bool symbols_with_pos_eq(Value a, Value b);
+            if (symbol_with_pos_p(a) && symbol_with_pos_p(b)) {
+              if (symbols_with_pos_eq(a, b)) return true;
+              return symbol_with_pos_sym(a) == symbol_with_pos_sym(b) &&
+                     equal_rec(symbol_with_pos_pos(a), symbol_with_pos_pos(b), depth + 1, memo);
+            }
+            return false;
           }
           default: return false;
         }
@@ -408,7 +425,11 @@ static bool sequencep(Value v) {
 
 
 EL_INIT(init_data) {
-  DEFUN("eq", (Value a, Value b) -> bool { return a == b; });
+  DEFUN("eq", (Value a, Value b) -> bool {
+    if (a == b) return true;
+    extern bool symbols_with_pos_eq(Value a, Value b);
+    return symbols_with_pos_eq(a, b);
+  });
   DEFUN("eql", (Value a, Value b) -> bool { return eql(a, b); });
   DEFUN("equal", (Value a, Value b) -> bool { return equal(a, b); });
   DEFUN("null", (Value a) -> bool { return nilp(a); });
