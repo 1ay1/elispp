@@ -225,6 +225,15 @@ uint64_t sxhash_equal(Value v, int depth) {
         return h;
       }
       if (x->type == PVec::Marker) return 77;
+      if (x->type == PVec::CharTable || x->type == PVec::SubCharTable) {
+        // fns.c sxhash_obj: char-tables hash like vectors (first slots).
+        extern Value char_table_print_vector(Value ct);
+        Value cv = char_table_print_vector(v);
+        uint64_t h = 0x63;
+        for (uint64_t i = 0; i < xvector(cv)->size && i < 7; ++i)
+          h = h * 31 + sxhash_equal(xvector(cv)->items()[i], depth + 1);
+        return h;
+      }
       return sxhash_eq(v);
     }
     default: return sxhash_eq(v);

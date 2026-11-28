@@ -77,7 +77,12 @@ struct HashTable final : NativeObj, WeakHolder {
       case 1: return sxhash_eql(k);
       case 2: return sxhash_equal(k);
       default: {
-        Value h = funcall_lisp(test.hash_fn, {k});
+        // fns.c: a user hash function runs with the table immutable.
+        Value h;
+        bool saved = is_mutable;
+        const_cast<HashTable*>(this)->is_mutable = false;
+        try { h = funcall_lisp(test.hash_fn, {k}); } catch (...) { const_cast<HashTable*>(this)->is_mutable = saved; throw; }
+        const_cast<HashTable*>(this)->is_mutable = saved;
         return fixnump(h) ? sxhash_eq(h) : sxhash_equal(h);
       }
     }
@@ -87,9 +92,22 @@ struct HashTable final : NativeObj, WeakHolder {
       case 0: return a == b;
       case 1: return eql(a, b);
       case 2: return a == b || equal(a, b);
-      default: return !nilp(funcall_lisp(test.cmp_fn, {a, b}));
+      default: {
+        bool saved = is_mutable;
+        const_cast<HashTable*>(this)->is_mutable = false;
+        Value r;
+        try { r = funcall_lisp(test.cmp_fn, {a, b}); } catch (...) { const_cast<HashTable*>(this)->is_mutable = saved; throw; }
+        const_cast<HashTable*>(this)->is_mutable = saved;
+        return !nilp(r);
+      }
     }
   }
+  bool is_mutable = true;
+  // fns.c check_mutable_hash_table.
+  void check_mutable() const {
+    if (!is_mutable) xsignal2(Qerror, make_string_auto("hash table test modifies table"), self);
+  }
+  Value self = Qnil;   // weak back-reference for error data
 
   void rehash() {
     size_t n = 16;
@@ -116,7 +134,9 @@ struct HashTable final : NativeObj, WeakHolder {
   int32_t lookup(Value k) const { return count ? find(k, hash(k)) : -1; }
 
   void put(Value k, Value v) {
+    check_mutable();
     uint64_t h = hash(k);
+    check_mutable();
     int32_t i = find(k, h);
     if (i >= 0) { vals[size_t(i)] = v; return; }
     if (!free_slots.empty()) {
@@ -136,7 +156,9 @@ struct HashTable final : NativeObj, WeakHolder {
     else insert_bucket(i);
   }
   void remove(Value k) {
+    check_mutable();
     int32_t i = lookup(k);
+    check_mutable();
     if (i < 0) return;
     keys[size_t(i)] = Qunbound;
     vals[size_t(i)] = Qnil;
@@ -145,6 +167,7 @@ struct HashTable final : NativeObj, WeakHolder {
     rehash();   // simple and correct; tombstone-free
   }
   void clear() {
+    check_mutable();
     keys.clear(); vals.clear(); hashes.clear(); buckets.clear(); free_slots.clear();
     count = 0;
   }
@@ -178,7 +201,9 @@ static Value new_hash_table(HashTest t, Value weak) {
   else if (weak == Q<"key-and-value">) h->weak_kind = 4;
   else xsignal2(Qerror, make_string_auto("Invalid hash table weakness"), weak);
   h->weakness = weak;
-  return make_native(PVec::HashTable, h);
+  Value v = make_native(PVec::HashTable, h);
+  h->self = v;
+  return v;
 }
 
 Value make_hash_table_from_read(Value plist) {

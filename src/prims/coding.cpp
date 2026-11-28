@@ -10,6 +10,9 @@
 #include <nettle/sha2.h>
 #include <nettle/sha3.h>
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include "core/chars.hpp"
@@ -387,6 +390,18 @@ static Value encode_chars(Value s, Coding& c, Value* used) {
 
 // ------------------------------------------------------------ hashing / base64
 static std::string object_bytes(Value object, Value start, Value end) {
+  if (object == Q<"iv-auto">) {
+    // fns.c extract_data_from_object: (iv-auto LENGTH) is LENGTH random bytes.
+    if (!fixnump(start) || xfixnum(start) < 0) error("Without a length, `iv-auto' can't be used; see Elisp manual");
+    std::string out(size_t(xfixnum(start)), '\0');
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f || fread(out.data(), 1, out.size(), f) != out.size()) {
+      if (f) fclose(f);
+      xsignal2(Qfile_error, make_string_auto("Getting random data"), make_string_auto(strerror(errno)));
+    }
+    fclose(f);
+    return out;
+  }
   if (stringp(object)) {
     Value s = object;
     if (!nilp(start) || !nilp(end)) s = Fsubstring(object, start, end);
@@ -722,9 +737,16 @@ EL_INIT_PRIO(init_coding, 40) {
   DEFUN("buffer-line-statistics", (Opt<Value> buf) -> Value {
     BufferObj* b = buf ? as<BufferObj>(*buf).ptr() : current_buffer();
     int64_t lines = 0, longest = 0, cur = 0, total = 0;
+    // fns.c Fbuffer_line_statistics: line lengths are in bytes.
+    auto nbytes = [&](char32_t c) -> int64_t {
+      if (!b->multibyte) return 1;
+      std::string tmp;
+      append_char(tmp, int64_t(c));
+      return int64_t(tmp.size());
+    };
     for (char32_t c : b->text) {
       if (c == U'\n') { ++lines; longest = std::max(longest, cur); total += cur; cur = 0; }
-      else ++cur;
+      else cur += c < 0x80 ? 1 : nbytes(c);
     }
     if (cur) { ++lines; longest = std::max(longest, cur); total += cur; }
     return list3(make_fixnum(lines), make_fixnum(longest), make_float(lines ? double(total) / double(lines) : 0.0));

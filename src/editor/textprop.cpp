@@ -610,9 +610,22 @@ EL_INIT(init_textprop) {
   DEFUN("text-property-search-forward-placeholder", () -> Value { return Qnil; });
   DEFUN("object-intervals", (Value object) -> Value {
     PropObj o = PropObj::of(object);
+    // textprop.c collect_interval: intervals cover the whole text, 0-based
+    // even for buffers; property-less stretches have a nil plist.
+    int64_t len = stringp(object) ? xstring(object)->size
+                                  : native_of<BufferObj>(object)->z() - 1;
     Value out = Qnil;
-    for (auto it = o.props().runs.rbegin(); it != o.props().runs.rend(); ++it)
-      out = cons(list3(make_fixnum(it->start + o.base), make_fixnum(it->end + o.base), it->plist), out);
+    int64_t pos = 0;
+    if (o.props().runs.empty()) return Qnil;   // no interval tree at all
+    std::vector<std::tuple<int64_t, int64_t, Value>> iv;
+    for (const auto& r : o.props().runs) {
+      if (r.start > pos) iv.emplace_back(pos, r.start, Qnil);
+      iv.emplace_back(r.start, r.end, r.plist);
+      pos = r.end;
+    }
+    if (pos < len) iv.emplace_back(pos, len, Qnil);
+    for (auto it = iv.rbegin(); it != iv.rend(); ++it)
+      out = cons(list3(make_fixnum(std::get<0>(*it)), make_fixnum(std::get<1>(*it)), std::get<2>(*it)), out);
     return out;
   });
 }
