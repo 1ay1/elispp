@@ -498,8 +498,15 @@ EL_INIT(init_data) {
   DEFUN("fboundp", (Sym s) -> bool { return !nilp(s->function); });
   DEFUN("makunbound", (Sym s) -> Value {
     if (s->trap == Trap::NoWrite) xsignal1(Qsetting_constant, s.value());
-    if (s->redirect == Redirect::Plain) s->val = Qunbound;
-    else set_internal(s.value(), Qunbound);
+    if (s->builtin >= 1 && s->redirect != Redirect::Varalias)
+      error("Built-in variable may not be unbound : %s", std::string(symbol_name(s.value())).c_str());
+    // data.c: makunbound on an alias undoes the defvaralias.
+    if (s->redirect == Redirect::Varalias) {
+      s->redirect = Redirect::Plain;
+      s->val = Qunbound;
+    } else {
+      set_internal(s.value(), Qunbound);
+    }
     return s.value();
   });
   DEFUN("fmakunbound", (Sym s) -> Value {
@@ -559,21 +566,35 @@ EL_INIT(init_data) {
       if (b == n.value()) xsignal1(Qcyclic_variable_indirection, base.value());
       if (xsymbol(b)->redirect != Redirect::Varalias) break;
     }
-    if (base->redirect == Redirect::Plain && base->val == Qunbound && n->redirect == Redirect::Plain)
-      base->val = n->val;
-    else if (n->redirect != Redirect::Varalias) {
-      Value nv = find_symbol_value(n.value()), bv = find_symbol_value(base.value());
-      if (nv != Qunbound && bv != Qunbound && nv != bv)
-        funcall_lisp(Q<"display-warning">,
-                     {list3(Q<"defvaralias">, Q<"losing-value">, n.value()),
-                      funcall_lisp(Q<"format-message">, {make_string_auto("Overwriting value of `%s' by aliasing to `%s'"),
-                                                         n.value(), base.value()})});
+    if (n->redirect == Redirect::Forwarded)
+      error("Cannot make a built-in variable an alias: %s", std::string(symbol_name(n.value())).c_str());
+    if (n->redirect == Redirect::Localized)
+      error("Don't know how to make a buffer-local variable an alias: %s", std::string(symbol_name(n.value())).c_str());
+    // If NEW is bound but BASE is not, BASE takes NEW's value.
+    if (find_symbol_value(base.value()) == Qunbound) {
+      set_internal(base.value(), find_symbol_value(n.value()), true);
+    } else if (!(find_symbol_value(n.value()) == Qunbound) &&
+               !(find_symbol_value(n.value()) == find_symbol_value(base.value()))) {
+      funcall_lisp(Q<"display-warning">,
+                   {list3(Q<"defvaralias">, Q<"losing-value">, n.value()),
+                    funcall_lisp(Q<"format-message">, {make_string_auto("Overwriting value of `%s' by aliasing to `%s'"),
+                                                       n.value(), base.value()})});
+    }
+    for (auto& b : specpdl)
+      if ((b.kind == SpecBinding::Let || b.kind == SpecBinding::LetDefault || b.kind == SpecBinding::LetLocal) &&
+          b.sym == xsymbol(n.value()))
+        error("Don't know how to make a let-bound variable an alias: %s", std::string(symbol_name(n.value())).c_str());
+    if (n->trap == Trap::Notify) {
+      Value w = get(n.value(), intern("watchers"));
+      for (Value l = w; consp(l); l = XCDR(l)) funcall_lisp(XCAR(l), {n.value(), base.value(), Q<"defvaralias">, Qnil});
     }
     n->special = true;
     base->special = true;
     n->redirect = Redirect::Varalias;
     n->val = base.value();
-    if (doc) put(n.value(), Qvariable_documentation, *doc);
+    n->trap = base->trap;
+    // Even if docstring is nil: remove the old docstring.
+    put(n.value(), Qvariable_documentation, doc.value_or(Qnil));
     return base.value();
   });
   DEFUN("internal-delete-indirect-variable", (Sym n) -> Value {
@@ -593,7 +614,7 @@ EL_INIT(init_data) {
       for (Value l = w; consp(l); l = XCDR(l)) if (equal(XCAR(l), fn)) found = true;
       if (!found) put(s.value(), intern("watchers"), cons(fn, w));
     }
-    if (xsymbol(s.value())->trap == Trap::None) xsymbol(s.value())->trap = Trap::Notify;
+    if (xsymbol(s.value())->trap == Trap::None || xsymbol(s.value())->trap == Trap::Typed) xsymbol(s.value())->trap = Trap::Notify;
     return Qnil;
   });
   DEFUN("remove-variable-watcher", (Sym s, Value fn) -> Value {
@@ -602,7 +623,8 @@ EL_INIT(init_data) {
     for (Value l = w; consp(l); l = XCDR(l)) if (!equal(XCAR(l), fn)) out = cons(XCAR(l), out);
     out = nreverse_list(out);
     put(s.value(), intern("watchers"), out);
-    if (nilp(out) && xsymbol(s.value())->trap == Trap::Notify) xsymbol(s.value())->trap = Trap::None;
+    if (nilp(out) && xsymbol(s.value())->trap == Trap::Notify)
+      xsymbol(s.value())->trap = xsymbol(s.value())->builtin >= 2 ? Trap::Typed : Trap::None;
     return Qnil;
   });
   DEFUN("get-variable-watchers", (Sym s) -> Value { return get(indirect_variable(s.value()), intern("watchers")); });

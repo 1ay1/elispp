@@ -51,8 +51,23 @@ EL_INIT_PRIO(init_cvars, 800) {
     if (tab == std::string_view::npos) continue;
     Value sym = intern(line.substr(0, tab));
     Symbol* s = xsymbol(sym);
-    if (s->special || s->redirect != Redirect::Plain || !(s->val == Qunbound)) continue;   // engine owns it
-    std::string_view lit = line.substr(tab + 1);
+    std::string_view rest = line.substr(tab + 1);
+    size_t tab2 = rest.find('\t');
+    std::string_view lit = rest.substr(0, tab2);
+    std::string_view kind = tab2 == std::string_view::npos ? std::string_view() : rest.substr(tab2 + 1);
+    // DEFVAR_INT / DEFVAR_BOOL / forwarded DEFVAR_LISP semantics, also for
+    // variables the engine defines itself. (Buffer-local C variables keep
+    // their engine representation.)
+    auto apply_kind = [&] {
+      if (s->redirect == Redirect::Localized || s->redirect == Redirect::Varalias) return;
+      if (kind == "int" && s->trap == Trap::None) { s->builtin = 2; s->trap = Trap::Typed; }
+      else if (kind == "bool" && s->trap == Trap::None) { s->builtin = 3; s->trap = Trap::Typed; }
+      else if (kind == "fwd" || kind == "int" || kind == "bool") { if (!s->builtin) s->builtin = 1; }
+    };
+    if (s->special || s->redirect != Redirect::Plain || !(s->val == Qunbound)) {   // engine owns it
+      apply_kind();
+      continue;
+    }
     Value v;
     if (lit.starts_with("<")) v = marker_value(lit);
     else {
@@ -65,6 +80,7 @@ EL_INIT_PRIO(init_cvars, 800) {
       }
     }
     defvar_lisp(std::string(line.substr(0, tab)).c_str(), v);
+    apply_kind();
     ++defined;
   }
   (void)defined;

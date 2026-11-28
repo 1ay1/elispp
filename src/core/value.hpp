@@ -45,7 +45,9 @@ struct String {
 };
 
 enum class Redirect : uint8_t { Plain, Varalias, Localized, Forwarded };
-enum class Trap : uint8_t { None, NoWrite, Notify };
+// Typed: a built-in DEFVAR_INT/DEFVAR_BOOL variable whose writes are
+// checked/coerced (see Symbol::builtin); writes take the slow path.
+enum class Trap : uint8_t { None, NoWrite, Notify, Typed };
 enum class FwdKind : uint8_t { Obj, Int, Bool };
 
 struct Symbol {
@@ -58,7 +60,10 @@ struct Symbol {
   bool special;     // declared with defvar
   uint8_t interned; // 0 = uninterned, 1 = initial obarray, 2 = other obarray
   FwdKind fwdkind;
-  uint8_t pad8[3];
+  // 0: ordinary; 1: built-in C variable (makunbound is an error);
+  // 2: DEFVAR_INT (integers only); 3: DEFVAR_BOOL (stores t/nil).
+  uint8_t builtin;
+  uint8_t pad8[2];
   void* fwd;        // Forwarded: pointer to C++ storage; Localized: blv
 };
 

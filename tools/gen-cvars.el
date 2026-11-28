@@ -44,6 +44,25 @@
     shell-file-name temporary-file-directory
     initial-environment path-separator report-emacs-bug-address))
 
+(defun gen-cvars--kind (s)
+  "Return \"int\", \"bool\" or \"lisp\" for C variable S, probing like DEFVAR_* do."
+  (cond ((memq s byte-boolean-vars) "bool")
+        ((and (integerp (default-value s))
+              (condition-case nil
+                  (let ((v (default-value s)))
+                    (set-default s 1.5)
+                    (set-default s v)
+                    nil)
+                (wrong-type-argument t)
+                (error nil)))
+         "int")
+        ((let ((v (default-value s)))
+           (condition-case nil
+               (progn (makunbound s) (set-default s v) nil)
+             (error (ignore-errors (set-default s v)) t)))
+         "fwd")
+        (t "lisp")))
+
 (let ((vars nil) (subrs nil))
   (mapatoms
    (lambda (s)
@@ -57,8 +76,10 @@
   (setq vars (sort vars #'string<) subrs (sort subrs #'string<))
   (with-temp-file (nth 0 command-line-args-left)
     (dolist (s vars)
-      (insert (symbol-name s) "\t"
-              (gen-cvars--literal (default-value s)) "\n")))
+      (let ((kind (gen-cvars--kind s)))
+        (insert (symbol-name s) "\t"
+                (gen-cvars--literal (default-value s))
+                (if (equal kind "lisp") "" (concat "\t" kind)) "\n"))))
   (with-temp-file (nth 1 command-line-args-left)
     (dolist (s subrs)
       (let ((a (func-arity s)))

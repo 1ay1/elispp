@@ -233,6 +233,17 @@ Value blv_default(Symbol* s) { return blv_of(s)->default_value; }
 void blv_set_default(Symbol* s, Value v) { blv_of(s)->default_value = v; }
 bool blv_has_local_binding(Symbol* s) { return !nilp(current_buffer_v) && !nilp(local_cell(cur(), s)); }
 bool blv_is_auto_local(Symbol* s) { return blv_of(s)->local_if_set; }
+// eval.c SPECPDL_LET_LOCAL unwinding: restore the value in BUF, but only if
+// BUF still has its own binding (Flocal_variable_p).
+bool blv_set_in_buffer(Symbol* s, Value buf, Value v) {
+  if (!pvecp(buf, PVec::Buffer)) return false;
+  BufferObj* b = native_of<BufferObj>(buf);
+  if (!b->live) return false;
+  Value cell = local_cell(b, s);
+  if (nilp(cell)) return false;
+  xcons(cell)->cdr = v;
+  return true;
+}
 
 static void make_localized(Value sym, bool local_if_set);
 // Hook variables: buffer-local capable (add-hook LOCAL), not auto-local.

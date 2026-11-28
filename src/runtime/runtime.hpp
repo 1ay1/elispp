@@ -52,9 +52,12 @@ struct SpecBinding {
   // Let/LetDefault: dynamic bindings. The Unwind kinds are run by unbind_to
   // (bytecode's unwind-protect / save-excursion / save-restriction /
   // save-current-buffer live on the specpdl, as in Emacs).
-  enum Kind : uint8_t { Let, LetDefault, UnwindCall, UnwindExcursion, UnwindRestriction, UnwindBuffer } kind;
+  // Let: plain value; LetLocal: buffer-local binding in `where';
+  // LetDefault: the default value of a buffer-local variable (eval.c).
+  enum Kind : uint8_t { Let, LetDefault, UnwindCall, UnwindExcursion, UnwindRestriction, UnwindBuffer, LetLocal } kind;
   Symbol* sym;   // nullptr for unwind entries
   Value old;     // previous value, or the unwind function / saved state
+  Value where = Qnil;   // LetLocal: the buffer
 };
 extern std::vector<SpecBinding> specpdl;
 inline size_t specpdl_depth() { return specpdl.size(); }

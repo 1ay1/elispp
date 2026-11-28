@@ -129,9 +129,22 @@ EL_INIT(init_fns_extra) {
   DEFUN("lock-buffer", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("unlock-buffer", () -> Value { return Qnil; });
   DEFUN("set-buffer-auto-saved", () -> Value { current_buffer()->autosave_modiff = current_buffer()->modiff; return Qnil; });
+  // eval.c: the value outside all let-bindings of SYMBOL's local binding in BUFFER.
   DEFUN("set-buffer-local-toplevel-value", (Sym s, Value v, Opt<Value> buf) -> Value {
-    funcall_lisp(Q<"set">, {s, v});
-    return v;
+    extern SpecBinding* local_toplevel_binding(Value sym, Value buf);
+    Value b = buf && !nilp(*buf) ? *buf : current_buffer_value();
+    if (SpecBinding* sb = local_toplevel_binding(s.value(), b)) { sb->old = v; return Qnil; }
+    Value saved = current_buffer_value();
+    GcRoot k(saved);
+    funcall_lisp(Q<"set-buffer">, {b});
+    try {
+      funcall_lisp(Q<"set">, {funcall_lisp(Q<"make-local-variable">, {s.value()}), v});
+    } catch (...) {
+      funcall_lisp(Q<"set-buffer">, {saved});
+      throw;
+    }
+    funcall_lisp(Q<"set-buffer">, {saved});
+    return Qnil;
   });
   DEFUN("describe-buffer-bindings", (Value buf, Opt<Value> prefix, Opt<Value> menus) -> Value { return Qnil; });
   DEFUN("bufferp", (Value b) -> bool { return pvecp(b, PVec::Buffer); });
@@ -139,7 +152,11 @@ EL_INIT(init_fns_extra) {
     return funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, buf ? *buf : current_buffer_value()});
   });
   DEFUN("buffer-local-toplevel-value", (Sym s, Opt<Value> buf) -> Value {
-    return funcall_lisp(Q<"buffer-local-value">, {s, buf ? *buf : current_buffer_value()});
+    extern SpecBinding* local_toplevel_binding(Value sym, Value buf);
+    Value b = buf && !nilp(*buf) ? *buf : current_buffer_value();
+    if (nilp(funcall_lisp(Q<"local-variable-p">, {s.value(), b}))) xsignal1(Qvoid_variable, s.value());
+    if (SpecBinding* sb = local_toplevel_binding(s.value(), b)) return sb->old;
+    return funcall_lisp(Q<"buffer-local-value">, {s.value(), b});
   });
 
   // bool vectors

@@ -185,7 +185,7 @@ static void unbind_for_switch(std::vector<SpecBinding>& pdl) {
     SpecBinding& b = pdl[i];
     if (!b.sym) continue;
     Value sym = make_symbol_value(b.sym);
-    if (b.kind == SpecBinding::Let) {
+    if (b.kind == SpecBinding::Let || b.kind == SpecBinding::LetLocal) {
       if (b.sym->redirect == Redirect::Plain && b.sym->trap == Trap::None) std::swap(b.sym->val, b.old);
       else {
         Value now = find_symbol_value(sym);
@@ -203,7 +203,7 @@ static void rebind_for_switch(std::vector<SpecBinding>& pdl) {
   for (SpecBinding& b : pdl) {
     if (!b.sym) continue;
     Value sym = make_symbol_value(b.sym);
-    if (b.kind == SpecBinding::Let) {
+    if (b.kind == SpecBinding::Let || b.kind == SpecBinding::LetLocal) {
       if (b.sym->redirect == Redirect::Plain && b.sym->trap == Trap::None) std::swap(b.sym->val, b.old);
       else {
         Value outer = find_symbol_value(sym);
