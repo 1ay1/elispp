@@ -434,7 +434,13 @@ EL_INIT(init_load) {
   });
   DEFUN("file-readable-p", (Str f) -> bool { return access(expand_file_name(str(f), "").c_str(), R_OK) == 0; });
   DEFUN("file-executable-p", (Str f) -> bool { return access(expand_file_name(str(f), "").c_str(), X_OK) == 0; });
-  DEFUN("file-writable-p", (Str f) -> bool { return access(expand_file_name(str(f), "").c_str(), W_OK) == 0; });
+  DEFUN("file-writable-p", (Str f) -> bool {
+    std::string p = expand_file_name(str(f), "");
+    if (access(p.c_str(), F_OK) == 0) return access(p.c_str(), W_OK) == 0;
+    size_t slash = p.find_last_of('/');
+    std::string dir = slash == std::string::npos ? "." : slash == 0 ? "/" : p.substr(0, slash);
+    return access(dir.c_str(), W_OK) == 0 && dir_exists(dir);
+  });
   DEFUN("file-directory-p", (Str f) -> bool { return dir_exists(expand_file_name(str(f), "")); });
   DEFUN("file-regular-p", (Str f) -> bool { return file_exists(expand_file_name(str(f), "")); });
   DEFUN("find-file-name-handler", (Value f, Value op) -> Value { return Qnil; });

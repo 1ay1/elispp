@@ -106,7 +106,7 @@ static void record_point(BufferObj* b, int64_t beg) {
 
 static void record_first_change(BufferObj* b) {
   if (b->modiff > b->save_modiff) return;
-  set_undo_list(cons(cons(Qt, make_fixnum(0)), undo_list()));
+  set_undo_list(cons(cons(Qt, funcall_lisp(Q<"visited-file-modtime">, {})), undo_list()));
 }
 
 void record_insert(BufferObj* b, int64_t beg, int64_t len) {
