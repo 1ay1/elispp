@@ -41,22 +41,7 @@ static Value bv_op(Value a, Value b, Value c, F f) {
   return changed || nilp(c) ? dest : Qnil;
 }
 
-static Value casify_region(Value beg, Value end, int mode) {
-  BufferObj* b = current_buffer();
-  int64_t s = position_arg(beg), e = position_arg(end);
-  if (s > e) std::swap(s, e);
-  Value text = funcall_lisp(Q<"buffer-substring">, {make_fixnum(s), make_fixnum(e)});
-  Value conv = funcall_lisp(mode == 0 ? Q<"downcase"> : mode == 1 ? Q<"upcase"> : mode == 2 ? Q<"capitalize"> : Q<"upcase-initials">, {text});
-  if (equal(conv, text)) return Qnil;
-  int64_t pt = b->pt;
-  funcall_lisp(Q<"goto-char">, {make_fixnum(s)});
-  funcall_lisp(Q<"delete-region">, {make_fixnum(s), make_fixnum(e)});
-  funcall_lisp(Q<"insert">, {conv});
-  funcall_lisp(Q<"goto-char">, {make_fixnum(pt)});
-  return Qnil;
-}
-
-static int64_t scan_words(int64_t from, int64_t count) {
+int64_t scan_words(int64_t from, int64_t count) {
   BufferObj* b = current_buffer();
   auto word = [&](int64_t p) { return syntax_class_of(int64_t(b->text[size_t(p - 1)])) == 2; };
   int64_t p = from;
@@ -73,19 +58,6 @@ static int64_t scan_words(int64_t from, int64_t count) {
     ++count;
   }
   return p;
-}
-
-static Value casify_word(Value n, int mode) {
-  BufferObj* b = current_buffer();
-  int64_t k = as<Fixnum>(n).get();
-  int64_t end = scan_words(b->pt, k);
-  if (end < 0) end = k > 0 ? b->zv : b->begv;
-  int64_t s = std::min(b->pt, end), e = std::max(b->pt, end);
-  casify_region(make_fixnum(s), make_fixnum(e), mode);
-  b->pt = std::max(b->pt, end);
-  if (k < 0) b->pt = current_buffer()->pt;
-  current_buffer()->pt = k > 0 ? e : b->pt;
-  return Qnil;
 }
 
 EL_INIT(init_fns_extra) {
@@ -188,13 +160,6 @@ EL_INIT(init_fns_extra) {
   });
 
   // case conversion in buffers
-  DEFUN("upcase-region", (Value a, Value b, Opt<Value> nc) -> Value { return casify_region(a, b, 1); });
-  DEFUN("downcase-region", (Value a, Value b, Opt<Value> nc) -> Value { return casify_region(a, b, 0); });
-  DEFUN("capitalize-region", (Value a, Value b, Opt<Value> nc) -> Value { return casify_region(a, b, 2); });
-  DEFUN("upcase-initials-region", (Value a, Value b, Opt<Value> nc) -> Value { return casify_region(a, b, 3); });
-  DEFUN("upcase-word", (Value n) -> Value { return casify_word(n, 1); });
-  DEFUN("downcase-word", (Value n) -> Value { return casify_word(n, 0); });
-  DEFUN("capitalize-word", (Value n) -> Value { return casify_word(n, 2); });
   DEFUN("forward-word", (Opt<Value> n) -> bool {
     BufferObj* b = current_buffer();
     int64_t k = n ? as<Fixnum>(*n).get() : 1;

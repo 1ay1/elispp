@@ -75,7 +75,12 @@ static Value table_for(Value prop) {
       int64_t from = 0, to = 0;
       std::from_chars(line.data() + t1 + 1, line.data() + t2, from);
       std::from_chars(line.data() + t2 + 1, line.data() + t3, to);
-      Value s = make_string_auto(line.substr(t3 + 1));
+      std::string_view lit = line.substr(t3 + 1);
+      if (lit == "<self>") {   // explicit identity mapping (e.g. titlecase of ǅ)
+        for (int64_t ch = from; ch <= to; ++ch) ct->set(ch, make_fixnum(ch));
+        continue;
+      }
+      Value s = make_string_auto(lit);
       Reader r(xstring(s)->sv(), xstring(s)->multibyte());
       Value v = r.read_one();
       ct->set_range(from, to, v);
@@ -173,7 +178,7 @@ static Value char_code_property(int64_t c, Value prop) {
   }
   if (nilp(v)) {
     std::string_view n = symbol_name(prop);
-    if (identity_default(n)) return make_fixnum(c);
+    // uppercase/lowercase/titlecase/mirroring/paired-bracket: nil when unmapped.
     if (n == "decomposition") return list1(make_fixnum(c));
     if (n == "general-category") return Q<"Cn">;
     if (n == "bidi-class") return Q<"L">;

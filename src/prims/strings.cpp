@@ -431,36 +431,6 @@ static Value string_or_symbol(Value v) {
   return v;
 }
 
-static Value case_convert(Value obj, int mode) {  // 0 down, 1 up, 2 capitalize, 3 upcase-initials
-  if (fixnump(obj)) {
-    int64_t c = xfixnum(obj);
-    int64_t flags = c & ~int64_t(0x3FFFFF);
-    int64_t b = c & 0x3FFFFF;
-    return make_fixnum(flags | (mode == 0 ? downcase_char(b) : upcase_char(b)));
-  }
-  check_string(obj);
-  std::vector<int64_t> cs = string_to_chars(obj);
-  bool inword = false;
-  auto wordc = [](int64_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0xC0; };
-  for (int64_t& c : cs) {
-    if (mode == 0) c = downcase_char(c);
-    else if (mode == 1) c = upcase_char(c);
-    else {
-      if (!inword) c = upcase_char(c);
-      else if (mode == 2) c = downcase_char(c);
-      inword = wordc(c);
-    }
-  }
-  if (!xstring(obj)->multibyte()) {
-    std::string s;
-    for (int64_t c : cs) s.push_back(char(c));
-    return make_string(s, false);
-  }
-  std::string s;
-  for (int64_t c : cs) append_char(s, c);
-  return make_string(s, true);
-}
-
 EL_INIT(init_strings) {
   DEFUN("char-equal", (Char a, Char b) -> bool {
     if (a.get() == b.get()) return true;
@@ -623,16 +593,6 @@ EL_INIT(init_strings) {
     s.reserve(one.size() * size_t(n.get()));
     for (int64_t i = 0; i < n.get(); ++i) s += one;
     return make_string(s, true);
-  });
-  DEFUN("downcase", (Value x) -> Value { return case_convert(x, 0); });
-  DEFUN("upcase", (Value x) -> Value { return case_convert(x, 1); });
-  DEFUN("capitalize", (Value x) -> Value {
-    if (fixnump(x)) return case_convert(x, 1);
-    return case_convert(x, 2);
-  });
-  DEFUN("upcase-initials", (Value x) -> Value {
-    if (fixnump(x)) return case_convert(x, 1);
-    return case_convert(x, 3);
   });
   DEFUN("string-to-number", (Str s, Opt<Value> base) -> Value {
     extern Value parse_number(std::string_view s, int base, bool lax);

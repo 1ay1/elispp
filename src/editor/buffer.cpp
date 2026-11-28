@@ -169,6 +169,45 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   modify_end(b, from, from, n);
 }
 
+// insdel.c replace_range (as casefiddle uses it): replace [FROM, TO) with
+// CS. Same length: text properties, markers and point stay; otherwise the
+// old text is deleted and the new inserted, markers after TO shift.
+// Change hooks and undo see one change covering [FROM, TO).
+void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vector<int64_t>& cs) {
+  int64_t oldlen = to - from, newlen = int64_t(cs.size());
+  modify_begin(b, from, to);
+  Value text = text_to_string(b, from, to, true);
+  GcRoot keep(text);
+  record_delete(b, from, text);
+  std::u32string ins;
+  ins.reserve(cs.size());
+  for (int64_t c : cs) ins.push_back(char32_t(c));
+  if (oldlen == newlen) {
+    b->text.replace(size_t(from - 1), size_t(oldlen), ins);
+  } else {
+    b->text.replace(size_t(from - 1), size_t(oldlen), ins);
+    int64_t d = newlen - oldlen;
+    auto map = [&](int64_t p) { return p >= to ? p + d : p > from + newlen ? from + newlen : p; };
+    for (MarkerObj* m : b->markers) m->pos = map(m->pos);
+    b->pt = map(b->pt);
+    if (d > 0) b->props.insert_gap(to - 1, d, true);
+    else b->props.delete_range(from + newlen - 1, to - 1);
+    if (!b->overlays.empty()) {
+      if (d > 0) overlays_adjust_insert(b, to, d, false);
+      else overlays_adjust_delete(b, from + newlen, to);
+    }
+    b->zv += d;
+    for_each_sharer(b, [&](BufferObj* o) {
+      for (MarkerObj* m : o->markers) m->pos = map(m->pos);
+      o->pt = map(o->pt); o->zv += d;
+    });
+  }
+  for_each_sharer(b, [&](BufferObj* o) { o->modiff = b->modiff; o->chars_modiff = b->chars_modiff; });
+  record_insert(b, from, newlen);
+  notify_change(b, from, to, from + newlen);
+  modify_end(b, from, from + newlen, oldlen);
+}
+
 void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
   Value saved = current_buffer_v;
   BufferObj* b;
@@ -213,6 +252,10 @@ static Value local_cell(BufferObj* b, Symbol* s) {
 
 Value blv_value(Symbol* s) {
   if (!nilp(current_buffer_v)) {
+    // buffer.c: enable-multibyte-characters is a per-buffer slot, read only
+    // (set-buffer-multibyte changes it).
+    static Symbol* emc = xsymbol(intern("enable-multibyte-characters"));
+    if (s == emc) return boolv(cur()->multibyte);
     Value cell = local_cell(cur(), s);
     if (!nilp(cell)) return XCDR(cell);
   }
@@ -1031,6 +1074,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     Value sym = indirect_variable(s);
     Symbol* ss = xsymbol(sym);
     if (ss->redirect == Redirect::Localized) {
+      if (sym == Q<"enable-multibyte-characters">) return boolv(native_of<BufferObj>(buffer_arg(buf))->multibyte);
       Value cell = local_cell(native_of<BufferObj>(buffer_arg(buf)), ss);
       Value v = nilp(cell) ? blv_of(ss)->default_value : XCDR(cell);
       if (v == Qunbound) xsignal1(Qvoid_variable, s);

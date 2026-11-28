@@ -217,11 +217,21 @@ EL_INIT_PRIO(init_unidata, 25) {
   DEFUN("char-width", (Char c) -> int64_t { return char_width(c.get()); });
   DEFUN("string-width", (Str s, Opt<Value> from, Opt<Value> to) -> int64_t {
     std::vector<int64_t> cs = string_to_chars(s);
-    int64_t a = from ? as<Fixnum>(*from).get() : 0, b = to ? as<Fixnum>(*to).get() : int64_t(cs.size());
-    if (a < 0) a += int64_t(cs.size());
-    if (b < 0) b += int64_t(cs.size());
+    int64_t n = int64_t(cs.size());
+    // fns.c validate_subarray: FROM/TO are fixnums or nil, negative counts
+    // from the end, 0 <= FROM <= TO <= SIZE.
+    auto idx = [&](Opt<Value>& v, int64_t dflt) -> int64_t {
+      if (!v || nilp(*v)) return dflt;
+      if (!fixnump(*v)) wrong_type(Qintegerp, *v);
+      int64_t k = xfixnum(*v);
+      return k < 0 ? k + n : k;
+    };
+    int64_t a = idx(from, 0), b = idx(to, n);
+    if (!(0 <= a && a <= b && b <= n)) args_out_of_range(s.value(), cons(from ? *from : Qnil, to ? *to : Qnil));
+    Value tw = find_symbol_value(Q<"tab-width">);
+    int64_t tab = fixnump(tw) && xfixnum(tw) > 0 && xfixnum(tw) <= 1000 ? xfixnum(tw) : 8;
     int64_t w = 0;
-    for (int64_t i = a; i < b && i < int64_t(cs.size()); ++i) w += cs[size_t(i)] == '\t' ? 8 : char_width(cs[size_t(i)]);
+    for (int64_t i = a; i < b; ++i) w += cs[size_t(i)] == '\t' ? tab : char_width(cs[size_t(i)]);
     return w;
   });
 
