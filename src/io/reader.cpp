@@ -258,7 +258,7 @@ int64_t Reader::read_escape(bool in_string, bool* force_mb, bool* force_sb, bool
       if (in_string) { *ignore = true; return 0; }
       return ' ';
     case 's':
-      if (peek() == '-') return modifier(CHAR_SUPER);
+      if (!in_string && peek() == '-') return modifier(CHAR_SUPER);
       return ' ';
     case 'M': return modifier(CHAR_META);
     case 'S': return modifier(CHAR_SHIFT);
