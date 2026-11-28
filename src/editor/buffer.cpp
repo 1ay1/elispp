@@ -831,19 +831,19 @@ EL_INIT_PRIO(init_buffers, 30) {
   DEFUN("line-beginning-position", (Opt<Value> n) -> int64_t {
     BufferObj* b = cur();
     int64_t p = b->pt;
-    int64_t k = n ? as<Fixnum>(*n).get() : 1;
+    int64_t k = n ? as<Fixnum>(*n).get() : 1, k0 = k;
     while (k > 1 && p < b->zv) { while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p; if (p < b->zv) ++p; --k; }
     while (k < 1 && p > b->begv) { while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p; if (p > b->begv) --p; ++k; }
     while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p;
-    return p;
+    return xfixnum(funcall_lisp(Q<"constrain-to-field">, {make_fixnum(p), make_fixnum(b->pt), k0 != 1 ? Qt : Qnil, Qt, Qnil}));
   });
   DEFUN("line-end-position", (Opt<Value> n) -> int64_t {
     BufferObj* b = cur();
     int64_t p = b->pt;
-    int64_t k = n ? as<Fixnum>(*n).get() : 1;
+    int64_t k = n ? as<Fixnum>(*n).get() : 1, k0 = k;
     while (k > 1 && p < b->zv) { while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p; if (p < b->zv) ++p; --k; }
     while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p;
-    return p;
+    return xfixnum(funcall_lisp(Q<"constrain-to-field">, {make_fixnum(p), make_fixnum(b->pt), k0 != 1 ? Qt : Qnil, Qt, Qnil}));
   });
   DEFUN("forward-line", (Opt<Value> n) -> int64_t {
     BufferObj* b = cur();

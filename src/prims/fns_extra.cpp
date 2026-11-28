@@ -10,6 +10,44 @@
 
 namespace el {
 
+// editfns.c find_field.
+static void find_field(Value pos, Value merge, Value beg_limit, int64_t* beg, Value end_limit, int64_t* end) {
+  BufferObj* bo = current_buffer();
+  int64_t p = nilp(pos) ? bo->pt : position_arg(pos);
+  pos = make_fixnum(p);
+  Value qf = Q<"field">;
+  Value after = p < bo->zv ? funcall_lisp(Q<"get-char-property">, {pos, qf}) : Qnil;
+  Value before = p > bo->begv ? funcall_lisp(Q<"get-char-property">, {make_fixnum(p - 1), qf}) : Qnil;
+  bool at_start = false, at_end = false;
+  if (nilp(merge)) {
+    Value field = funcall_lisp(Q<"get-pos-property">, {pos, qf});
+    if (!(field == after)) at_end = true;
+    if (!(field == before)) at_start = true;
+    if (nilp(field) && at_start && at_end) at_start = at_end = false;
+  }
+  Value qb = Q<"boundary">;
+  if (beg) {
+    if (at_start) *beg = p;
+    else {
+      Value q = pos;
+      if (!nilp(merge) && (before == qb))
+        q = funcall_lisp(Q<"previous-single-char-property-change">, {q, qf, Qnil, beg_limit});
+      q = funcall_lisp(Q<"previous-single-char-property-change">, {q, qf, Qnil, beg_limit});
+      *beg = nilp(q) ? bo->begv : xfixnum(q);
+    }
+  }
+  if (end) {
+    if (at_end) *end = p;
+    else {
+      Value q = pos;
+      if (!nilp(merge) && (after == qb))
+        q = funcall_lisp(Q<"next-single-char-property-change">, {q, qf, Qnil, end_limit});
+      q = funcall_lisp(Q<"next-single-char-property-change">, {q, qf, Qnil, end_limit});
+      *end = nilp(q) ? bo->zv : xfixnum(q);
+    }
+  }
+}
+
 Value make_bool_vector(int64_t n, bool init);
 bool bool_vector_p(Value v);
 int64_t bool_vector_size(Value v);
@@ -311,19 +349,60 @@ EL_INIT(init_fns_extra) {
   });
   DEFUN("get-pos-property-placeholder", () -> Value { return Qnil; });
   DEFUN("field-beginning", (Opt<Value> pos, Opt<Value> esc, Opt<Value> lim) -> int64_t {
-    return lim ? position_arg(*lim) : current_buffer()->begv;
+    int64_t b, e;
+    find_field(pos ? *pos : Qnil, esc ? *esc : Qnil, lim ? *lim : Qnil, &b, Qnil, nullptr);
+    return b;
   });
   DEFUN("field-end", (Opt<Value> pos, Opt<Value> esc, Opt<Value> lim) -> int64_t {
-    return lim ? position_arg(*lim) : current_buffer()->zv;
+    int64_t e;
+    find_field(pos ? *pos : Qnil, esc ? *esc : Qnil, Qnil, nullptr, lim ? *lim : Qnil, &e);
+    return e;
   });
-  DEFUN("field-string", (Opt<Value> pos) -> Value { return funcall_lisp(Q<"buffer-string">, {}); });
+  DEFUN("field-string", (Opt<Value> pos) -> Value {
+    int64_t b, e;
+    find_field(pos ? *pos : Qnil, Qnil, Qnil, &b, Qnil, &e);
+    return funcall_lisp(Q<"buffer-substring">, {make_fixnum(b), make_fixnum(e)});
+  });
   DEFUN("field-string-no-properties", (Opt<Value> pos) -> Value {
-    return funcall_lisp(Q<"buffer-substring-no-properties">, {funcall_lisp(Q<"point-min">, {}), funcall_lisp(Q<"point-max">, {})});
+    int64_t b, e;
+    find_field(pos ? *pos : Qnil, Qnil, Qnil, &b, Qnil, &e);
+    return funcall_lisp(Q<"buffer-substring-no-properties">, {make_fixnum(b), make_fixnum(e)});
   });
-  DEFUN("delete-field", (Opt<Value> pos) -> Value { return Qnil; });
+  DEFUN("delete-field", (Opt<Value> pos) -> Value {
+    int64_t b, e;
+    find_field(pos ? *pos : Qnil, Qnil, Qnil, &b, Qnil, &e);
+    if (b < e) funcall_lisp(Q<"delete-region">, {make_fixnum(b), make_fixnum(e)});
+    return Qnil;
+  });
   DEFUN("constrain-to-field", (Value newpos, Value oldpos, Opt<Value> esc, Opt<Value> only, Opt<Value> inhibit) -> Value {
-    if (nilp(newpos)) return make_fixnum(current_buffer()->pt);
-    return newpos;
+    BufferObj* bo = current_buffer();
+    int64_t orig_point = 0;
+    if (nilp(newpos)) { orig_point = bo->pt; newpos = make_fixnum(bo->pt); }
+    int64_t np = position_arg(newpos), op = position_arg(oldpos);
+    newpos = make_fixnum(np);
+    oldpos = make_fixnum(op);
+    bool fwd = np > op;
+    auto gcp = [&](int64_t p, Value prop) { return funcall_lisp(Q<"get-char-property">, {make_fixnum(p), prop}); };
+    Value ic = inhibit ? *inhibit : Qnil;
+    Value qf = Q<"field">;
+    if (nilp(symbol_value(Q<"inhibit-field-text-motion">)) && np != op &&
+        (!nilp(gcp(np, qf)) || !nilp(gcp(op, qf)) || (np > bo->begv && !nilp(gcp(np - 1, qf))) ||
+         (op > bo->begv && !nilp(gcp(op - 1, qf)))) &&
+        (nilp(ic) || (nilp(funcall_lisp(Q<"get-pos-property">, {oldpos, ic})) &&
+                      (op <= bo->begv || nilp(gcp(op, ic)) || nilp(gcp(op - 1, ic)))))) {
+      int64_t fb;
+      Value e = esc ? *esc : Qnil;
+      if (fwd) find_field(oldpos, e, Qnil, nullptr, newpos, &fb);
+      else find_field(oldpos, e, newpos, &fb, Qnil, nullptr);
+      if (fwd ? fb < np : fb > np) {
+        bool nl = false;
+        if (only && !nilp(*only))
+          for (int64_t p = std::min(fb, np); p < std::max(fb, np) && !nl; ++p) nl = bo->text[size_t(p - 1)] == U'\n';
+        if (!nl) np = fb;
+      }
+      if (orig_point && np != orig_point) bo->pt = np;
+    }
+    return make_fixnum(np);
   });
   DEFUN("ngettext", (Str a, Str b, Int64 n) -> Value { return n.get() == 1 ? a : b; });
   DEFUN("abort-recursive-edit", () -> Value { lisp_throw(Q<"exit">, Qt); });

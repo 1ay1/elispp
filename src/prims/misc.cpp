@@ -92,11 +92,11 @@ EL_INIT(init_misc) {
   defvar_lisp("current-time-list", Qt);
 
   DEFUN("beginning-of-line", (Opt<Value> n) -> Value {
-    current_buffer()->pt = line_edge(n ? as<Fixnum>(*n).get() : 1, false);
+    current_buffer()->pt = xfixnum(funcall_lisp(Q<"line-beginning-position">, {n ? *n : Qnil}));
     return Qnil;
   });
   DEFUN("end-of-line", (Opt<Value> n) -> Value {
-    current_buffer()->pt = line_edge(n ? as<Fixnum>(*n).get() : 1, true);
+    current_buffer()->pt = xfixnum(funcall_lisp(Q<"line-end-position">, {n ? *n : Qnil}));
     return Qnil;
   });
   DEFUN("pos-bol", (Opt<Value> n) -> int64_t { return line_edge(n ? as<Fixnum>(*n).get() : 1, false); });
