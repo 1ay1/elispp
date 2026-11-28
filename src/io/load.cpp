@@ -235,15 +235,6 @@ Value read_stdin_line() {
   std::_Exit(code);
 }
 
-static Value message_impl(Rest r) {
-  if (r.n == 0 || nilp(r[0])) return Qnil;
-  Value s = Fformat(r.p, r.n, true);
-  flush_output();
-  std::string out(xstring(s)->sv());
-  out.push_back('\n');
-  fwrite(out.data(), 1, out.size(), stderr);
-  return s;
-}
 
 EL_INIT(init_load) {
   put(Q<"elispp--load-blocked">, Qerror_conditions, list2(Q<"elispp--load-blocked">, Qerror));
@@ -353,9 +344,6 @@ EL_INIT(init_load) {
     eval_text(xstring(s)->sv(), Qnil, !nilp(find_symbol_value(Qlexical_binding)));
     return Qnil;
   });
-  DEFUN("message", (Rest r) -> Value { return message_impl(r); });
-  DEFUN("current-message", () -> Value { return Qnil; });
-  DEFUN("ding", (Opt<Value> arg) -> Value { return Qnil; });
   DEFUN("kill-emacs", (Opt<Value> arg, Opt<Value> restart) -> Value {
     if (!nilp(xsymbol(Q<"run-hooks">)->function)) {
       try { funcall_lisp(Q<"run-hooks">, {Q<"kill-emacs-hook">}); } catch (...) {}
@@ -517,10 +505,6 @@ EL_INIT(init_load) {
   DEFUN("substitute-command-keys", (Value s, Opt<Value> nf, Opt<Value> nc) -> Value { return s; });
   DEFUN("internal--text-quoting-flag", () -> Value { return Qt; });
   DEFUN("set-buffer-major-mode", (Value b) -> Value { return Qnil; });
-  DEFUN("terminal-name", (Opt<Value> t) -> Value { return make_string_auto("initial_terminal"); });
-  DEFUN("frame-list", () -> Value { return Qnil; });
-  DEFUN("selected-frame", () -> Value { return Qnil; });
-  DEFUN("selected-window", () -> Value { return Qnil; });
   DEFUN("user-uid", () -> int64_t { return getuid(); });
   DEFUN("user-real-uid", () -> int64_t { return getuid(); });
   DEFUN("user-login-name", (Opt<Value> uid) -> Value { return find_symbol_value(Q<"user-login-name">); });

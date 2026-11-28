@@ -19,6 +19,7 @@ struct BufferObj final : NativeObj {
   bool live = true;
   bool modified = false;
   bool multibyte = true;
+  bool watched = false;   // host display wants change events for this buffer
   std::vector<MarkerObj*> markers;
   int64_t z() const { return int64_t(text.size()) + 1; }
   ~BufferObj() override;

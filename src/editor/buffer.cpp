@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "editor/buffer.hpp"
+#include "elispp/elispp.hpp"
 #include "gc/heap.hpp"
 #include "io/reader.hpp"
 #include "prims/defun.hpp"
@@ -65,6 +66,12 @@ static Value text_to_string(const BufferObj* b, int64_t from, int64_t to) {
   return chars_to_string(cs);
 }
 
+// Change notification for the embedding editor (incremental redisplay).
+static void notify_change(BufferObj* b, int64_t start, int64_t old_end, int64_t new_end) {
+  if (!b->watched) [[likely]] return;
+  for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, start, old_end, new_end});
+}
+
 static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false) {
   int64_t at = b->pt;
   std::u32string ins;
@@ -77,6 +84,7 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   b->zv += n;
   b->pt += n;
   b->modified = true;
+  if (n) notify_change(b, at, at, at + n);
 }
 
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {
@@ -92,6 +100,7 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   else if (b->pt > from) b->pt = from;
   b->zv -= n;
   b->modified = true;
+  notify_change(b, from, to, from);
 }
 
 void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
@@ -338,6 +347,8 @@ EL_INIT_PRIO(init_buffers, 30) {
   DEFUN("set-buffer", (Value b) -> Value {
     Value buf = buffer_arg(b);
     if (!native_of<BufferObj>(buf)->live) error("Selecting deleted buffer");
+    if (!(current_buffer_v == buf))
+      for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_current_buffer(native_of<BufferObj>(buf));
     current_buffer_v = buf;
     return buf;
   });
@@ -370,6 +381,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     BufferObj* bo = native_of<BufferObj>(buf);
     if (!bo->live) return Qnil;
     bo->live = false;
+    for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_buffer_killed(bo);
     Value out = Qnil;
     for (Value l = buffer_list; consp(l); l = XCDR(l)) if (!(XCAR(l) == buf)) out = cons(XCAR(l), out);
     buffer_list = nreverse_list(out);

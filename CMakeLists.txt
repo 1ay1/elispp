@@ -1,53 +1,79 @@
 cmake_minimum_required(VERSION 3.28)
-project(elispp CXX)
+project(elispp VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 26)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# elispp is an Emacs Lisp engine library. Editors consume it with
+#   add_subdirectory(elispp)  (or FetchContent)
+#   target_link_libraries(my-emacs PRIVATE elispp::lisp)
+# Top-level builds also produce the `elispp` batch CLI.
 
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Release)
+set(ELISPP_TOP_LEVEL OFF)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  set(ELISPP_TOP_LEVEL ON)
 endif()
 
-find_program(CCACHE ccache)
-if(CCACHE)
-  set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE})
-endif()
-find_program(MOLD mold)
-if(MOLD)
-  add_link_options(-fuse-ld=mold)
-endif()
-
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
-                    -fno-plt -fno-semantic-interposition)
-set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
-set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -g -DNDEBUG")
-
-option(ELISPP_LTO "Whole-program optimization (cross-TU inlining of the hot paths)" ON)
+option(ELISPP_BUILD_CLI "Build the elispp batch command" ${ELISPP_TOP_LEVEL})
+option(ELISPP_LTO "Whole-program optimization (cross-TU inlining of the hot paths)" ${ELISPP_TOP_LEVEL})
 option(ELISPP_NATIVE "Tune for the build machine (-march=native)" OFF)
+
+if(ELISPP_TOP_LEVEL)
+  set(CMAKE_CXX_STANDARD 26)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_CXX_EXTENSIONS ON)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+  endif()
+  find_program(CCACHE ccache)
+  if(CCACHE)
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE})
+  endif()
+  find_program(MOLD mold)
+  if(MOLD)
+    add_link_options(-fuse-ld=mold)
+  endif()
+  set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
+  set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -g -DNDEBUG")
+endif()
+
+set(ELISPP_WARNINGS -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+set(ELISPP_OPT -fno-plt -fno-semantic-interposition)
 if(ELISPP_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    add_compile_options(-flto=thin)
+    list(APPEND ELISPP_OPT -flto=thin)
     add_link_options(-flto=thin)
   else()
-    add_compile_options(-flto=auto)
+    list(APPEND ELISPP_OPT -flto=auto)
     add_link_options(-flto=auto)
   endif()
 endif()
 if(ELISPP_NATIVE)
-  add_compile_options(-march=native)
+  list(APPEND ELISPP_OPT -march=native)
 endif()
 
-file(GLOB_RECURSE CORE_SRC CONFIGURE_DEPENDS src/*.cpp)
-list(REMOVE_ITEM CORE_SRC ${CMAKE_SOURCE_DIR}/src/main.cpp)
+# ------------------------------------------------------------ the engine
+file(GLOB_RECURSE ELISPP_SRC CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/*.cpp)
 
 # OBJECT library: modules self-register via static initializers, so every
-# object must be linked even if nothing references it by name.
-add_library(elcore OBJECT ${CORE_SRC})
-target_include_directories(elcore PUBLIC src)
-target_link_libraries(elcore PUBLIC gmp z)
+# object must be linked even if nothing references it by name. Linking an
+# OBJECT library adds its objects directly to the consumer.
+add_library(elispp_lisp OBJECT ${ELISPP_SRC})
+add_library(elispp::lisp ALIAS elispp_lisp)
+target_compile_features(elispp_lisp PUBLIC cxx_std_26)
+target_include_directories(elispp_lisp
+  PUBLIC ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(elispp_lisp PRIVATE ${ELISPP_WARNINGS} ${ELISPP_OPT})
+target_compile_definitions(elispp_lisp PRIVATE ELISPP_LISP_DIR="${PROJECT_SOURCE_DIR}/lisp")
+target_link_libraries(elispp_lisp PUBLIC gmp z)
 
-add_executable(elispp src/main.cpp)
-target_link_libraries(elispp PRIVATE elcore)
-target_compile_definitions(elispp PRIVATE ELISPP_LISP_DIR="${CMAKE_SOURCE_DIR}/lisp")
+# ------------------------------------------------------------ batch CLI
+if(ELISPP_BUILD_CLI)
+  add_executable(elispp cli/main.cpp)
+  target_compile_options(elispp PRIVATE ${ELISPP_WARNINGS} ${ELISPP_OPT})
+  target_link_libraries(elispp PRIVATE elispp::lisp)
+endif()
+
+option(ELISPP_BUILD_EXAMPLES "Build embedding examples" ${ELISPP_TOP_LEVEL})
+if(ELISPP_BUILD_EXAMPLES)
+  add_executable(elispp-embed-example examples/embed.cpp)
+  target_link_libraries(elispp-embed-example PRIVATE elispp::lisp)
+endif()

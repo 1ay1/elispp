@@ -423,8 +423,6 @@ EL_INIT_PRIO(init_control, 20) {
   DEFUN("internal--lisp-eval-depth", () -> int64_t { return lisp_eval_depth; });
   DEFUN("internal-interpreter-environment", () -> Value { return Qnil; });
   DEFUN("special-variable-p", (Sym s) -> bool { return s->special; });
-  DEFUN("internal--before-save-selected-window", () -> Value { return Qnil; });
-  DEFUN("internal--after-save-selected-window", (Value s) -> Value { return Qnil; });
 }
 
 }  // namespace el

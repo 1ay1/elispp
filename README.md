@@ -84,21 +84,58 @@ Where the speed comes from:
 
   Modules register themselves, so there is no central init list.
 
+## Scope: Lisp only
+
+elispp is the Lisp engine and nothing else. The display (TUI and GUI) lives in
+the editor that embeds it. The boundary is `include/elispp/elispp.hpp`:
+
+```cpp
+struct MyHost : elispp::Host {                    // echo area, redisplay, input, frames
+  void redisplay(bool force) override { ... }
+  void install_primitives() override {
+    DEFUN("window-body-width", (Opt<Value> w, Opt<Value> px) -> int64_t { ... });
+  }
+};
+elispp::Runtime rt(opts, &host);
+rt.add_buffer_observer(&damage);                  // exact changed ranges per edit
+rt.run([&] { rt.bootstrap(); rt.watch_buffer(buf); ...; return 0; });
+```
+
+* **`Host`** is where every display, echo-area, input and frame/window
+  primitive goes (`src/host/`). Each method has a batch default, so the CLI
+  overrides nothing.
+* **`BufferObserver`** gets `(start, old_end, new_end)` for each edit to a
+  *watched* buffer. Your display engine redraws exactly the damaged region,
+  with no diffing. Unwatched temp buffers cost one flag check.
+* **Consume from CMake:** `add_subdirectory(elispp)` then
+  `target_link_libraries(my-emacs PRIVATE elispp::lisp)`.
+* `examples/embed.cpp` is a complete embedder in about 40 lines. `cli/` is the
+  batch command and uses only the public API.
+
 ## Layout
 
 ```
-src/core/      value representation, chars, symbols, the type layer
-src/gc/        allocator + collector, constructors
-src/runtime/   signals/handlers, specpdl, variables, funcall, obarrays, control prims
-src/compiler/  Lisp → node-tree compiler, node evaluators, (bytecode entry)
-src/prims/     typed primitives: data, arith (GMP bignums), strings/format, lists, hash
-src/io/        reader, printer, load/require
-src/editor/    buffers, markers, buffer-locals, keymaps, regex engine, search
-lisp/          elispp-specific bootstrap Lisp
-tests/         differential tests: every form is run under GNU Emacs and elispp
-bench/         benchmarks against GNU Emacs eval / bytecode / native-comp
-tools/         probe-load.el: find the first failing form of a file
+include/elispp/  public API: elispp.hpp (Runtime, Host, BufferObserver), defun.hpp
+src/core/        value representation, chars, symbols, the type layer
+src/gc/          allocator + collector, constructors
+src/runtime/     signals/handlers, specpdl, variables, funcall, obarrays, control prims
+src/compiler/    Lisp → node-tree compiler, node evaluators, (bytecode entry)
+src/prims/       typed primitives: data, arith (GMP bignums), strings/format, lists, hash
+src/io/          reader, printer, load/require
+src/editor/      buffer model, markers, buffer-locals, keymaps, regex, search
+src/host/        the engine↔editor boundary: Host delegation, Runtime lifecycle
+cli/             `elispp` batch command (an embedder like any other)
+examples/        embedding example
+lisp/            elispp-specific bootstrap Lisp
+tests/           differential tests: every form is run under GNU Emacs and elispp
+bench/           benchmarks against GNU Emacs eval / bytecode / native-comp
+tools/           probe-load.el: find the first failing form of a file
 ```
+
+The buffer *model* (text, markers, narrowing, buffer-locals, search) stays
+in the engine because pure Lisp depends on it (`with-temp-buffer`,
+`save-excursion`, `re-search-forward`). How buffers are *drawn* is the host's
+job.
 
 ## Status
 
