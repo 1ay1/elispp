@@ -1,6 +1,7 @@
 // prims/fns_extra.cpp — remaining fns.c / data.c / editfns.c / casefiddle.c primitives.
 #include <sys/stat.h>
 #include <unistd.h>
+#include <grp.h>
 #include <algorithm>
 #include <unistd.h>
 #include <cmath>
@@ -403,6 +404,14 @@ EL_INIT(init_fns_extra) {
       if (orig_point && np != orig_point) bo->pt = np;
     }
     return make_fixnum(np);
+  });
+  DEFUN("group-gid", () -> int64_t { return int64_t(getegid()); });
+  DEFUN("group-real-gid", () -> int64_t { return int64_t(getgid()); });
+  DEFUN("group-name", (Value gid) -> Value {
+    if (!integerp(gid) && !floatp(gid)) wrong_type(Q<"integerp">, gid);
+    if (!fixnump(gid) || xfixnum(gid) < 0 || xfixnum(gid) > 0xffffffffLL) return Qnil;
+    struct group* g = getgrgid(gid_t(xfixnum(gid)));
+    return g && g->gr_name ? make_string_auto(g->gr_name) : Qnil;
   });
   DEFUN("ngettext", (Str a, Str b, Int64 n) -> Value { return n.get() == 1 ? a : b; });
   DEFUN("abort-recursive-edit", () -> Value { lisp_throw(Q<"exit">, Qt); });

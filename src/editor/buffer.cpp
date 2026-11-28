@@ -138,8 +138,9 @@ static void insert_string(BufferObj* b, Value s, bool before_markers, bool inher
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   if (from > to) std::swap(from, to);
   if (from == to) return;
-  modify_begin(b, from, to);
-  from = std::clamp(from, b->begv, b->zv);
+  int64_t range_len = to - from;
+  modify_begin(b, from, to, true, &from);
+  to = from + range_len;  from = std::clamp(from, b->begv, b->zv);
   to = std::clamp(to, b->begv, b->zv);
   if (from >= to) return;
   Value text = text_to_string(b, from, to, true);

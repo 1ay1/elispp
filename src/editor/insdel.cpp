@@ -229,14 +229,31 @@ static void overlay_hooks_after(BufferObj* b, int64_t start, int64_t end, int64_
   call_ov_hooks(nreverse_list(live), {Qt, make_fixnum(start), make_fixnum(end), make_fixnum(oldlen)});
 }
 
-void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change) {
+void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change, int64_t* preserve) {
   CurrentBuffer cb(b);
   barf_if_read_only(b, start);
   check_text_read_only(b, start, end);
   if (hooks_inhibited()) return;
   if (b->modiff <= b->save_modiff) run_change_hook(Q<"first-change-hook">, {});
+  Value pm = Qnil, sm = Qnil, em = Qnil;
+  GcRoot r1(pm), r2(sm), r3(em);
+  bool any = !nilp(find_symbol_value(Q<"before-change-functions">));
+  if (any) {
+    if (preserve) pm = funcall_lisp(Q<"copy-marker">, {make_fixnum(*preserve)});
+    sm = funcall_lisp(Q<"copy-marker">, {make_fixnum(start)});
+    em = funcall_lisp(Q<"copy-marker">, {make_fixnum(end)});
+  }
   run_change_hook(Q<"before-change-functions">, {make_fixnum(start), make_fixnum(end)});
+  if (any) {
+    start = xfixnum(funcall_lisp(Q<"marker-position">, {sm}));
+    end = xfixnum(funcall_lisp(Q<"marker-position">, {em}));
+  }
   overlay_hooks_before(b, start, end);
+  if (any) {
+    if (preserve) { *preserve = xfixnum(funcall_lisp(Q<"marker-position">, {pm})); funcall_lisp(Q<"set-marker">, {pm, Qnil}); }
+    funcall_lisp(Q<"set-marker">, {sm, Qnil});
+    funcall_lisp(Q<"set-marker">, {em, Qnil});
+  }
   (void)text_change;
 }
 
