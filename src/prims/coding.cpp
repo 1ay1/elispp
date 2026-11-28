@@ -371,33 +371,61 @@ static std::string base64_encode(std::string_view in, bool line_breaks, bool url
 }
 
 static bool base64_decode(std::string_view in, bool url, bool ignore_invalid, std::string* out) {
-  auto val = [&](unsigned char c) -> int {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == (url ? '-' : '+')) return 62;
-    if (c == (url ? '_' : '/')) return 63;
-    return -1;
+  // Port of Emacs base64_decode_1: value table is 1-based (0 = invalid, -1 = whitespace).
+  auto tab = [&](unsigned char c) -> int {
+    if (c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == ' ') return -1;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 1;
+    if (c >= 'a' && c <= 'z') return c - 'a' + 27;
+    if (c >= '0' && c <= '9') return c - '0' + 53;
+    if (url) { if (c == '-') return 63; if (c == '_') return 64; }
+    else { if (c == '+') return 63; if (c == '/') return 64; }
+    return 0;
   };
-  uint32_t acc = 0;
-  int bits = 0;
-  for (unsigned char c : in) {
-    if (c == '=' ) break;
-    if (c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '\f') continue;
-    int v = val(c);
-    if (v < 0) { if (ignore_invalid) continue; return false; }
-    acc = (acc << 6) | uint32_t(v);
-    bits += 6;
-    if (bits >= 8) { bits -= 8; out->push_back(char((acc >> bits) & 0xFF)); }
+  size_t f = 0, n = in.size();
+  int v; unsigned char c;
+  auto next = [&](bool& eof) {
+    do {
+      if (f == n) { eof = true; return; }
+      c = (unsigned char)in[f++];
+      v = tab(c);
+    } while (v < 0 || (v == 0 && ignore_invalid));
+    eof = false;
+  };
+  for (;;) {
+    bool eof;
+    next(eof);
+    if (eof) return true;
+    if (v == 0) return false;
+    unsigned value = unsigned(v - 1) << 18;
+    next(eof);
+    if (eof || v == 0) return false;
+    value += unsigned(v - 1) << 12;
+    out->push_back(char(value >> 16 & 0xff));
+    next(eof);
+    if (eof) return url || ignore_invalid;
+    if (c == '=') {
+      do { if (f == n) return false; c = (unsigned char)in[f++]; } while (tab(c) < 0);
+      if (c != '=') return false;
+      continue;
+    }
+    if (v == 0) return false;
+    value += unsigned(v - 1) << 6;
+    out->push_back(char(value >> 8 & 0xff));
+    next(eof);
+    if (eof) return url || ignore_invalid;
+    if (c == '=') continue;
+    if (v == 0) return false;
+    value += unsigned(v - 1);
+    out->push_back(char(value & 0xff));
   }
-  return true;
 }
+
 
 static std::string unibyte_bytes(Value s, const char* what) {
   if (!xstring(s)->multibyte()) return std::string(xstring(s)->sv());
   std::string out;
   for (int64_t c : string_to_chars(s)) {
-    if (c < 0x100) out.push_back(char(c));
+    if (c < 0x80) out.push_back(char(c));
     else if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
     else error("Multibyte character in data for base64 encoding");
   }

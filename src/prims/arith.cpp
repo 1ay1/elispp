@@ -180,9 +180,12 @@ static Value int_logop(Op op, Rest args) {
 }
 
 static bool cmp_chain(Rest args, bool (*ok)(int)) {
-  for (int64_t i = 0; i < args.n; ++i) check_number(args[i]);
-  for (int64_t i = 0; i + 1 < args.n; ++i)
+  if (args.n == 0) xsignal2(Qwrong_number_of_arguments, intern("<"), make_fixnum(0));
+  check_number(args[0]);
+  for (int64_t i = 0; i + 1 < args.n; ++i) {
+    check_number(args[i + 1]);
     if (!ok(arith_cmp(args[i], args[i + 1]))) return false;
+  }
   return true;
 }
 
@@ -290,7 +293,7 @@ EL_INIT(init_arith) {
     check_number(a);
     Value prev = a;
     bool ok = true;
-    for (Value v : r) { if (arith_cmp(prev, v) != 0) ok = false; prev = v; }
+    for (Value v : r) { check_number(v); if (arith_cmp(prev, v) != 0) return false; prev = v; }
     return ok;
   });
   DEFUN("<", (Rest r) -> bool { return cmp_chain(r, [](int c) { return c == -1; }); });
@@ -350,6 +353,7 @@ EL_INIT(init_arith) {
     a = check_integer(a);
     c = check_integer(c);
     if (!fixnump(c)) {
+      if (a == make_fixnum(0)) return a;
       if (mpz_sgn(xbignum(c)->z) < 0) return make_fixnum(fixnump(a) ? (xfixnum(a) < 0 ? -1 : 0) : (mpz_sgn(xbignum(a)->z) < 0 ? -1 : 0));
       xsignal0(Qoverflow_error);
     }

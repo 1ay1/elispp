@@ -7,6 +7,7 @@
 #include "compiler/compiler.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
+#include "prims/tail.hpp"
 
 namespace el {
 
@@ -223,15 +224,24 @@ Value nthcdr_value(Value n, Value list) {
 Value nth_value(Value n, Value list) { return car(nthcdr_value(n, list)); }
 
 Value memq_value(Value x, Value l) {
-  for (Value t = l; consp(t); t = XCDR(t))
+  TailCheck tc(l);
+  Value t = l;
+  for (; consp(t); t = XCDR(t)) {
     if (XCAR(t) == x) return t;
+    tc.step(XCDR(t));
+  }
+  tc.end(t);
   return Qnil;
 }
 Value assq_value(Value x, Value l) {
-  for (Value t = l; consp(t); t = XCDR(t)) {
+  TailCheck tc(l);
+  Value t = l;
+  for (; consp(t); t = XCDR(t)) {
     Value e = XCAR(t);
     if (consp(e) && XCAR(e) == x) return e;
+    tc.step(XCDR(t));
   }
+  tc.end(t);
   return Qnil;
 }
 

@@ -71,6 +71,7 @@ static void define_errors() {
   define_error(Qcyclic_function_indirection, "Symbol’s chain of function indirections contains a loop", {E});
   define_error(Qcyclic_variable_indirection, "Symbol’s chain of variable indirections contains a loop", {E});
   define_error(Qcircular_list, "List contains a loop", {E});
+  define_error(Q<"type-mismatch">, "Types do not match", {E});
   define_error(Qvoid_variable, "Symbol’s value as variable is void", {E});
   define_error(Qsetting_constant, "Attempt to set a constant symbol", {E});
   define_error(Q<"trapping-constant">, "Attempt to trap writes to a constant symbol", {E});

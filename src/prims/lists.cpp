@@ -1,6 +1,8 @@
 // prims/lists.cpp — lists and generic sequence functions.
 #include <algorithm>
 #include "compiler/compiler.hpp"
+#include "prims/tail.hpp"
+#include "core/bignum.hpp"
 #include "prims/chartab.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
@@ -139,35 +141,84 @@ static bool sort_less(Value pred, Value key, bool reverse, Value a, Value b) {
   return !nilp(funcall_lisp(pred, {a, b}));
 }
 
-bool value_less(Value a, Value b) {
+static int value_cmp(Value a, Value b, int depth);
+bool value_less(Value a, Value b) { return value_cmp(a, b, 200) < 0; }
+
+static int value_cmp(Value a, Value b, int depth) {
+  extern int arith_cmp(Value, Value);
+  if (depth < 0) error("Maximum depth exceeded in comparison");
+tail:
+  if (a == b) return 0;
   if (numberp(a) && numberp(b)) {
-    extern int arith_cmp(Value, Value);
-    return arith_cmp(a, b) == -1;
+    int c = arith_cmp(a, b);
+    return c == 2 ? 0 : c;  // NaN: unordered
   }
-  if (stringp(a) && stringp(b)) return string_to_chars(a) < string_to_chars(b);
-  if (symbolp(a) && symbolp(b)) return symbol_name(a) < symbol_name(b);
-  if (consp(a) && consp(b)) {
-    while (consp(a) && consp(b)) {
-      if (value_less(XCAR(a), XCAR(b))) return true;
-      if (value_less(XCAR(b), XCAR(a))) return false;
+  if (stringp(a) && stringp(b)) {
+    auto x = string_to_chars(a), y = string_to_chars(b);
+    return x < y ? -1 : x > y;
+  }
+  if (symbolp(a)) {
+    if (symbolp(b)) {
+      auto x = string_to_chars(xsymbol(a)->name), y = string_to_chars(xsymbol(b)->name);
+      return x < y ? -1 : x > y;
+    }
+    if (consp(b) && nilp(a)) return -1;
+  }
+  if (consp(a)) {
+    TailCheck tc(b);
+    while (consp(b)) {
+      int c = value_cmp(XCAR(a), XCAR(b), depth - 1);
+      if (c) return c;
       a = XCDR(a);
+      if (!consp(a)) { b = XCDR(b); goto tail; }
       b = XCDR(b);
+      tc.step(b);
     }
-    if (nilp(a)) return !nilp(b);
-    if (nilp(b)) return false;
-    return value_less(a, b);
+    if (nilp(b)) return 1;
   }
-  if (nilp(a) && consp(b)) return true;
-  if (vectorp(a) && vectorp(b)) {
-    Vector *x = xvector(a), *y = xvector(b);
-    for (uint64_t i = 0; i < x->size && i < y->size; ++i) {
-      if (value_less(x->items()[i], y->items()[i])) return true;
-      if (value_less(y->items()[i], x->items()[i])) return false;
+  if (veclikep(a) && veclikep(b) && xvec(a)->type == xvec(b)->type) {
+    PVec t = xvec(a)->type;
+    if (t == PVec::Normal || t == PVec::Record) {
+      Vector *x = xvector(a), *y = xvector(b);
+      uint64_t n = std::min(x->size, y->size);
+      for (uint64_t i = 0; i < n; ++i) {
+        int c = value_cmp(x->items()[i], y->items()[i], depth - 1);
+        if (c) return c;
+      }
+      return x->size < y->size ? -1 : x->size > y->size;
     }
-    return x->size < y->size;
+    if (t == PVec::BoolVector || t == PVec::Marker || t == PVec::Buffer || t == PVec::Process) {
+      if (t == PVec::Marker) {
+        Value ba = funcall_lisp(Q<"marker-buffer">, {a}), bb = funcall_lisp(Q<"marker-buffer">, {b});
+        if (nilp(ba)) return nilp(bb) ? 0 : -1;
+        if (nilp(bb)) return 1;
+        int c = value_cmp(ba, bb, depth - 1);
+        if (c) return c;
+        a = funcall_lisp(Q<"marker-position">, {a}); b = funcall_lisp(Q<"marker-position">, {b});
+        goto tail;
+      }
+      if (t == PVec::Buffer) {
+        Value na = funcall_lisp(Q<"buffer-name">, {a}), nb = funcall_lisp(Q<"buffer-name">, {b});
+        if (nilp(na)) return nilp(nb) ? 0 : -1;
+        if (nilp(nb)) return 1;
+        a = na; b = nb; goto tail;
+      }
+      if (t == PVec::Process) {
+        a = funcall_lisp(Q<"process-name">, {a}); b = funcall_lisp(Q<"process-name">, {b});
+        goto tail;
+      }
+      // bool-vector: lexicographic on bits, then length
+      Value la = funcall_lisp(Q<"length">, {a}), lb = funcall_lisp(Q<"length">, {b});
+      int64_t n = std::min(xfixnum(la), xfixnum(lb));
+      for (int64_t i = 0; i < n; ++i) {
+        bool x = !nilp(aref_value(a, make_fixnum(i))), y = !nilp(aref_value(b, make_fixnum(i)));
+        if (x != y) return x ? 1 : -1;
+      }
+      return xfixnum(la) < xfixnum(lb) ? -1 : xfixnum(la) > xfixnum(lb);
+    }
+    return 0;
   }
-  if (markerp_ext(a) || markerp_ext(b)) return false;
-  xsignal2(Qerror, make_string_auto("value< type mismatch"), list2(a, b));
+  xsignal2(Q<"type-mismatch">, a, b);
 }
 
 static Value sort_impl(Value seq, Value pred, Value key, bool reverse, bool in_place) {
@@ -197,23 +248,44 @@ static Value sort_impl(Value seq, Value pred, Value key, bool reverse, bool in_p
 
 bool markerp_ext(Value v) { return pvecp(v, PVec::Marker); }
 
+static int64_t take_count(Value n) {
+  if (fixnump(n)) return xfixnum(n);
+  if (bignump(n)) return mpz_sgn(xbignum(n)->z) < 0 ? 0 : MOST_POSITIVE_FIXNUM;
+  wrong_type(Qintegerp, n);
+}
+
+static int64_t length_internal(Value s, int64_t len) {
+  if (len < 0xffff) {
+    while (consp(s)) { if (--len <= 0) return -1; s = XCDR(s); }
+  } else {
+    TailCheck tc(s);
+    while (consp(s)) { if (--len <= 0) return -1; s = XCDR(s); tc.step(s); }
+  }
+  return len;
+}
+
 // ------------------------------------------------------------ plists
 static Value plist_get(Value plist, Value prop, Value pred) {
+  TailCheck tc(plist);
   for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
     bool hit = nilp(pred) ? XCAR(l) == prop : !nilp(funcall_lisp(pred, {XCAR(l), prop}));
     if (hit) return XCAR(XCDR(l));
+    if (tc.cycle(XCDR(XCDR(l)))) break;
   }
   return Qnil;
 }
 
 static Value plist_put(Value plist, Value prop, Value val, Value pred) {
   Value prev = Qnil;
-  for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+  TailCheck tc(plist);
+  Value l = plist;
+  for (; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
     bool hit = nilp(pred) ? XCAR(l) == prop : !nilp(funcall_lisp(pred, {XCAR(l), prop}));
     if (hit) { xcons(XCDR(l))->car = val; return plist; }
     prev = XCDR(l);
+    tc.step(XCDR(XCDR(l)));
   }
-  if (!listp(plist)) wrong_type(Qplistp, plist);
+  if (!nilp(l)) wrong_type(Qplistp, plist);
   Value cell = cons(prop, cons(val, Qnil));
   if (nilp(prev)) return cell;
   xcons(prev)->cdr = cell;
@@ -250,27 +322,16 @@ EL_INIT(init_lists) {
     return nilp(l) ? make_fixnum(n) : Qnil;
   });
   DEFUN("length=", (Value s, Int64 n) -> bool {
-    if (listp(s)) {
-      int64_t k = 0;
-      for (Value l = s; consp(l); l = XCDR(l)) if (++k > n) return false;
-      return k == n;
-    }
+    if (n < 0) return false;
+    if (consp(s)) return length_internal(s, n + 1) == 1;
     return xfixnum(length_value(s)) == n;
   });
   DEFUN("length<", (Value s, Int64 n) -> bool {
-    if (listp(s)) {
-      int64_t k = 0;
-      for (Value l = s; consp(l); l = XCDR(l)) if (++k >= n) return false;
-      return k < n;
-    }
+    if (consp(s)) return length_internal(s, n) != -1;
     return xfixnum(length_value(s)) < n;
   });
   DEFUN("length>", (Value s, Int64 n) -> bool {
-    if (listp(s)) {
-      int64_t k = 0;
-      for (Value l = s; consp(l); l = XCDR(l)) if (++k > n) return true;
-      return false;
-    }
+    if (consp(s)) return length_internal(s, n + 1) == -1;
     return xfixnum(length_value(s)) > n;
   });
   DEFUN("list", (Rest r) -> Value {
@@ -305,14 +366,17 @@ EL_INIT(init_lists) {
       if (i == r.n - 1) break;
       if (!consp(x)) wrong_type(Qconsp, x);
       tail = x;
-      while (consp(XCDR(tail))) tail = XCDR(tail);
+      TailCheck tc(x);
+      while (consp(XCDR(tail))) { tail = XCDR(tail); tc.step(tail); }
     }
     return result;
   });
   DEFUN("reverse", (Value s) -> Value {
     if (listp(s)) {
       Value r = Qnil;
-      for (Value l = s; consp(l); l = XCDR(l)) r = cons(XCAR(l), r);
+      TailCheck tc(s); Value l = s;
+      for (; consp(l); l = XCDR(l)) { r = cons(XCAR(l), r); tc.step(XCDR(l)); }
+      tc.end(l);
       return r;
     }
     if (vectorp(s)) {
@@ -373,21 +437,26 @@ EL_INIT(init_lists) {
     return aref_value(s, n);
   });
   DEFUN("member", (Value x, Value l) -> Value {
-    for (Value t = l; consp(t); t = XCDR(t)) if (equal(XCAR(t), x)) return t;
-    return Qnil;
+    TailCheck tc(l); Value t = l;
+    for (; consp(t); t = XCDR(t)) { if (equal(XCAR(t), x)) return t; tc.step(XCDR(t)); }
+    tc.end(t); return Qnil;
   });
   DEFUN("memql", (Value x, Value l) -> Value {
-    for (Value t = l; consp(t); t = XCDR(t)) if (eql(XCAR(t), x)) return t;
-    return Qnil;
+    TailCheck tc(l); Value t = l;
+    for (; consp(t); t = XCDR(t)) { if (eql(XCAR(t), x)) return t; tc.step(XCDR(t)); }
+    tc.end(t); return Qnil;
   });
   DEFUN("assoc", (Value k, Value l, Opt<Value> testfn) -> Value {
-    for (Value t = l; consp(t); t = XCDR(t)) {
+    TailCheck tc(l); Value t = l;
+    for (; consp(t); t = XCDR(t)) {
       Value e = XCAR(t);
-      if (!consp(e)) continue;
-      bool hit = testfn ? !nilp(funcall_lisp(*testfn, {XCAR(e), k})) : (XCAR(e) == k || equal(XCAR(e), k));
-      if (hit) return e;
+      if (consp(e)) {
+        bool hit = testfn && !nilp(*testfn) ? !nilp(funcall_lisp(*testfn, {XCAR(e), k})) : (XCAR(e) == k || equal(XCAR(e), k));
+        if (hit) return e;
+      }
+      tc.step(XCDR(t));
     }
-    return Qnil;
+    tc.end(t); return Qnil;
   });
   DEFUN("assoc-string", (Value k, Value l, Opt<Value> fold) -> Value {
     if (symbolp(k)) k = xsymbol(k)->name;
@@ -405,34 +474,46 @@ EL_INIT(init_lists) {
     return Qnil;
   });
   DEFUN("rassq", (Value k, Value l) -> Value {
-    for (Value t = l; consp(t); t = XCDR(t))
+    TailCheck tc(l); Value t = l;
+    for (; consp(t); t = XCDR(t)) {
       if (consp(XCAR(t)) && XCDR(XCAR(t)) == k) return XCAR(t);
-    return Qnil;
+      tc.step(XCDR(t));
+    }
+    tc.end(t); return Qnil;
   });
   DEFUN("rassoc", (Value k, Value l) -> Value {
-    for (Value t = l; consp(t); t = XCDR(t))
+    TailCheck tc(l); Value t = l;
+    for (; consp(t); t = XCDR(t)) {
       if (consp(XCAR(t)) && equal(XCDR(XCAR(t)), k)) return XCAR(t);
-    return Qnil;
+      tc.step(XCDR(t));
+    }
+    tc.end(t); return Qnil;
   });
   DEFUN("delq", (Value x, Value l) -> Value {
     Value head = l, prev = Qnil;
-    for (Value t = l; consp(t); t = XCDR(t)) {
+    TailCheck tc(l); Value t = l;
+    for (; consp(t); t = XCDR(t)) {
       if (XCAR(t) == x) {
         if (nilp(prev)) head = XCDR(t);
         else xcons(prev)->cdr = XCDR(t);
       } else prev = t;
+      tc.step(XCDR(t));
     }
+    tc.end(t);
     return head;
   });
   DEFUN("delete", (Value x, Value s) -> Value {
     if (listp(s)) {
       Value head = s, prev = Qnil;
-      for (Value t = s; consp(t); t = XCDR(t)) {
+      TailCheck tc(s); Value t = s;
+      for (; consp(t); t = XCDR(t)) {
         if (equal(XCAR(t), x)) {
           if (nilp(prev)) head = XCDR(t);
           else xcons(prev)->cdr = XCDR(t);
         } else prev = t;
+        tc.step(XCDR(t));
       }
+      tc.end(t);
       return head;
     }
     GcVec keep;
@@ -457,19 +538,28 @@ EL_INIT(init_lists) {
     return r;
   });
   DEFUN("take", (Value n, Value l) -> Value {
-    int64_t k = fixnump(n) ? xfixnum(n) : (integerp(n) ? MOST_POSITIVE_FIXNUM : (wrong_type(Qintegerp, n), 0));
-    GcVec xs;
-    for (Value t = l; consp(t) && int64_t(xs.size()) < k; t = XCDR(t)) xs.push_back(XCAR(t));
-    Value r = Qnil;
-    for (size_t i = xs.size(); i-- > 0;) r = cons(xs[i], r);
-    return r;
+    int64_t k = take_count(n);
+    if (k <= 0) return Qnil;
+    if (!listp(l)) wrong_type(Qlistp, l);
+    if (nilp(l)) return Qnil;
+    Value ret = cons(XCAR(l), Qnil), prev = ret;
+    GcRoot keep(ret);
+    --k; l = XCDR(l);
+    while (k > 0 && consp(l)) {
+      Value p = cons(XCAR(l), Qnil);
+      xcons(prev)->cdr = p; prev = p; --k; l = XCDR(l);
+    }
+    if (k > 0 && !nilp(l)) wrong_type(Qlistp, l);
+    return ret;
   });
   DEFUN("ntake", (Value n, Value l) -> Value {
-    int64_t k = as<Fixnum>(n).get();
+    int64_t k = take_count(n);
     if (k <= 0) return Qnil;
+    if (!listp(l)) wrong_type(Qlistp, l);
     Value t = l;
-    for (int64_t i = 1; i < k && consp(t); ++i) t = XCDR(t);
+    for (--k; k > 0 && consp(t); --k) t = XCDR(t);
     if (consp(t)) xcons(t)->cdr = Qnil;
+    else if (!nilp(t)) wrong_type(Qlistp, l);
     return l;
   });
   DEFUN("mapcar", (Value fn, Value seq) -> Value { return mapcar(fn, seq, true); });
@@ -555,10 +645,14 @@ EL_INIT(init_lists) {
     return plist_put(pl, prop, val, pred.value_or(Qnil));
   });
   DEFUN("plist-member", (Value pl, Value prop, Opt<Value> pred) -> Value {
-    for (Value l = pl; consp(l); l = cdr(XCDR(l))) {
+    TailCheck tc(pl); Value l = pl;
+    for (; consp(l); l = XCDR(XCDR(l))) {
       bool hit = pred ? !nilp(funcall_lisp(*pred, {XCAR(l), prop})) : XCAR(l) == prop;
       if (hit) return l;
+      if (!consp(XCDR(l))) { l = XCDR(l); break; }
+      tc.step(XCDR(XCDR(l)));
     }
+    if (!nilp(l)) wrong_type(Qplistp, pl);
     return Qnil;
   });
   DEFUN("lax-plist-get", (Value pl, Value prop) -> Value { return plist_get(pl, prop, Qequal); });
