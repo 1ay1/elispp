@@ -218,167 +218,236 @@ Value Reader::read_vector_items(char close) {
   return v;
 }
 
-static int64_t apply_ctrl(int64_t c) {
-  int64_t base = c & ~CHAR_MODIFIER_MASK, mods = c & CHAR_MODIFIER_MASK;
-  if (base == '?') return 0177 | mods;
-  if (base >= 0x80) return c | CHAR_CTL;
-  if ((c & 0137) >= 0101 && (c & 0137) <= 0132) return c & (037 | ~int64_t(0177));
-  if ((c & 0177) >= 0100 && (c & 0177) <= 0137) return c & (037 | ~int64_t(0177));
-  return c | CHAR_CTL;
+static int64_t character_name_to_code(std::string_view name) {
+  Value code;
+  bool ok_len = true;
+  if (name.size() >= 2 && name[0] == 'U' && name[1] == '+') {
+    // Emacs passes "+XXXX" to string_to_number so "U+-0" etc. are rejected.
+    std::string_view h = name.substr(2);
+    int64_t v = 0;
+    bool big = false;
+    for (char ch : h) {
+      int d = digit_value((unsigned char)ch, 16);
+      if (d < 0) { ok_len = false; break; }
+      v = v * 16 + d;
+      if (v > MAX_UNICODE_CHAR) big = true, v = MAX_UNICODE_CHAR + 1;
+    }
+    if (h.empty()) ok_len = false;
+    code = big ? Qnil : make_fixnum(v);
+    if (big) ok_len = true, code = make_fixnum(MAX_UNICODE_CHAR + 1);
+  } else {
+    code = funcall_lisp(Q<"char-from-name">, {make_string(name, false), Qt});
+  }
+  if (!fixnump(code) || xfixnum(code) < 0 || xfixnum(code) > MAX_UNICODE_CHAR || !ok_len ||
+      (xfixnum(code) >= 0xD800 && xfixnum(code) <= 0xDFFF)) {
+    std::string msg = "\\N{";
+    msg += name;
+    msg += '}';
+    xsignal1(Qinvalid_read_syntax, make_string_auto(msg));
+  }
+  return xfixnum(code);
 }
 
-int64_t Reader::read_escape(bool in_string, bool* force_mb, bool* force_sb, bool* ignore) {
-  *ignore = false;
-  int64_t c = get_char();
-  if (c < 0) eof();
-  auto modifier = [&](int64_t bit) -> int64_t {
-    if (get() != '-') invalid("Invalid escape character syntax");
-    int64_t ch = get_char();
-    if (ch < 0) eof();
-    if (ch == '\\') {
-      bool ig;
-      ch = read_escape(in_string, force_mb, force_sb, &ig);
-    }
-    return ch | bit;
-  };
-  switch (c) {
-    case 'a': return 7;
-    case 'b': return 8;
-    case 'd': return 127;
-    case 'e': return 27;
-    case 'f': return 12;
-    case 'n': return 10;
-    case 'r': return 13;
-    case 't': return 9;
-    case 'v': return 11;
-    case '\n':
-      if (in_string) { *ignore = true; return 0; }
-      return '\n';
-    case ' ':
-      if (in_string) { *ignore = true; return 0; }
-      return ' ';
-    case 's':
-      if (peek() == '-') return modifier(CHAR_SUPER);
-      return ' ';
-    case 'M': return modifier(CHAR_META);
-    case 'S': return modifier(CHAR_SHIFT);
-    case 'H': return modifier(CHAR_HYPER);
-    case 'A': return modifier(CHAR_ALT);
-    case 'C':
-      if (get() != '-') invalid("Invalid escape character syntax");
-      [[fallthrough]];
-    case '^': {
-      int64_t ch = get_char();
-      if (ch < 0) eof();
-      if (ch == '\\') {
-        bool ig;
-        ch = read_escape(in_string, force_mb, force_sb, &ig);
+// Mirrors Emacs read_char_escape: C is the char after the backslash.
+// Returns the character with modifier bits. Iterative so long chains
+// of \M-\M-... don't recurse.
+int64_t Reader::read_escape(int64_t c) {
+  int64_t modifiers = 0, ncontrol = 0, chr;
+  for (;;) {
+    switch (c) {
+      case -1: eof();
+      case 'a': chr = 7; break;
+      case 'b': chr = 8; break;
+      case 'd': chr = 127; break;
+      case 'e': chr = 27; break;
+      case 'f': chr = 12; break;
+      case 'n': chr = 10; break;
+      case 'r': chr = 13; break;
+      case 't': chr = 9; break;
+      case 'v': chr = 11; break;
+      case '\n': error("Invalid escape char syntax: \\<newline>");
+      case 'M': case 'S': case 'H': case 'A': case 's': {
+        int64_t mod = c == 'M' ? CHAR_META : c == 'S' ? CHAR_SHIFT : c == 'H' ? CHAR_HYPER
+                    : c == 'A' ? CHAR_ALT : CHAR_SUPER;
+        if (peek() != '-') {
+          if (c == 's') { chr = ' '; break; }
+          if (peek() >= 0) get_char();
+          error("Invalid escape char syntax: \\%c not followed by -", int(c));
+        }
+        ++pos_;
+        modifiers |= mod;
+        int64_t c1 = get_char();
+        if (c1 == '\\') { c = get_char(); continue; }
+        chr = c1;
+        break;
       }
-      return apply_ctrl(ch);
-    }
-    case 'x': {
-      int64_t v = 0;
-      int count = 0;
-      while (digit_value(peek(), 16) >= 0) { v = v * 16 + digit_value(get(), 16); ++count; if (v > MAX_CHAR) invalid("Hex character out of range"); }
-      if (count == 0 && in_string) invalid("Invalid escape character syntax");
-      if (in_string && v >= 0x80 && v < 0x100 && count <= 2) *force_sb = true;
-      else if (v >= 0x80) *force_mb = true;
-      return v;
-    }
-    case 'u':
-    case 'U': {
-      int need = c == 'u' ? 4 : 8;
-      int64_t v = 0;
-      for (int k = 0; k < need; ++k) {
-        int d = digit_value(get(), 16);
-        if (d < 0) invalid("Non-hex character used for Unicode escape");
-        v = v * 16 + d;
+      case 'C':
+        if (get_char() != '-') error("Invalid escape char syntax: \\%c not followed by -", int(c));
+        [[fallthrough]];
+      case '^': {
+        ++ncontrol;
+        int64_t c1 = get_char();
+        if (c1 == '\\') { c = get_char(); continue; }
+        chr = c1;
+        break;
       }
-      if (v > 0x10FFFF) invalid("Non-Unicode character");
-      *force_mb = true;
-      return v;
+      case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': {
+        int64_t i = c - '0';
+        for (int k = 0; k < 2 && peek() >= '0' && peek() <= '7'; ++k) i = (i << 3) + (get() - '0');
+        if (i >= 0x80 && i < 0x100) i = byte8_to_char(int(i));
+        chr = i;
+        break;
+      }
+      case 'x': {
+        uint64_t i = 0;
+        int count = 0;
+        for (;;) {
+          int d = digit_value(peek(), 16);
+          if (d < 0) break;
+          ++pos_;
+          i = (i << 4) + uint64_t(d);
+          if (i > uint64_t(CHAR_META | (CHAR_META - 1))) error("Hex character out of range: \\x%x...", unsigned(i));
+          count += count < 3;
+        }
+        if (count == 0) error("Invalid escape char syntax: \\x not followed by hex digit");
+        if (count < 3 && i >= 0x80) i = uint64_t(byte8_to_char(int(i)));
+        modifiers |= int64_t(i) & CHAR_MODIFIER_MASK;
+        chr = int64_t(i) & ~CHAR_MODIFIER_MASK;
+        break;
+      }
+      case 'U': case 'u': {
+        int n = c == 'u' ? 4 : 8;
+        unsigned i = 0;
+        for (int k = 0; k < n; ++k) {
+          int64_t ch = get_char();
+          if (ch < 0) error("Malformed Unicode escape: \\%c%x", n == 4 ? 'u' : 'U', i);
+          int d = digit_value(int(ch), 16);
+          if (d < 0 || ch > 'z') error("Non-hex character used for Unicode escape: %c (%d)", int(ch), int(ch));
+          i = (i << 4) + unsigned(d);
+        }
+        if (i > 0x10FFFF) error("Non-Unicode character: 0x%x", i);
+        chr = i;
+        break;
+      }
+      case 'N': {
+        if (get_char() != '{') invalid("Expected opening brace after \\N");
+        std::string name;
+        bool ws = false;
+        for (;;) {
+          int64_t ch = get_char();
+          if (ch < 0) eof();
+          if (ch == '}') break;
+          if (ch >= 0x80) {
+            char buf[64];
+            snprintf(buf, sizeof buf, "Invalid character U+%04X in character name", unsigned(ch));
+            invalid(buf);
+          }
+          if (ch == ' ' || (ch >= 9 && ch <= 13)) {
+            if (ws) continue;
+            ch = ' ';
+            ws = true;
+          } else ws = false;
+          name.push_back(char(ch));
+          if (name.size() >= 201) invalid("Character name too long");
+        }
+        if (name.empty()) invalid("Empty character name");
+        chr = character_name_to_code(name);
+        break;
+      }
+      default: chr = c; break;
     }
-    case 'N': {
-      if (get() != '{') invalid("Expected opening brace after \\N");
-      std::string name;
-      int ch;
-      while ((ch = get()) != '}' && ch >= 0) name.push_back(char(ch));
-      *force_mb = true;
-      if (name.starts_with("U+")) return int64_t(std::strtoll(name.c_str() + 2, nullptr, 16));
-      extern int64_t lookup_char_name(std::string_view);
-      int64_t r = lookup_char_name(name);
-      if (r < 0) invalid("\\N{" + name + "}");
-      return r;
-    }
-    case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': {
-      int64_t v = c - '0';
-      for (int k = 0; k < 2 && peek() >= '0' && peek() <= '7'; ++k) v = v * 8 + (get() - '0');
-      if (in_string && v >= 0x80 && v < 0x100) *force_sb = true;
-      return v;
-    }
-    default: return c;
+    break;
   }
+  if (chr < 0) eof();
+  while (ncontrol > 0) {
+    if ((chr >= '@' && chr <= '_') || (chr >= 'a' && chr <= 'z')) chr &= 0x1f;
+    else if (chr == '?') chr = 127;
+    else modifiers |= CHAR_CTL;
+    --ncontrol;
+  }
+  return chr | modifiers;
 }
 
 Value Reader::read_char_literal() {
-  int64_t c = get_char();
-  if (c < 0) eof();
-  if (c == '\\') {
-    bool mb, sb, ig;
-    c = read_escape(false, &mb, &sb, &ig);
+  int64_t ch = get_char();
+  if (ch < 0) eof();
+  if (ch == ' ' || ch == '\t') return make_fixnum(ch);
+  if (ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '"' || ch == ';') {
+    Value sym = Q<"lread--unescaped-character-literals">;
+    Value l = find_symbol_value(sym);
+    if (l == Qunbound) l = Qnil;
+    if (!listp(l)) wrong_type(Qlistp, l);
+    Value co = make_fixnum(ch);
+    bool found = false;
+    for (Value t = l; consp(t); t = XCDR(t)) if (XCAR(t) == co) { found = true; break; }
+    if (!found) set_default(sym, cons(co, l));
   }
-  return make_fixnum(c);
+  if (ch == '\\') ch = read_escape(get_char());
+  int64_t mods = ch & CHAR_MODIFIER_MASK;
+  ch &= ~CHAR_MODIFIER_MASK;
+  if (char_byte8_p(ch)) ch = char_to_byte8(ch);
+  ch |= mods;
+  int nch = peek();
+  if (nch <= 32 || nch == '"' || nch == '\'' || nch == ';' || nch == '(' || nch == ')' || nch == '[' ||
+      nch == ']' || nch == '#' || nch == '?' || nch == '`' || nch == ',' || nch == '.')
+    return make_fixnum(ch);
+  invalid("?");
 }
 
 Value Reader::read_string() {
   std::string out;
   bool force_mb = false, force_sb = false;
-  bool any_nonascii = false;
-  // Collect as a sequence of (char, is_raw_byte) then encode.
-  std::vector<int64_t> chars;
-  std::vector<uint8_t> raw;
+  int64_t nchars = 0;
   for (;;) {
-    int64_t c = get_char();
-    if (c < 0) eof();
-    if (c == '"') break;
-    if (c == '\\') {
-      bool ig;
-      bool mb = false, sb = false;
-      c = read_escape(true, &mb, &sb, &ig);
-      if (ig) continue;
-      if (c & CHAR_MODIFIER_MASK) {
-        if ((c & CHAR_MODIFIER_MASK) == CHAR_META && (c & ~CHAR_MODIFIER_MASK) < 0x80) {
-          c = (c & ~CHAR_MODIFIER_MASK) | 0x80;
-          sb = true;
-        } else if ((c & CHAR_MODIFIER_MASK) == CHAR_CTL && (c & ~CHAR_MODIFIER_MASK) < 0x80) {
-          c &= 037;
-        } else if ((c & CHAR_MODIFIER_MASK) == CHAR_SHIFT) {
-          c &= ~CHAR_SHIFT;
-        } else invalid("Invalid modifier in string");
+    int64_t ch = get_char();
+    if (ch < 0) eof();
+    if (ch == '"') break;
+    if (ch >= 0x80 && !multibyte_) ch = byte8_to_char(int(ch));
+    if (ch == '\\') {
+      ch = get_char();
+      if (ch == 's') ch = ' ';
+      else if (ch == ' ' || ch == '\n') continue;
+      else ch = read_escape(ch);
+      int64_t modifiers = ch & CHAR_MODIFIER_MASK;
+      ch &= ~CHAR_MODIFIER_MASK;
+      if (char_byte8_p(ch)) force_sb = true;
+      else if (ch >= 0x80) force_mb = true;
+      else {
+        if (modifiers == CHAR_CTL && ch == ' ') { ch = 0; modifiers = 0; }
+        if (modifiers & CHAR_SHIFT) {
+          if (ch >= 'A' && ch <= 'Z') modifiers &= ~CHAR_SHIFT;
+          else if (ch >= 'a' && ch <= 'z') { ch -= 'a' - 'A'; modifiers &= ~CHAR_SHIFT; }
+        }
+        if (modifiers & CHAR_META) {
+          modifiers &= ~CHAR_META;
+          ch = byte8_to_char(int(ch | 0x80));
+          force_sb = true;
+        }
       }
-      force_mb |= mb;
-      force_sb |= sb;
-      chars.push_back(c);
-      raw.push_back(sb ? 1 : 0);
-      if (c >= 0x80 && !sb) any_nonascii = true;
-      continue;
+      if (modifiers) invalid("Invalid modifier in string");
+      append_char(out, ch);
+    } else {
+      append_char(out, ch);
+      if (char_byte8_p(ch)) force_sb = true;
+      else if (ch >= 0x80) force_mb = true;
     }
-    if (c >= 0x80) { any_nonascii = true; force_mb = true; }
-    chars.push_back(c);
-    raw.push_back(0);
+    ++nchars;
   }
-  (void)any_nonascii;
-  if (!force_mb) {
-    out.reserve(chars.size());
-    for (int64_t c : chars) out.push_back(char(c));
-    return make_string(out, false);
+  if (!force_mb && force_sb) {
+    // Raw 8-bit bytes only: convert to unibyte.
+    std::string u;
+    u.reserve(size_t(nchars));
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(out.data());
+    size_t i = 0;
+    while (i < out.size()) {
+      int len;
+      int64_t c = string_char(p + i, &len);
+      u.push_back(char(char_byte8_p(c) ? char_to_byte8(c) : c));
+      i += size_t(len);
+    }
+    return make_string(u, false);
   }
-  for (size_t i = 0; i < chars.size(); ++i) {
-    int64_t c = chars[i];
-    if (raw[i] && c >= 0x80 && c < 0x100) append_char(out, byte8_to_char(int(c)));
-    else append_char(out, c);
-  }
-  return make_string(out, true);
+  return make_string(out, force_mb || int64_t(out.size()) != nchars);
 }
 
 Value Reader::read_atom(int first) {

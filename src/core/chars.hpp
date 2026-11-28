@@ -52,7 +52,7 @@ inline int64_t string_char(const uint8_t* p, int* len) {
   if (c < 0x80) { *len = 1; return c; }
   if ((c & 0xE0) == 0xC0) {
     *len = 2;
-    if (c < 0xC2) return byte8_to_char(((c & 1) << 6) | (p[1] & 0x3F));
+    if (c < 0xC2) return byte8_to_char(0x80 | ((c & 1) << 6) | (p[1] & 0x3F));
     return ((c & 0x1F) << 6) | (p[1] & 0x3F);
   }
   if ((c & 0xF0) == 0xE0) { *len = 3; return ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); }

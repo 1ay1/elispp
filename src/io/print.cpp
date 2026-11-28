@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include "core/bignum.hpp"
 #include "compiler/compiler.hpp"
+#include "editor/buffer.hpp"
 #include "io/print.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
@@ -71,6 +72,7 @@ struct Printer {
   bool circle = false;
   Value plength, plevel;
   bool escape_newlines, gensym, quoted;
+  bool escape_byte8 = false;   // print_string_1 with escape_nonascii: raw bytes as \ooo
 
   void str(std::string_view s) { out.append(s); }
 
@@ -142,19 +144,34 @@ struct Printer {
   void string(Value v) {
     String* s = xstring(v);
     if (!escape) {
-      if (s->multibyte()) {
-        // Raw bytes print as themselves.
+      // The output buffer is Emacs-internal multibyte text: raw bytes stay
+      // in their two-byte internal form (C0/C1 xx), unibyte bytes >= 0x80
+      // become raw-byte chars, exactly as print_string converts them.
+      if (escape_byte8) {
+        // string_escape_byte8: each raw byte becomes the 4 chars "\ooo".
+        char buf[8];
         const uint8_t* p = s->data;
-        for (int64_t b = 0; b < s->size_byte;) {
-          int len;
-          int64_t c = string_char(p + b, &len);
-          if (char_byte8_p(c)) out.push_back(char(char_to_byte8(c)));
-          else out.append(reinterpret_cast<const char*>(p + b), size_t(len));
-          b += len;
+        if (s->multibyte()) {
+          for (int64_t b = 0; b < s->size_byte;) {
+            int len;
+            int64_t c = string_char(p + b, &len);
+            if (char_byte8_p(c)) { snprintf(buf, sizeof buf, "\\%03o", char_to_byte8(c)); str(buf); }
+            else out.append(reinterpret_cast<const char*>(p + b), size_t(len));
+            b += len;
+          }
+        } else {
+          for (int64_t b = 0; b < s->size; ++b) {
+            if (p[b] < 0x80) out.push_back(char(p[b]));
+            else { snprintf(buf, sizeof buf, "\\%03o", p[b]); str(buf); }
+          }
         }
-      } else {
-        out.append(s->sv());
-      }
+      } else if (s->multibyte()) out.append(s->sv());
+      else
+        for (int64_t b = 0; b < s->size; ++b) {
+          uint8_t c = s->data[b];
+          if (c < 0x80) out.push_back(char(c));
+          else append_char(out, byte8_to_char(c));
+        }
       return;
     }
     bool props = !nilp(s->plist);
@@ -176,6 +193,11 @@ struct Printer {
         snprintf(buf, sizeof buf, "\\%o", char_to_byte8(c));
         str(buf);
       } else if (s->multibyte()) out.append(reinterpret_cast<const char*>(p + b - len), size_t(len));
+      else if (c >= 0x80 && escape_byte8) {
+        char buf[8];
+        snprintf(buf, sizeof buf, "\\%o", int(c));
+        str(buf);
+      } else if (c >= 0x80) append_char(out, byte8_to_char(int(c)));
       else out.push_back(char(c));
     }
     out.push_back('"');
@@ -364,8 +386,14 @@ struct Printer {
 
 }  // namespace
 
+// print_prepare binds print-escape-nonascii when printing into a multibyte
+// buffer (which is also where prin1-to-string prints).
+static bool print_into_multibyte_buffer = false;
+
 void print_object(std::string& out, Value obj, bool escape) {
   Printer p{out, escape};
+  Value ena = find_symbol_value(Q<"print-escape-nonascii">);
+  p.escape_byte8 = print_into_multibyte_buffer || (!nilp(ena) && !(ena == Qunbound));
   p.plength = find_symbol_value(Qprint_length);
   p.plevel = find_symbol_value(Qprint_level);
   Value en = find_symbol_value(Qprint_escape_newlines);
@@ -380,11 +408,42 @@ void print_object(std::string& out, Value obj, bool escape) {
   p.print(obj);
 }
 
+// The printer emits Emacs-internal multibyte text, where raw bytes use the
+// two-byte C0/C1 forms. Keep those (bytes_to_multibyte would re-escape them)
+// and turn any other stray byte into a raw-byte char.
+static std::string printed_text(const std::string& in, bool* any_nonascii) {
+  bool na = false;
+  for (unsigned char c : in)
+    if (c >= 0x80) { na = true; break; }
+  *any_nonascii = na;
+  if (!na) return in;
+  std::string out;
+  out.reserve(in.size());
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(in.data());
+  size_t n = in.size();
+  for (size_t i = 0; i < n;) {
+    uint8_t c = p[i];
+    if (c < 0x80) { out.push_back(char(c)); ++i; continue; }
+    int len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : c == 0xF8 ? 5 : 0;
+    bool ok = len > 0 && i + size_t(len) <= n;
+    for (int k = 1; ok && k < len; ++k) ok = (p[i + k] & 0xC0) == 0x80;
+    if (ok) { out.append(in, i, size_t(len)); i += size_t(len); }
+    else { append_char(out, byte8_to_char(c)); ++i; }
+  }
+  return out;
+}
+
 Value prin1_to_string(Value obj, bool noescape) {
   std::string s;
-  print_object(s, obj, !noescape);
+  {
+    // Fprin1_to_string prints into a multibyte scratch buffer.
+    bool saved = print_into_multibyte_buffer;
+    print_into_multibyte_buffer = true;
+    try { print_object(s, obj, !noescape); } catch (...) { print_into_multibyte_buffer = saved; throw; }
+    print_into_multibyte_buffer = saved;
+  }
   bool na;
-  std::string m = bytes_to_multibyte(s, &na);
+  std::string m = printed_text(s, &na);
   return make_string(m, na);
 }
 
@@ -400,16 +459,15 @@ static void flush_stdout() {
 void write_output(Value pcf, std::string_view text, bool multibyte) {
   if (nilp(pcf) || pcf == Qunbound) pcf = find_symbol_value(Qstandard_output);
   if (nilp(pcf) || pcf == Qt || pcf == Qunbound) {
-    // Raw bytes in multibyte text go out as bytes.
-    if (multibyte) {
-      for (size_t i = 0; i < text.size();) {
-        int len;
-        int64_t c = string_char(reinterpret_cast<const uint8_t*>(text.data()) + i, &len);
-        if (char_byte8_p(c)) stdout_buf.push_back(char(char_to_byte8(c)));
-        else stdout_buf.append(text.substr(i, size_t(len)));
-        i += size_t(len);
+    // Batch Emacs writes text in its internal encoding: raw-byte chars go
+    // out as their two-byte internal form (printchar_to_stream).
+    if (multibyte) stdout_buf.append(text);
+    else
+      for (char ch : text) {
+        uint8_t c = uint8_t(ch);
+        if (c < 0x80) stdout_buf.push_back(ch);
+        else append_char(stdout_buf, byte8_to_char(c));
       }
-    } else stdout_buf.append(text);
     if (stdout_buf.size() > 8192 || text.find('\n') != std::string_view::npos) flush_stdout();
     return;
   }
@@ -432,10 +490,21 @@ void flush_output() { flush_stdout(); }
 static Value print_to(Value obj, Value pcf, bool escape, bool newline_before, bool newline_after) {
   std::string s;
   if (newline_before) s.push_back('\n');
-  print_object(s, obj, escape);
+  if (nilp(pcf) || pcf == Qunbound) pcf = find_symbol_value(Qstandard_output);
+  // print_prepare: printing into a multibyte buffer escapes raw bytes.
+  bool to_buffer = false;
+  if (pvecp(pcf, PVec::Buffer)) to_buffer = native_of<BufferObj>(pcf)->multibyte;
+  else if (pvecp(pcf, PVec::Marker)) {
+    BufferObj* b = native_of<MarkerObj>(pcf)->buf;
+    to_buffer = b && b->multibyte;
+  }
+  bool saved = print_into_multibyte_buffer;
+  print_into_multibyte_buffer = to_buffer;
+  try { print_object(s, obj, escape); } catch (...) { print_into_multibyte_buffer = saved; throw; }
+  print_into_multibyte_buffer = saved;
   if (newline_after) s.push_back('\n');
   bool na;
-  std::string m = bytes_to_multibyte(s, &na);
+  std::string m = printed_text(s, &na);
   write_output(pcf, m, na);
   return obj;
 }
@@ -518,7 +587,7 @@ Value error_message_string(Value err) {
     print_object(out, XCAR(tail), !princ);
   }
   bool na;
-  std::string m = bytes_to_multibyte(out, &na);
+  std::string m = printed_text(out, &na);
   return make_string(m, na);
 }
 
