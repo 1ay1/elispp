@@ -1,6 +1,7 @@
 // io/reader.cpp — the Lisp reader.
 #include <cmath>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 #include "compiler/compiler.hpp"
 #include "core/bignum.hpp"
@@ -515,28 +516,38 @@ Value Reader::read_radix(int base) {
 }
 
 Value Reader::substitute(Value tree, Value ph, Value obj, int depth) {
+  // lread.c substitute_object_recurse: replace PH by OBJ everywhere in TREE,
+  // visiting each cons/vector once (TREE may already be circular).
   if (tree == ph) return obj;
-  if (depth > 100000) return tree;
-  if (consp(tree)) {
-    // Iterate along the spine to avoid deep recursion on long lists.
-    for (Value l = tree; consp(l); l = XCDR(l)) {
-      xcons(l)->car = substitute(XCAR(l), ph, obj, depth + 1);
-      if (XCDR(l) == ph) { xcons(l)->cdr = obj; break; }
-      if (!consp(XCDR(l))) { xcons(l)->cdr = substitute(XCDR(l), ph, obj, depth + 1); break; }
+  std::unordered_set<uint64_t> seen;
+  std::vector<Value> work{tree};
+  auto visit = [&](Value& slot) {
+    if (slot == ph) { slot = obj; return; }
+    if ((consp(slot) || veclikep(slot) || (stringp(slot) && !nilp(xstring(slot)->plist))) &&
+        seen.insert(slot.bits).second)
+      work.push_back(slot);
+  };
+  seen.insert(tree.bits);
+  while (!work.empty()) {
+    Value t = work.back();
+    work.pop_back();
+    if (consp(t)) {
+      visit(xcons(t)->car);
+      visit(xcons(t)->cdr);
+    } else if (veclikep(t)) {
+      VecLike* v = xvec(t);
+      if (v->type == PVec::Normal || v->type == PVec::Record || v->type == PVec::Closure) {
+        Value* it = v->type == PVec::Closure ? static_cast<Closure*>(v)->slots() : static_cast<Vector*>(v)->items();
+        for (uint64_t i = 0; i < v->size; ++i) visit(it[i]);
+      } else if (v->type == PVec::HashTable) {
+        extern void hash_table_substitute(Value h, Value ph, Value obj);
+        hash_table_substitute(t, ph, obj);
+      }
+    } else if (stringp(t)) {
+      visit(xstring(t)->plist);
     }
-    return tree;
   }
-  if (veclikep(tree)) {
-    VecLike* v = xvec(tree);
-    if (v->type == PVec::Normal || v->type == PVec::Record || v->type == PVec::Closure) {
-      Value* it = v->type == PVec::Closure ? static_cast<Closure*>(v)->slots() : static_cast<Vector*>(v)->items();
-      for (uint64_t i = 0; i < v->size; ++i) it[i] = substitute(it[i], ph, obj, depth + 1);
-    }
-    return tree;
-  }
-  if (stringp(tree) && !nilp(xstring(tree)->plist)) {
-    xstring(tree)->plist = substitute(xstring(tree)->plist, ph, obj, depth + 1);
-  }
+  (void)depth;
   return tree;
 }
 
@@ -647,6 +658,8 @@ Value Reader::read_hash() {
           labels_->push_back({n, ph, Qnil, false});
           size_t idx = labels_->size() - 1;
           Value obj = read0();
+          // lread.c: "#1=#1#" is invalid (the object would be itself).
+          if (obj == ph) invalid("nonsensical self-reference");
           if (consp(obj)) {
             xcons(ph)->car = XCAR(obj);
             xcons(ph)->cdr = XCDR(obj);

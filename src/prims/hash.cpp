@@ -194,6 +194,23 @@ Value make_hash_table_from_read(Value plist) {
   return h;
 }
 
+// Reader #N= support: replace placeholder PH by OBJ in keys and values (the
+// keys' hashes may change, so rebuild the index).
+void hash_table_substitute(Value hv, Value ph, Value obj) {
+  HashTable* h = native_of<HashTable>(hv);
+  bool changed = false;
+  for (size_t i = 0; i < h->keys.size(); ++i) {
+    if (h->keys[i] == Qunbound) continue;
+    if (h->keys[i] == ph) { h->keys[i] = obj; changed = true; }
+    if (h->vals[i] == ph) h->vals[i] = obj;
+  }
+  if (changed) {
+    for (size_t i = 0; i < h->keys.size(); ++i)
+      if (!(h->keys[i] == Qunbound)) h->hashes[i] = h->hash(h->keys[i]);
+    h->rehash();
+  }
+}
+
 // Helpers for C++ subsystems (src/libs/json.cpp).
 Value make_equal_hash_table() { return new_hash_table({Qequal, Qnil, Qnil, 2}, Qnil); }
 void hash_table_put(Value h, Value k, Value v) { native_of<HashTable>(h)->put(k, v); }

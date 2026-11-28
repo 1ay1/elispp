@@ -216,20 +216,46 @@ uint64_t sxhash_equal(Value v, int depth) {
 
 // ---------------------------------------------------------------- list helpers
 Value nthcdr_value(Value n, Value list) {
+  bool big = false;
   if (!fixnump(n)) {
-    if (bignump(n)) {
-      if (mpz_sgn(xbignum(n)->z) < 0) return list;
-      // Huge N: walk until end (circular lists would loop forever; Emacs handles via cycle).
-      while (consp(list)) list = XCDR(list);
-      if (!nilp(list)) wrong_type(Qlistp, list);
-      return Qnil;
-    }
-    wrong_type(Qintegerp, n);
+    if (!bignump(n)) wrong_type(Qintegerp, n);
+    if (mpz_sgn(xbignum(n)->z) < 0) return list;
+    big = true;
   }
-  int64_t k = xfixnum(n);
-  for (; k > 0 && consp(list); --k) list = XCDR(list);
-  if (k > 0 && !nilp(list)) wrong_type(Qlistp, list);
-  return list;
+  int64_t k = big ? INT64_MAX : xfixnum(n);
+  if (k <= 1000) [[likely]] {
+    Value l = list;
+    for (; k > 0 && consp(l); --k) l = XCDR(l);
+    if (k > 0 && !nilp(l)) wrong_type(Qlistp, list);
+    return k > 0 ? Qnil : l;
+  }
+  // Long walks: Brent cycle detection; once in a cycle, reduce the
+  // remaining count modulo the cycle length (fns.c Fnthcdr).
+  Value tail = list, tortoise = list;
+  uint64_t power = 1, lam = 0;
+  int64_t steps = 0;
+  while (consp(tail)) {
+    tail = XCDR(tail);
+    ++steps;
+    if (!big && steps == k) return tail;
+    ++lam;
+    if (tail == tortoise) {
+      // Cycle of length LAM; TAIL is in it, STEPS cdrs from LIST.
+      if (big) {
+        // remaining = N - steps (mod lam)
+        uint64_t r = mpz_fdiv_ui(xbignum(n)->z, lam);
+        uint64_t s = uint64_t(steps) % lam;
+        uint64_t rem = (r + lam - s) % lam;
+        for (; rem > 0; --rem) tail = XCDR(tail);
+        return tail;
+      }
+      for (int64_t rem = (k - steps) % int64_t(lam); rem > 0; --rem) tail = XCDR(tail);
+      return tail;
+    }
+    if (lam == power) { tortoise = tail; power <<= 1; lam = 0; }
+  }
+  if (!nilp(tail)) wrong_type(Qlistp, list);
+  return Qnil;
 }
 Value nth_value(Value n, Value list) { return car(nthcdr_value(n, list)); }
 

@@ -223,7 +223,8 @@ EL_INIT(init_completion) {
                                  Opt<Value> hist, Opt<Value> dflt, Opt<Value> inherit) -> Value {
     extern Value read_stdin_line();
     funcall_lisp(Q<"princ">, {prompt});
-    fflush(stdout);
+    extern void flush_output();
+    flush_output();   // the printer buffers stdout itself
     Value line = read_stdin_line();
     if (nilp(line)) xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));
     if (read) return car(funcall_lisp(Q<"read-from-string">, {line}));
