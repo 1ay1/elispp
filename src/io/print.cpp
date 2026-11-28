@@ -61,355 +61,6 @@ std::string float_to_string(double d) {
   return s;
 }
 
-namespace {
-
-struct Printer {
-  std::string& out;
-  bool escape;
-  int depth = 0;
-  std::vector<Value> being;          // ancestors (cycle detection without print-circle)
-  std::unordered_map<uint64_t, int64_t> labels;  // print-circle: obj -> label (neg = not yet printed)
-  int64_t next_label = 1;
-  bool circle = false;
-  Value plength, plevel;
-  bool escape_newlines, gensym, quoted;
-  bool escape_byte8 = false;   // print_string_1 with escape_nonascii: raw bytes as \ooo
-
-  void str(std::string_view s) { out.append(s); }
-
-  bool circle_candidate(Value v) {
-    return consp(v) || (veclikep(v) && (xvec(v)->type == PVec::Normal || xvec(v)->type == PVec::Record ||
-                                        xvec(v)->type == PVec::Closure)) ||
-           (symbolp(v) && gensym && xsymbol(v)->interned == 0);
-  }
-
-  void preprocess(Value root) {
-    std::unordered_map<uint64_t, int> seen;
-    std::vector<Value> stack{root};
-    while (!stack.empty()) {
-      Value v = stack.back();
-      stack.pop_back();
-      if (!circle_candidate(v)) continue;
-      if (++seen[v.bits] > 1) { labels[v.bits] = 0; continue; }
-      if (consp(v)) { stack.push_back(XCDR(v)); stack.push_back(XCAR(v)); }
-      else if (veclikep(v) && !symbolp(v)) {
-        VecLike* x = xvec(v);
-        Value* it = x->type == PVec::Closure ? static_cast<Closure*>(x)->slots() : static_cast<Vector*>(x)->items();
-        for (uint64_t i = x->size; i-- > 0;) {
-          if (x->type == PVec::Closure && i == 2) { stack.push_back(closure_env(v)); continue; }
-          stack.push_back(it[i]);
-        }
-      }
-    }
-  }
-
-  // Returns true if fully handled (printed a reference).
-  bool circle_ref(Value v) {
-    if (!circle) return false;
-    auto it = labels.find(v.bits);
-    if (it == labels.end()) return false;
-    if (it->second > 0) { str("#" + std::to_string(it->second) + "#"); return true; }
-    it->second = next_label++;
-    str("#" + std::to_string(it->second) + "=");
-    return false;
-  }
-
-  void symbol(Value v) {
-    std::string_view name = symbol_name(v);
-    if (!escape) { str(name); return; }
-    if (gensym && xsymbol(v)->interned == 0) str("#:");
-    else if (name.empty()) { str("##"); return; }
-    bool confusing = false;
-    if (!name.empty()) {
-      char c0 = name[0];
-      if ((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.') {
-        Value n = parse_number(name, 10, false);
-        confusing = !nilp(n) || name == "." ;
-      }
-      if (c0 == '?') confusing = true;
-      if (c0 == '.' && (name.size() == 1 || !(std::isalpha((unsigned char)name[1]) || (unsigned char)name[1] >= 0x80)))
-        confusing = true;
-    }
-    if (confusing) out.push_back('\\');
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(name.data());
-    for (size_t i = 0; i < name.size();) {
-      uint8_t c = p[i];
-      if (c == '"' || c == '\\' || c == '\'' || c == ';' || c == '#' || c == '(' || c == ')' || c == ',' ||
-          c == '`' || c == '[' || c == ']' || c <= 32 || c == 127)
-        out.push_back('\\');
-      if (c == 0xC2 && i + 1 < name.size() && p[i + 1] == 0xA0) out.push_back('\\');
-      int len = c < 0x80 ? 1 : head_len(c);
-      out.append(name.substr(i, size_t(len)));
-      i += size_t(len);
-    }
-  }
-
-  void string(Value v) {
-    String* s = xstring(v);
-    if (!escape) {
-      // The output buffer is Emacs-internal multibyte text: raw bytes stay
-      // in their two-byte internal form (C0/C1 xx), unibyte bytes >= 0x80
-      // become raw-byte chars, exactly as print_string converts them.
-      if (escape_byte8) {
-        // string_escape_byte8: each raw byte becomes the 4 chars "\ooo".
-        char buf[8];
-        const uint8_t* p = s->data;
-        if (s->multibyte()) {
-          for (int64_t b = 0; b < s->size_byte;) {
-            int len;
-            int64_t c = string_char(p + b, &len);
-            if (char_byte8_p(c)) { snprintf(buf, sizeof buf, "\\%03o", char_to_byte8(c)); str(buf); }
-            else out.append(reinterpret_cast<const char*>(p + b), size_t(len));
-            b += len;
-          }
-        } else {
-          for (int64_t b = 0; b < s->size; ++b) {
-            if (p[b] < 0x80) out.push_back(char(p[b]));
-            else { snprintf(buf, sizeof buf, "\\%03o", p[b]); str(buf); }
-          }
-        }
-      } else if (s->multibyte()) out.append(s->sv());
-      else
-        for (int64_t b = 0; b < s->size; ++b) {
-          uint8_t c = s->data[b];
-          if (c < 0x80) out.push_back(char(c));
-          else append_char(out, byte8_to_char(c));
-        }
-      return;
-    }
-    bool props = !nilp(s->plist);
-    if (props) str("#(");
-    out.push_back('"');
-    const uint8_t* p = s->data;
-    int64_t nb = s->nbytes();
-    for (int64_t b = 0; b < nb;) {
-      int64_t c;
-      int len = 1;
-      if (s->multibyte()) c = string_char(p + b, &len);
-      else c = p[b];
-      b += len;
-      if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(char(c)); }
-      else if (escape_newlines && c == '\n') str("\\n");
-      else if (escape_newlines && c == '\f') str("\\f");
-      else if (char_byte8_p(c)) {
-        char buf[8];
-        snprintf(buf, sizeof buf, "\\%o", char_to_byte8(c));
-        str(buf);
-      } else if (s->multibyte()) out.append(reinterpret_cast<const char*>(p + b - len), size_t(len));
-      else if (c >= 0x80 && escape_byte8) {
-        char buf[8];
-        snprintf(buf, sizeof buf, "\\%o", int(c));
-        str(buf);
-      } else if (c >= 0x80) append_char(out, byte8_to_char(int(c)));
-      else out.push_back(char(c));
-    }
-    out.push_back('"');
-    if (props) {
-      for (Value l = s->plist; consp(l); l = XCDR(XCDR(XCDR(l)))) {
-        out.push_back(' ');
-        print(XCAR(l));
-        out.push_back(' ');
-        print(XCAR(XCDR(l)));
-        out.push_back(' ');
-        print(XCAR(XCDR(XCDR(l))));
-      }
-      out.push_back(')');
-    }
-  }
-
-  void items(const Value* it, uint64_t n, Value self) {
-    int64_t lim = fixnump(plength) ? xfixnum(plength) : -1;
-    for (uint64_t i = 0; i < n; ++i) {
-      if (i) out.push_back(' ');
-      if (lim >= 0 && int64_t(i) >= lim) { str("..."); break; }
-      if (closurep(self) && i == 2) print(closure_env(self));
-      else print(it[i]);
-    }
-  }
-
-  void list(Value v) {
-    // Reader shorthands.
-    if (quoted && consp(XCDR(v)) && nilp(XCDR(XCDR(v)))) {
-      Value h = XCAR(v);
-      const char* pre = h == Qquote ? "'" : h == Qfunction ? "#'" : h == Qbackquote ? "`"
-                      : h == Qcomma ? "," : h == Qcomma_at ? ",@" : nullptr;
-      if (pre) {
-        str(pre);
-        print(XCAR(XCDR(v)));
-        return;
-      }
-    }
-    out.push_back('(');
-    int64_t lim = fixnump(plength) ? xfixnum(plength) : -1;
-    // Brent-style tail cycle detection, matching Emacs's print.c exactly:
-    // the tortoise jumps to the current tail at doubling intervals.
-    Value tortoise = v;
-    int64_t tortoise_idx = 0, n = 2, m = 2, idx = 0;
-    Value l = v;
-    print(XCAR(l));
-    for (;;) {
-      Value next = XCDR(l);
-      if (!consp(next)) { l = next; break; }
-      if (circle && labels.count(next.bits)) {
-        str(" . ");
-        print(next);
-        l = Qnil;
-        break;
-      }
-      out.push_back(' ');
-      if (lim >= 0 && idx + 1 >= lim) { str("..."); l = Qnil; break; }
-      ++idx;
-      if (--n == 0) {
-        m <<= 1;
-        n = m;
-        tortoise = next;
-        tortoise_idx = idx;
-      } else if (next == tortoise) {
-        str(". #" + std::to_string(tortoise_idx));
-        l = Qnil;
-        break;
-      }
-      l = next;
-      print(XCAR(l));
-    }
-    if (!nilp(l)) {
-      str(" . ");
-      print(l);
-    }
-    out.push_back(')');
-  }
-
-  void vec(Value v) {
-    VecLike* x = xvec(v);
-    switch (x->type) {
-      case PVec::Normal:
-        out.push_back('[');
-        items(static_cast<Vector*>(x)->items(), x->size, v);
-        out.push_back(']');
-        return;
-      case PVec::Record:
-        str("#s(");
-        items(static_cast<Vector*>(x)->items(), x->size, v);
-        out.push_back(')');
-        return;
-      case PVec::Closure:
-        str("#[");
-        items(static_cast<Closure*>(x)->slots(), x->size, v);
-        out.push_back(']');
-        return;
-      case PVec::Subr:
-        str(static_cast<Subr*>(x)->max_args == UNEVALLED ? "#<subr " : "#<subr ");
-        str(static_cast<Subr*>(x)->name);
-        out.push_back('>');
-        return;
-      case PVec::Bignum: str(bignum_to_string(v, 10)); return;
-      case PVec::HashTable:
-        str(hash_table_print(v, escape, [](std::string& o, Value x, bool e) { print_object(o, x, e); }));
-        return;
-      case PVec::BoolVector: {
-        int64_t n = bool_vector_size(v);
-        str("#&" + std::to_string(n) + "\"");
-        for (int64_t i = 0; i < n; i += 8) {
-          int byte = 0;
-          for (int k = 0; k < 8 && i + k < n; ++k) if (bool_vector_ref(v, i + k)) byte |= 1 << k;
-          if (byte == '"' || byte == '\\') { out.push_back('\\'); out.push_back(char(byte)); }
-          else if (byte >= 0x80) {
-            char buf[8];
-            snprintf(buf, sizeof buf, "\\%o", byte);
-            str(buf);
-          } else out.push_back(char(byte));
-        }
-        out.push_back('"');
-        return;
-      }
-      case PVec::CharTable:
-        str("#^[");
-        {
-          Value h = char_table_header(v);
-          items(xvector(h)->items(), xvec(h)->size, h);
-        }
-        str(" ...]");
-        return;
-      case PVec::SubCharTable:
-        str("#^^[...]");
-        return;
-      case PVec::Buffer: str(buffer_print_name(v)); return;
-      case PVec::Marker: str(marker_print_desc(v)); return;
-      case PVec::Overlay: str(overlay_print_desc(v)); return;
-      case PVec::Frame: str(frame_print_desc(v)); return;
-      case PVec::Window: str(window_print_desc(v)); return;
-      case PVec::Process: str(process_print_desc(v)); return;
-      case PVec::Lib: str(native_of<LibObj>(v)->print_desc()); return;
-      case PVec::Obarray: str("#<obarray>"); return;
-      default: {
-        std::string d = window_config_print_desc(v);
-        str(d.empty() ? "#<compiled-code>" : d);
-        return;
-      }
-    }
-  }
-
-  void print(Value v) {
-    switch (v.bits & TAG_MASK) {
-      case T_SYMBOL: {
-        if (circle && gensym && xsymbol(v)->interned == 0 && circle_ref(v)) return;
-        symbol(v);
-        return;
-      }
-      case T_STRING: string(v); return;
-      case T_FLOAT: str(float_to_string(xfloat(v))); return;
-      case T_CONS:
-      case T_VEC: break;
-      default: {
-        char buf[32];
-        auto r = std::to_chars(buf, buf + 32, xfixnum(v));
-        out.append(buf, size_t(r.ptr - buf));
-        return;
-      }
-    }
-    if (veclikep(v) && xvec(v)->type != PVec::Normal && xvec(v)->type != PVec::Record &&
-        xvec(v)->type != PVec::Closure) {
-      vec(v);
-      return;
-    }
-    if (circle_ref(v)) return;
-    if (!circle) {
-      for (size_t i = 0; i < being.size(); ++i)
-        if (being[i] == v) { str("#" + std::to_string(i)); return; }
-    }
-    if (fixnump(plevel) && depth >= xfixnum(plevel)) { str("..."); return; }
-    being.push_back(v);
-    ++depth;
-    if (consp(v)) list(v);
-    else vec(v);
-    --depth;
-    being.pop_back();
-  }
-};
-
-}  // namespace
-
-// print_prepare binds print-escape-nonascii when printing into a multibyte
-// buffer (which is also where prin1-to-string prints).
-static bool print_into_multibyte_buffer = false;
-
-void print_object(std::string& out, Value obj, bool escape) {
-  Printer p{out, escape};
-  Value ena = find_symbol_value(Q<"print-escape-nonascii">);
-  p.escape_byte8 = print_into_multibyte_buffer || (!nilp(ena) && !(ena == Qunbound));
-  p.plength = find_symbol_value(Qprint_length);
-  p.plevel = find_symbol_value(Qprint_level);
-  Value en = find_symbol_value(Qprint_escape_newlines);
-  p.escape_newlines = !nilp(en) && !(en == Qunbound);
-  Value g = find_symbol_value(Qprint_gensym);
-  p.gensym = !nilp(g) && !(g == Qunbound);
-  Value q = find_symbol_value(Qprint_quoted);
-  p.quoted = !nilp(q);
-  Value c = find_symbol_value(Qprint_circle);
-  p.circle = !nilp(c) && !(c == Qunbound);
-  if (p.circle) p.preprocess(obj);
-  p.print(obj);
-}
 
 // The printer emits Emacs-internal multibyte text, where raw bytes use the
 // two-byte C0/C1 forms. Keep those (bytes_to_multibyte would re-escape them)
@@ -436,20 +87,52 @@ static std::string printed_text(const std::string& in, bool* any_nonascii) {
   return out;
 }
 
+void print_object_full(std::string& out, Value obj, bool escape, bool to_multibyte_buffer);   // printer.cpp
+
+// Plain printing into a string (used by format %S, messages, ...): as if
+// into a multibyte buffer, like Fprin1_to_string.
+void print_object(std::string& out, Value obj, bool escape) { print_object_full(out, obj, escape, true); }
+
+// print.c print_bind_overrides: OVERRIDES is t (all defaults) or an alist
+// of (KEY . VALUE) / t entries; KEY names a print variable.
+static void bind_print_overrides(Value overrides) {
+  static const std::pair<const char*, const char*> map[] = {
+      {"length", "print-length"}, {"level", "print-level"}, {"circle", "print-circle"},
+      {"quoted", "print-quoted"}, {"escape-newlines", "print-escape-newlines"},
+      {"escape-control-characters", "print-escape-control-characters"},
+      {"escape-nonascii", "print-escape-nonascii"}, {"escape-multibyte", "print-escape-multibyte"},
+      {"charset-text-property", "print-charset-text-property"},
+      {"unreadable-function", "print-unreadable-function"}, {"gensym", "print-gensym"},
+      {"continuous-numbering", "print-continuous-numbering"}, {"number-table", "print-number-table"},
+      {"float-format", "float-output-format"}, {"integers-as-characters", "print-integers-as-characters"},
+      {"symbols-bare", "print-symbols-bare"}};
+  auto defaults = [&] {
+    for (auto& [k, var] : map) specbind(intern(var), std::string_view(k) == "quoted" ? Qt : Qnil);
+  };
+  if (overrides == Qt) { defaults(); return; }
+  if (!consp(overrides)) wrong_type(Qconsp, overrides);
+  for (Value l = overrides; !nilp(l); l = cdr(l)) {
+    Value e = car(l);
+    if (e == Qt) { defaults(); continue; }
+    if (!consp(e)) wrong_type(Qconsp, e);
+    Value key = XCAR(e), val = XCDR(e);
+    const char* var = nullptr;
+    for (auto& [k, v] : map) if (symbolp(key) && symbol_name(key) == k) var = v;
+    if (!var) xsignal2(Qwrong_type_argument, Q<"print-variable-mapping">, key);
+    specbind(intern(var), val);
+  }
+}
+
 Value prin1_to_string(Value obj, bool noescape) {
   std::string s;
-  {
-    // Fprin1_to_string prints into a multibyte scratch buffer.
-    bool saved = print_into_multibyte_buffer;
-    print_into_multibyte_buffer = true;
-    try { print_object(s, obj, !noescape); } catch (...) { print_into_multibyte_buffer = saved; throw; }
-    print_into_multibyte_buffer = saved;
-  }
+  print_object_full(s, obj, !noescape, true);
   bool na;
   std::string m = printed_text(s, &na);
   return make_string(m, na);
 }
 
+// Last character written to stdout (printchar_stdout_last, for terpri ENSURE).
+static int last_stdout_char = 0;   // print.c printchar_stdout_last starts at 0
 static std::string stdout_buf;
 static void flush_stdout() {
   if (!stdout_buf.empty()) {
@@ -471,6 +154,7 @@ void write_output(Value pcf, std::string_view text, bool multibyte) {
         if (c < 0x80) stdout_buf.push_back(ch);
         else append_char(stdout_buf, byte8_to_char(c));
       }
+    if (!text.empty()) last_stdout_char = (unsigned char)text.back();
     if (stdout_buf.size() > 8192 || text.find('\n') != std::string_view::npos) flush_stdout();
     return;
   }
@@ -490,21 +174,28 @@ void write_output(Value pcf, std::string_view text, bool multibyte) {
 
 void flush_output() { flush_stdout(); }
 
-static Value print_to(Value obj, Value pcf, bool escape, bool newline_before, bool newline_after) {
+static Value print_to(Value obj, Value pcf, bool escape, bool newline_before, bool newline_after,
+                      Value overrides = Qnil) {
+  size_t depth = specpdl.size();
+  if (!nilp(overrides)) bind_print_overrides(overrides);
   std::string s;
   if (newline_before) s.push_back('\n');
   if (nilp(pcf) || pcf == Qunbound) pcf = find_symbol_value(Qstandard_output);
-  // print_prepare: printing into a multibyte buffer escapes raw bytes.
+  // print_prepare: printing into a multibyte buffer escapes raw bytes; the
+  // unreadable callback runs in the current buffer of the caller.
   bool to_buffer = false;
   if (pvecp(pcf, PVec::Buffer)) to_buffer = native_of<BufferObj>(pcf)->multibyte;
   else if (pvecp(pcf, PVec::Marker)) {
     BufferObj* b = native_of<MarkerObj>(pcf)->buf;
     to_buffer = b && b->multibyte;
   }
-  bool saved = print_into_multibyte_buffer;
-  print_into_multibyte_buffer = to_buffer;
-  try { print_object(s, obj, escape); } catch (...) { print_into_multibyte_buffer = saved; throw; }
-  print_into_multibyte_buffer = saved;
+  try {
+    print_object_full(s, obj, escape, to_buffer);
+  } catch (...) {
+    unbind_to(depth);
+    throw;
+  }
+  unbind_to(depth);
   if (newline_after) s.push_back('\n');
   bool na;
   std::string m = printed_text(s, &na);
@@ -531,12 +222,30 @@ EL_INIT(init_print) {
   defvar_lisp("print-unreadable-function", Qnil);
   defvar_lisp("float-output-format", Qnil);
   defvar_lisp("print-escape-newlines", Qnil);
-  DEFUN("prin1", (Value obj, Opt<Value> pcf, Opt<Value> ovr) -> Value { return print_to(obj, pcf.value_or(Qnil), true, false, false); });
+  defvar_lisp("print--unreadable-callback-buffer", Qnil);
+  DEFUN("prin1", (Value obj, Opt<Value> pcf, Opt<Value> ovr) -> Value {
+    return print_to(obj, pcf.value_or(Qnil), true, false, false, ovr.value_or(Qnil));
+  });
   DEFUN("princ", (Value obj, Opt<Value> pcf) -> Value { return print_to(obj, pcf.value_or(Qnil), false, false, false); });
   DEFUN("print", (Value obj, Opt<Value> pcf) -> Value { return print_to(obj, pcf.value_or(Qnil), true, true, true); });
   DEFUN("terpri", (Opt<Value> pcf, Opt<Value> ensure) -> Value {
-    write_output(pcf.value_or(Qnil), "\n", false);
-    return Qt;
+    // print.c Fterpri: with ENSURE, only if not already at line start.
+    Value p = pcf.value_or(Qnil);
+    if (nilp(p)) p = find_symbol_value(Qstandard_output);
+    bool need = true;
+    if (ensure && !nilp(*ensure)) {
+      if (pvecp(p, PVec::Buffer) || pvecp(p, PVec::Marker)) {
+        BufferObj* b = pvecp(p, PVec::Buffer) ? native_of<BufferObj>(p) : native_of<MarkerObj>(p)->buf;
+        int64_t pos = pvecp(p, PVec::Buffer) ? b->pt : native_of<MarkerObj>(p)->pos;
+        need = pos > b->begv && b->text[size_t(pos - 2)] != '\n';
+      } else if (nilp(p) || p == Qt) {
+        need = last_stdout_char != '\n';
+      } else if (!nilp(funcall_lisp(Q<"functionp">, {p}))) {
+        xsignal2(Qerror, make_string_auto("Unsupported function argument"), p);
+      }
+    }
+    if (need) write_output(p, "\n", false);
+    return boolv(need);
   });
   DEFUN("write-char", (Char c, Opt<Value> pcf) -> Value {
     std::string s;
@@ -545,7 +254,17 @@ EL_INIT(init_print) {
     return c.value();
   });
   DEFUN("prin1-to-string", (Value obj, Opt<Value> noesc, Opt<Value> ovr) -> Value {
-    return prin1_to_string(obj, bool(noesc));
+    size_t depth = specpdl.size();
+    if (ovr && !nilp(*ovr)) bind_print_overrides(*ovr);
+    Value r;
+    try {
+      r = prin1_to_string(obj, noesc && !nilp(*noesc));
+    } catch (...) {
+      unbind_to(depth);
+      throw;
+    }
+    unbind_to(depth);
+    return r;
   });
   DEFUN("error-message-string", (Value err) -> Value {
     extern Value error_message_string(Value);

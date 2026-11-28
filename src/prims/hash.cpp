@@ -221,6 +221,16 @@ void hash_table_substitute(Value hv, Value ph, Value obj) {
 
 // Helpers for C++ subsystems (src/libs/json.cpp).
 Value make_equal_hash_table() { return new_hash_table({Qequal, Qnil, Qnil, 2}, Qnil); }
+Value make_eq_hash_table() { return new_hash_table({Qeq, Qnil, Qnil, 0}, Qnil); }
+Value hash_table_get(Value h, Value k, Value dflt) {
+  HashTable* t = native_of<HashTable>(h);
+  int64_t i = t->lookup(k);
+  return i < 0 ? dflt : t->vals[size_t(i)];
+}
+void hash_table_remove(Value h, Value k) { native_of<HashTable>(h)->remove(k); }
+Value hash_table_test_name(Value h) { return native_of<HashTable>(h)->test.name; }
+Value hash_table_weakness_of(Value h) { return native_of<HashTable>(h)->weakness; }
+int64_t hash_table_count_of(Value h) { return native_of<HashTable>(h)->count; }
 void hash_table_put(Value h, Value k, Value v) { native_of<HashTable>(h)->put(k, v); }
 void hash_table_each(Value hv, void (*fn)(void*, Value, Value), void* ctx) {
   HashTable* h = native_of<HashTable>(hv);

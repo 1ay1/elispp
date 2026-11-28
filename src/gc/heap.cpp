@@ -450,6 +450,9 @@ void garbage_collect() {
     drain(t);
   }
   for (WeakHolder* w : t.weak) w->weak_sweep();
+  extern void gc_finalizer_pass(Tracer& t);   // runtime/symwithpos.cpp
+  gc_finalizer_pass(t);
+  drain(t);
   sweep();
   reset_fast_pools();
   ++gc_count;

@@ -642,7 +642,20 @@ EL_INIT(init_strings) {
     while (i < v.size() && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' || v[i] == '\r' || v[i] == '\f')) ++i;
     return parse_number(v.substr(i), b, true);
   });
-  DEFUN("number-to-string", (Num n) -> Value { return prin1_to_string(n.value(), false); });
+  DEFUN("number-to-string", (Num n) -> Value {
+    // data.c: fixnums and floats format directly (no print variables apply).
+    Value v = n.value();
+    if (fixnump(v)) {
+      char buf[24];
+      auto r = std::to_chars(buf, buf + sizeof buf, xfixnum(v));
+      return make_string(std::string_view(buf, size_t(r.ptr - buf)), false);
+    }
+    if (floatp(v)) {
+      extern std::string float_to_string(double);
+      return make_string(float_to_string(xfloat(v)), false);
+    }
+    return prin1_to_string(v, false);
+  });
   DEFUN("string-search", (Str needle, Str hay, Opt<Value> start) -> Value {
     int64_t st = start ? as<Fixnum>(*start).get() : 0;
     if (st < 0 || st > hay->size) args_out_of_range(hay, *start);

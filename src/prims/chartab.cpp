@@ -118,6 +118,56 @@ Value char_table_header(Value ct) {
   return list_to_vector({c->dflt, c->parent, c->purpose, c->get_own(0)});
 }
 
+// Emacs's char-table shape (chartab.c): 64 top slots of 65536 chars, then
+// depth 1: 16 x 4096, depth 2: 32 x 128, depth 3: 128 chars. A block whose
+// chars all hold one value is that value; otherwise a sub-char-table,
+// represented for the printer as a record-like vector
+// [elispp--sub-char-table DEPTH MIN-CHAR CONTENTS...].
+static Value sub_block(CharTableObj* c, int depth, int64_t min_char) {
+  // depth D block covers block_chars[D] chars in nslots[D] slots of slot_chars[D].
+  static const int64_t block_chars[4] = {0, 65536, 4096, 128};
+  static const int64_t slot_chars[4] = {0, 4096, 128, 1};
+  static const int nslots[4] = {0, 16, 32, 128};
+  int64_t span = block_chars[depth];
+  Value first = Qnil;
+  bool uniform = true, have = false;
+  c->for_each_run_in(min_char, min_char + span - 1, [&](int64_t, int64_t, Value v) {
+    if (!have) { first = v; have = true; }
+    else if (!(v == first)) uniform = false;
+  });
+  if (uniform) return first;
+  int n = nslots[depth];
+  Value vec = make_vector(n + 3, Qnil);
+  Value* it = xvector(vec)->items();
+  it[0] = intern("elispp--sub-char-table");
+  it[1] = make_fixnum(depth);
+  it[2] = make_fixnum(min_char);
+  GcRoot keep(vec);
+  for (int i = 0; i < n; ++i) {
+    int64_t m = min_char + int64_t(i) * slot_chars[depth];
+    xvector(vec)->items()[3 + i] = depth == 3 ? c->get_own(m) : sub_block(c, depth + 1, m);
+  }
+  return vec;
+}
+
+Value char_table_print_vector(Value ct) {
+  CharTableObj* c = xchartab(ct);
+  size_t n = 4 + 64 + c->extras.size();
+  Value vec = make_vector(int64_t(n), Qnil);
+  GcRoot keep(vec);
+  Value* it = xvector(vec)->items();
+  it[0] = c->dflt;
+  it[1] = c->parent;
+  it[2] = c->purpose;
+  for (int i = 0; i < 64; ++i) xvector(vec)->items()[4 + i] = sub_block(c, 1, int64_t(i) * 65536);
+  // The ascii slot is the depth-3 block for 0..127 (or a uniform value).
+  Value a = xvector(vec)->items()[4];
+  for (int d = 0; d < 2 && vectorp(a) && xvector(a)->size > 3; ++d) a = xvector(a)->items()[3];
+  xvector(vec)->items()[3] = a;
+  for (size_t i = 0; i < c->extras.size(); ++i) xvector(vec)->items()[68 + i] = c->extras[i];
+  return vec;
+}
+
 using CT = Ref<CharTableObj>;
 
 EL_INIT(init_chartab) {
@@ -169,10 +219,19 @@ EL_INIT(init_chartab) {
     });
     GcVec keep;
     for (Run& r : runs) keep.push_back(r.v);
+    // chartab.c: a char-code-property table whose values are indexes into the
+    // vector in extra slot 4 is mapped with decoded values (uniprop decoder).
+    Value decoder = Qnil;
+    if (ct->purpose == Q<"char-code-property-table"> && ct->extras.size() >= 5 && vectorp(ct->extras[4]))
+      decoder = ct->extras[4];
+    keep.push_back(decoder);
     for (Run& r : runs) {
       if (nilp(r.v)) continue;
+      Value v = r.v;
+      if (!nilp(decoder) && fixnump(v) && xfixnum(v) >= 0 && uint64_t(xfixnum(v)) < xvector(decoder)->size)
+        v = xvector(decoder)->items()[xfixnum(v)];
       Value key = r.a == r.b ? make_fixnum(r.a) : cons(make_fixnum(r.a), make_fixnum(r.b));
-      funcall_lisp(fn, {key, r.v});
+      funcall_lisp(fn, {key, v});
     }
     return Qnil;
   });

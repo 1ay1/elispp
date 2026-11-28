@@ -152,6 +152,8 @@ static Obarray* obarray_arg(Value ob) {
   wrong_type(intern("obarrayp"), ob);
 }
 
+Value obarray_count(Value ob) { return make_fixnum(int64_t(obarray_arg(ob)->map.size())); }
+
 EL_INIT_PRIO(init_obarray_subrs, 10) {
   defvar_lisp("obarray", Vobarray);
   DEFUN("intern", (Str name, Opt<Value> ob) -> Value {
@@ -204,7 +206,7 @@ EL_INIT_PRIO(init_obarray_subrs, 10) {
     return Qnil;
   });
   DEFUN("make-symbol", (Str name) -> Value { return make_uninterned_symbol(name.value()); });
-  DEFUN("bare-symbol", (Value s) -> Value { check_symbol(s); return s; });
+
   DEFUN("symbol-name", (Sym s) -> Value { return s->name; });
   DEFUN("internal--obarray-size", (Value ob) -> int64_t { return int64_t(obarray_arg(ob)->map.size()); });
 }

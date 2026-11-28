@@ -419,7 +419,7 @@ EL_INIT(init_data) {
   DEFUN("nlistp", (Value a) -> bool { return !listp(a); });
   DEFUN("symbolp", (Value a) -> bool { return symbolp(a); });
   DEFUN("bare-symbol-p", (Value a) -> bool { return symbolp(a); });
-  DEFUN("symbol-with-pos-p", (Value a) -> bool { return false; });
+
   DEFUN("keywordp", (Value a) -> bool {
     return symbolp(a) && xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':');
   });
@@ -610,8 +610,7 @@ EL_INIT(init_data) {
   // arrays
   DEFUN("aref", (Value a, Value i) -> Value { return aref_value(a, i); });
   DEFUN("aset", (Value a, Value i, Value v) -> Value { return aset_value(a, i, v); });
-  DEFUN("position-symbol", (Value s, Value p) -> Value { return s; });
-  DEFUN("remove-pos-from-symbol", (Value s) -> Value { return s; });
+
 }
 
 

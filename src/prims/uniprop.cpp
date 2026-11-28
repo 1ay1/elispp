@@ -7,6 +7,7 @@
 // put-char-code-property behave exactly as on Emacs's tables. Properties
 // whose identity default (the char itself) was elided are filled back in.
 #include <charconv>
+#include <tuple>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -81,6 +82,26 @@ static Value table_for(Value prop) {
     }
   }
   tables = cons(cons(prop, t), tables);
+  // unidata-gen: general-category values are stored as indexes into the
+  // vector in extra slot 4 (unicode-category-table exposes the integers).
+  if (name == "general-category") {
+    static const char* cats[] = {"Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl",
+                                 "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc",
+                                 "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn"};
+    Value names = make_vector(31, Qnil);
+    for (int k = 0; k < 30; ++k) xvector(names)->items()[k + 1] = intern(cats[k]);
+    if (ct->extras.size() < 5) ct->extras.resize(5, Qnil);
+    ct->extras[4] = names;
+    // Re-encode every run: symbol -> its index; unset chars are Cn (30).
+    std::vector<std::tuple<int64_t, int64_t, Value>> runs;
+    ct->for_each_run([&](int64_t from, int64_t to, Value v) { runs.emplace_back(from, to, v); });
+    for (auto& [from, to, v] : runs) {
+      Value nv = make_fixnum(30);
+      if (symbolp(v) && !nilp(v))
+        for (int k = 0; k < 30; ++k) if (symbol_name(v) == cats[k]) nv = make_fixnum(k + 1);
+      ct->set_range(from, to, nv);
+    }
+  }
   return t;
 }
 
@@ -143,6 +164,13 @@ static Value char_code_property(int64_t c, Value prop) {
     return Qnil;
   }
   Value v = xchartab(t)->get(c);
+  // Index-encoded tables decode through the vector in extra slot 4.
+  if (fixnump(v) && symbol_name(prop) == "general-category") {
+    CharTableObj* ct = xchartab(t);
+    if (ct->extras.size() >= 5 && vectorp(ct->extras[4]) && xfixnum(v) >= 0 &&
+        uint64_t(xfixnum(v)) < xvector(ct->extras[4])->size)
+      return xvector(ct->extras[4])->items()[xfixnum(v)];
+  }
   if (nilp(v)) {
     std::string_view n = symbol_name(prop);
     if (identity_default(n)) return make_fixnum(c);
