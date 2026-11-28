@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,6 +22,7 @@
 #include "editor/buffer.hpp"
 #include "elispp/elispp.hpp"
 #include "gc/heap.hpp"
+#include "host/process.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -30,21 +32,23 @@ namespace el {
 
 std::string expand_file_name(std::string name, std::string dir);
 
-struct ProcObj final : NativeObj {
-  Value name = Qnil, command = Qnil, buffer = Qnil, mark = Qnil, filter = Qnil, sentinel = Qnil;
-  Value plist = Qnil, self = Qnil, coding = Qnil, stderr_target = Qnil;
-  pid_t pid = -1;
-  int in_fd = -1, out_fd = -1, err_fd = -1;   // our ends: write to child / read from child
-  enum class St { Run, Stop, Exit, Signal, Closed } status = St::Run;
-  int code = 0;
-  bool query_on_exit = true, status_changed = false, reaped = false;
-  std::string pending;   // undecoded bytes (partial UTF-8 sequences)
-  void trace(Tracer& t) override {
-    for (Value v : {name, command, buffer, mark, filter, sentinel, plist, coding, stderr_target}) t.mark(v);
-  }
-};
-
 static std::vector<Value> processes;   // live + not-yet-deleted process objects (GC roots)
+std::vector<Value>& process_table() { return processes; }
+
+// ------------------------------------------------------------ fd registry
+struct FdWatch {
+  int id, fd;
+  short events;
+  std::function<void(int, short)> cb;
+};
+static std::vector<FdWatch> fd_watches;
+static int next_watch_id = 1;
+int register_fd(int fd, short events, std::function<void(int, short)> cb) {
+  fd_watches.push_back({next_watch_id, fd, events, std::move(cb)});
+  return next_watch_id++;
+}
+void unregister_fd(int id) { std::erase_if(fd_watches, [&](const FdWatch& w) { return w.id == id; }); }
+void set_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
 
 void mark_process_roots(Tracer& t) { t.mark_range(processes.data(), processes.size()); }
 
@@ -58,6 +62,7 @@ static ProcObj* proc(Value p) {
   }
   return native_of<ProcObj>(p);
 }
+ProcObj* proc_of(Value p) { return proc(p); }
 
 std::string process_print_desc(Value p) { return "#<process " + std::string(xstring(native_of<ProcObj>(p)->name)->sv()) + ">"; }
 
@@ -140,8 +145,10 @@ static Value decode_output(ProcObj* p, std::string_view bytes) {
 
 // ------------------------------------------------------------ status
 static std::string status_message(ProcObj* p) {
+  bool conn = p->kind == ProcObj::Kind::Network;
   switch (p->status) {
     case ProcObj::St::Exit:
+      if (conn) return p->code == 0 ? "deleted\n" : "connection broken by remote peer\n";
       return p->code == 0 ? "finished\n" : "exited abnormally with code " + std::to_string(p->code) + "\n";
     case ProcObj::St::Signal: {
       const char* s = strsignal(p->code);
@@ -149,24 +156,34 @@ static std::string status_message(ProcObj* p) {
       if (!m.empty()) m[0] = char(std::tolower(m[0]));
       return m + (WCOREDUMP(p->code) ? " (core dumped)\n" : "\n");
     }
+    case ProcObj::St::Failed:
+      return p->fail_msg.empty() ? "failed with code " + std::to_string(p->code) + "\n" : p->fail_msg;
     case ProcObj::St::Stop: return "stopped\n";
     case ProcObj::St::Closed: return "deleted\n";
+    case ProcObj::St::Open: return p->fail_msg.empty() ? "open\n" : p->fail_msg;
+    case ProcObj::St::Listen: return "listen\n";
+    case ProcObj::St::Connect: return "connect\n";
     default: return "run\n";
   }
 }
 
 static Value status_symbol(ProcObj* p) {
+  bool conn = p->kind != ProcObj::Kind::Real;
   switch (p->status) {
-    case ProcObj::St::Run: return Q<"run">;
+    case ProcObj::St::Run: return conn ? Q<"open"> : Q<"run">;
     case ProcObj::St::Stop: return Q<"stop">;
-    case ProcObj::St::Exit: return Q<"exit">;
+    case ProcObj::St::Exit: return conn ? Q<"closed"> : Q<"exit">;
     case ProcObj::St::Signal: return Q<"signal">;
     case ProcObj::St::Closed: return Q<"closed">;
+    case ProcObj::St::Open: return Q<"open">;
+    case ProcObj::St::Listen: return Q<"listen">;
+    case ProcObj::St::Connect: return Q<"connect">;
+    case ProcObj::St::Failed: return Q<"failed">;
   }
   return Qnil;
 }
 
-static void run_filter(ProcObj* p, Value text) {
+void run_filter(ProcObj* p, Value text) {
   GcRoot keep(text);
   Value f = p->filter;
   if (nilp(f) || f == Q<"internal-default-process-filter">) {
@@ -192,6 +209,10 @@ static void run_filter(ProcObj* p, Value text) {
 
 static void run_sentinel(ProcObj* p) {
   Value msg = make_string_auto(status_message(p));
+  run_sentinel_msg(p, msg);
+}
+
+void run_sentinel_msg(ProcObj* p, Value msg) {
   GcRoot keep(msg);
   Value s = p->sentinel;
   if (nilp(s) || s == Q<"internal-default-process-sentinel">) {
@@ -223,12 +244,19 @@ static ssize_t read_process(ProcObj* p) {
     run_filter(p, text);
     return n;
   }
-  if (n == 0) {
+  if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+    // EOF (or EIO on a pty master once the slave side is closed).
     close(p->out_fd);
     p->out_fd = -1;
+    if (p->kind != ProcObj::Kind::Real && p->status == ProcObj::St::Run) {
+      // process.c: a pipe/network connection closing exits with code 0/256.
+      p->status = ProcObj::St::Exit;
+      p->code = p->kind == ProcObj::Kind::Network ? 256 : 0;
+      p->status_changed = true;
+    }
     return 0;
   }
-  return errno == EAGAIN || errno == EINTR ? -1 : 0;
+  return -1;
 }
 
 static void reap_children() {
@@ -339,11 +367,15 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     std::vector<ProcObj*> owners;
     for (Value v : processes) {
       ProcObj* p = native_of<ProcObj>(v);
-      if (p->out_fd < 0) continue;
+      if (p->out_fd < 0 || p->filter == Qt || p->status == ProcObj::St::Stop) continue;
       if (just_this_one && wait_proc && p != wait_proc) continue;
       fds.push_back({p->out_fd, POLLIN, 0});
       owners.push_back(p);
     }
+    size_t nproc_fds = fds.size();
+    std::vector<int> watch_ids;
+    if (!just_this_one)
+      for (auto& w : fd_watches) { fds.push_back({w.fd, w.events, 0}); watch_ids.push_back(w.id); }
     double remaining = deadline - now_seconds();
     if (remaining < 0) remaining = 0;
     double wait = std::min(remaining, next_timer);
@@ -355,7 +387,16 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     int ms = std::isfinite(wait) ? int(std::ceil(wait * 1000)) : -1;
     int r = fds.empty() ? (ms > 0 ? (usleep(useconds_t(ms) * 1000), 0) : 0) : poll(fds.data(), fds.size(), ms);
     if (r > 0) {
-      for (size_t i = 0; i < fds.size(); ++i) {
+      for (size_t i = nproc_fds; i < fds.size(); ++i) {
+        if (!fds[i].revents) continue;
+        int id = watch_ids[i - nproc_fds];
+        auto it = std::find_if(fd_watches.begin(), fd_watches.end(), [&](const FdWatch& w) { return w.id == id; });
+        if (it == fd_watches.end()) continue;
+        auto cb = it->cb;   // copy: the callback may unregister itself
+        cb(fds[i].fd, fds[i].revents);
+        got = true;
+      }
+      for (size_t i = 0; i < nproc_fds; ++i) {
         if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
         ssize_t n = read_process(owners[i]);
         if (n != 0 || owners[i]->out_fd < 0) got = true;
@@ -381,7 +422,7 @@ struct Spawned {
 };
 
 static Spawned spawn(const std::vector<std::string>& argv, int stdin_fd, int stdout_fd, int stderr_fd,
-                     bool pipes_in, bool pipes_out, bool separate_err) {
+                     bool pipes_in, bool pipes_out, bool separate_err, const std::string& ctty = {}) {
   std::string prog = find_program(argv[0]);
   if (prog.empty())
     xsignal3(Qfile_missing, make_string_auto("Searching for program"), make_string_auto("No such file or directory"),
@@ -403,6 +444,11 @@ static Spawned spawn(const std::vector<std::string>& argv, int stdin_fd, int std
   else if (pipes_out) posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 2);
   else if (stdout_fd >= 0) posix_spawn_file_actions_adddup2(&fa, stdout_fd, 2);
   else posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+  if (!ctty.empty()) {
+    // After setsid, opening the pty slave makes it the controlling terminal.
+    posix_spawn_file_actions_addopen(&fa, 3, ctty.c_str(), O_RDWR, 0);
+    posix_spawn_file_actions_addclose(&fa, 3);
+  }
   std::string cwd = working_dir();
   posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
   posix_spawnattr_t attr;
@@ -412,7 +458,7 @@ static Spawned spawn(const std::vector<std::string>& argv, int stdin_fd, int std
   sigaddset(&def, SIGPIPE);
   sigaddset(&def, SIGCHLD);
   posix_spawnattr_setsigdefault(&attr, &def);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | (ctty.empty() ? POSIX_SPAWN_SETPGROUP : POSIX_SPAWN_SETSID));
   posix_spawnattr_setpgroup(&attr, 0);
   std::vector<char*> args;
   for (auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
@@ -543,7 +589,7 @@ static Value call_process(Value program, Value infile, Value dest, Value display
   return make_fixnum(-1);
 }
 
-static Value register_process(ProcObj* p) {
+Value register_process(ProcObj* p) {
   Value v = make_native(PVec::Process, p);
   p->self = v;
   processes.push_back(v);
@@ -559,11 +605,61 @@ static Value unique_name(Value name) {
     n = base + "<" + std::to_string(i) + ">";
   }
 }
+Value unique_process_name(Value name) { return unique_name(name); }
 
-static Value plist_get_kw(Rest r, const char* kw) {
-  for (int64_t i = 0; i + 1 < r.n; i += 2)
-    if (symbolp(r[i]) && symbol_name(r[i]) == kw) return r[i + 1];
+Value plist_get_kw(const Value* a, int64_t n, const char* kw) {
+  for (int64_t i = 0; i + 1 < n; i += 2)
+    if (symbolp(a[i]) && symbol_name(a[i]) == kw) return a[i + 1];
   return Qunbound;
+}
+static Value plist_get_kw(Rest r, const char* kw) { return plist_get_kw(r.p, r.n, kw); }
+
+// Give P a process mark at the end of its buffer.
+void init_process_mark(ProcObj* p) {
+  Value m = funcall_lisp(Q<"make-marker">, {});
+  GcRoot keep(m);
+  if (pvecp(p->buffer, PVec::Buffer)) {
+    Value saved = current_buffer_value();
+    funcall_lisp(Q<"set-buffer">, {p->buffer});
+    funcall_lisp(Q<"set-marker">, {m, funcall_lisp(Q<"point-max">, {}), p->buffer});
+    funcall_lisp(Q<"set-buffer">, {saved});
+  }
+  p->mark = m;
+}
+
+// make-pipe-process (process.c Fmake_pipe_process).
+static Value make_pipe_process(Rest r) {
+  auto get = [&](const char* k) { Value v = plist_get_kw(r, k); return v == Qunbound ? Qnil : v; };
+  Value name = get(":name");
+  if (!stringp(name)) error(":name value not a string");
+  int fds_in[2], fds_out[2];
+  if (pipe2(fds_in, O_CLOEXEC) != 0) error("Creating pipe failed");
+  if (pipe2(fds_out, O_CLOEXEC) != 0) { close(fds_in[0]); close(fds_in[1]); error("Creating pipe failed"); }
+  auto* p = new ProcObj;
+  p->kind = ProcObj::Kind::Pipe;
+  p->name = unique_name(name);
+  Value buffer = plist_get_kw(r, ":buffer");
+  if (buffer == Qunbound) buffer = name;
+  p->buffer = nilp(buffer) ? Qnil : funcall_lisp(Q<"get-buffer-create">, {buffer});
+  // We read fds_in[0]; children write fds_in[1] (make-process :stderr).
+  p->out_fd = fds_in[0];
+  p->err_fd = fds_in[1];
+  p->in_fd = fds_out[1];
+  close(fds_out[0]);
+  set_nonblock(p->out_fd);
+  p->pid = -1;
+  p->reaped = true;
+  p->filter = get(":filter");
+  p->sentinel = get(":sentinel");
+  p->query_on_exit = nilp(get(":noquery"));
+  p->coding = get(":coding");
+  if (consp(p->coding)) p->coding = XCAR(p->coding);
+  p->contact = Qt;
+  if (!nilp(get(":stop"))) p->status = ProcObj::St::Stop;
+  Value v = register_process(p);
+  GcRoot keep(v);
+  init_process_mark(p);
+  return v;
 }
 
 static Value make_process(Rest r) {
@@ -571,12 +667,51 @@ static Value make_process(Rest r) {
   Value name = get(":name"), command = get(":command"), buffer = get(":buffer");
   if (!stringp(name)) error(":name value not a string");
   if (!consp(command)) error(":command value not a list");
+  if (!nilp(get(":stop"))) error(":stop flag is not supported for make-process");
   std::vector<std::string> argv;
   for (Value l = command; consp(l); l = XCDR(l)) argv.push_back(str(as<String>(XCAR(l))));
   Value stderr_v = get(":stderr");
   bool separate = !nilp(stderr_v);
-  Spawned s = spawn(argv, -1, -1, -1, true, true, separate);
+  // :connection-type: pipe | pty | (STDIN . STDOUT); nil means process-connection-type.
+  bool dflt_pty = !nilp(find_symbol_value(Q<"process-connection-type">));
+  Value ct = plist_get_kw(r, ":connection-type");
+  if (ct == Qunbound) ct = Qnil;
+  auto is_pty = [&](Value x) { return nilp(x) ? dflt_pty : x != Q<"pipe">; };
+  bool pty_in = is_pty(consp(ct) ? XCAR(ct) : ct), pty_out = is_pty(consp(ct) ? XCDR(ct) : ct);
+  // A pipe process given as :stderr receives the child's stderr directly.
+  ProcObj* err_pipe_proc = pvecp(stderr_v, PVec::Process) ? native_of<ProcObj>(stderr_v) : nullptr;
+  if (err_pipe_proc && err_pipe_proc->kind != ProcObj::Kind::Pipe) error("Process is not a pipe process");
+  std::string in_slave, out_slave;
+  int in_master = -1, out_master = -1, in_slave_fd = -1, out_slave_fd = -1;
+  if (pty_out) {
+    out_master = open_pty(out_slave);
+    if (out_master >= 0) out_slave_fd = open(out_slave.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (out_slave_fd < 0) { if (out_master >= 0) close(out_master); out_master = -1; pty_out = false; out_slave.clear(); }
+  }
+  if (pty_in) {
+    if (pty_out) { in_slave = out_slave; in_master = fcntl(out_master, F_DUPFD_CLOEXEC, 0); in_slave_fd = fcntl(out_slave_fd, F_DUPFD_CLOEXEC, 0); }
+    else {
+      in_master = open_pty(in_slave);
+      if (in_master >= 0) in_slave_fd = open(in_slave.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
+      if (in_slave_fd < 0) { if (in_master >= 0) close(in_master); in_master = -1; pty_in = false; in_slave.clear(); }
+    }
+  }
+  Spawned s;
+  try {
+    s = spawn(argv, in_slave_fd, out_slave_fd, err_pipe_proc ? err_pipe_proc->err_fd : -1, !pty_in, !pty_out,
+              separate && !err_pipe_proc, pty_out ? out_slave : in_slave);
+  } catch (...) {
+    for (int fd : {in_master, out_master, in_slave_fd, out_slave_fd}) if (fd >= 0) close(fd);
+    throw;
+  }
+  for (int fd : {in_slave_fd, out_slave_fd}) if (fd >= 0) close(fd);
+  if (err_pipe_proc && err_pipe_proc->err_fd >= 0) { close(err_pipe_proc->err_fd); err_pipe_proc->err_fd = -1; }
+  if (pty_in) s.in_fd = in_master;
+  if (pty_out) s.out_fd = out_master;
   auto* p = new ProcObj;
+  p->tty_in = in_slave;
+  p->tty_out = out_slave;
+  if (pty_out && !separate) p->tty_err = out_slave;
   p->name = unique_name(name);
   p->command = command;
   p->buffer = nilp(buffer) ? Qnil : funcall_lisp(Q<"get-buffer-create">, {buffer});
@@ -590,34 +725,30 @@ static Value make_process(Rest r) {
   p->query_on_exit = nilp(noquery);
   p->coding = get(":coding");
   if (consp(p->coding)) p->coding = XCAR(p->coding);
+  if (!nilp(get(":stop"))) error(":stop flag is not supported for make-process");
   Value v = register_process(p);
   GcRoot keep(v);
-  Value m = funcall_lisp(Q<"make-marker">, {});
-  if (pvecp(p->buffer, PVec::Buffer)) {
-    Value saved = current_buffer_value();
-    funcall_lisp(Q<"set-buffer">, {p->buffer});
-    funcall_lisp(Q<"set-marker">, {m, funcall_lisp(Q<"point-max">, {}), p->buffer});
-    funcall_lisp(Q<"set-buffer">, {saved});
-  }
-  p->mark = m;
+  init_process_mark(p);
   if (separate) {
-    if (pvecp(stderr_v, PVec::Process)) {
-      // Not supported: piping into another process; deliver to its filter.
+    if (err_pipe_proc) {
       p->stderr_target = stderr_v;
     } else {
-      // A pipe process feeding a buffer, like make-process :stderr BUFFER.
+      // process.c: :stderr BUFFER makes a pipe process "NAME stderr" feeding it.
       auto* e = new ProcObj;
+      e->kind = ProcObj::Kind::Pipe;
       e->name = unique_name(make_string_auto(str(p->name) + " stderr"));
       e->buffer = funcall_lisp(Q<"get-buffer-create">, {stderr_v});
       e->out_fd = s.err_fd;
       e->pid = -1;
       e->reaped = true;
-      fcntl(e->out_fd, F_SETFL, fcntl(e->out_fd, F_GETFL) | O_NONBLOCK);
+      e->contact = Qt;
+      e->query_on_exit = p->query_on_exit;
+      e->coding = p->coding;
+      set_nonblock(e->out_fd);
       Value ev = register_process(e);
-      Value em = funcall_lisp(Q<"make-marker">, {});
-      funcall_lisp(Q<"set-marker">, {em, make_fixnum(1), e->buffer});
-      e->mark = em;
-      (void)ev;
+      GcRoot keepe(ev);
+      init_process_mark(e);
+      p->stderr_target = ev;
     }
   }
   return v;
@@ -758,10 +889,19 @@ EL_INIT_PRIO(init_process, 150) {
     ProcObj* x = native_of<ProcObj>(p);
     reap_children();
     // Live until reaped *and* its output drained, like Emacs (status open/run/stop).
-    bool live = x->status == ProcObj::St::Run || x->status == ProcObj::St::Stop;
+    bool live = x->status == ProcObj::St::Run || x->status == ProcObj::St::Stop || x->status == ProcObj::St::Open ||
+                x->status == ProcObj::St::Listen || x->status == ProcObj::St::Connect;
     return live ? cons(status_symbol(x), Qnil) : Qnil;
   });
-  DEFUN("process-type", (Value p) -> Value { return proc(p)->pid > 0 ? Q<"real"> : Q<"pipe">; });
+  DEFUN("process-type", (Value p) -> Value {
+    switch (proc(p)->kind) {
+      case ProcObj::Kind::Real: return Q<"real">;
+      case ProcObj::Kind::Pipe: return Q<"pipe">;
+      case ProcObj::Kind::Network: return Q<"network">;
+      case ProcObj::Kind::Serial: return Q<"serial">;
+    }
+    return Qnil;
+  });
   DEFUN("process-plist", (Value p) -> Value { return proc(p)->plist; });
   DEFUN("set-process-plist", (Value p, Value pl) -> Value { return proc(p)->plist = pl; });
   DEFUN("process-get", (Value p, Value prop) -> Value { return funcall_lisp(Q<"plist-get">, {proc(p)->plist, prop}); });
@@ -780,8 +920,29 @@ EL_INIT_PRIO(init_process, 150) {
     proc(p)->coding = dec.value_or(Qnil);
     return Qnil;
   });
-  DEFUN("process-tty-name", (Value p, Opt<Value> stream) -> Value { return Qnil; });
-  DEFUN("process-contact", (Value p, Opt<Value> key, Opt<Value> nb) -> Value { return Qt; });
+  DEFUN("process-tty-name", (Value p, Opt<Value> stream) -> Value {
+    ProcObj* x = proc(p);
+    Value s = stream.value_or(Qnil);
+    const std::string& n = nilp(s) || s == Q<"stdin"> ? x->tty_in : s == Q<"stdout"> ? x->tty_out
+                           : s == Q<"stderr"> ? x->tty_err : (error("Unknown stream"), x->tty_in);
+    return n.empty() ? Qnil : make_string_auto(n);
+  });
+  DEFUN("process-contact", (Value p, Opt<Value> key, Opt<Value> nb) -> Value {
+    ProcObj* x = proc(p);
+    if (x->kind == ProcObj::Kind::Real) return Qt;
+    Value k = key.value_or(Qnil);
+    Value c = x->contact;
+    if (x->kind == ProcObj::Kind::Pipe) return k == Qt ? Qnil : nilp(k) ? Qt : Qnil;
+    if (k == Qt) return c;
+    if (nilp(k)) {
+      if (x->kind == ProcObj::Kind::Serial)
+        return list2(funcall_lisp(Q<"plist-get">, {c, Q<":port">}), funcall_lisp(Q<"plist-get">, {c, Q<":speed">}));
+      Value h = funcall_lisp(Q<"plist-get">, {c, Q<":host">});
+      Value s = funcall_lisp(Q<"plist-get">, {c, Q<":service">});
+      return list2(h, s);
+    }
+    return funcall_lisp(Q<"plist-get">, {c, k});
+  });
   DEFUN("process-thread", (Value p) -> Value { return Qnil; });
   DEFUN("set-process-thread", (Value p, Value t) -> Value { return t; });
   DEFUN("set-process-window-size", (Value p, Value h, Value w) -> Value { return Qnil; });
@@ -809,7 +970,21 @@ EL_INIT_PRIO(init_process, 150) {
   });
   DEFUN("process-send-eof", (Opt<Value> p) -> Value {
     ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
-    if (x->in_fd >= 0) { close(x->in_fd); x->in_fd = -1; }
+    // process.c: a pty gets the VEOF char (canonical mode turns it into EOF);
+    // pipes and sockets are closed for writing.
+    if (!x->tty_in.empty()) {
+      if (x->in_fd >= 0) {
+        static const char eot = 4;
+        ssize_t w;
+        do w = write(x->in_fd, &eot, 1); while (w < 0 && errno == EINTR);
+      }
+      return x->self;
+    }
+    if (x->in_fd >= 0) {
+      if (x->in_fd == x->out_fd) shutdown(x->in_fd, SHUT_WR);
+      else close(x->in_fd);
+      x->in_fd = -1;
+    }
     return x->self;
   });
   auto sig = [](Value p, int s, bool group) -> Value {
@@ -880,9 +1055,18 @@ EL_INIT_PRIO(init_process, 150) {
     }
     if (x->in_fd >= 0) close(x->in_fd);
     if (x->out_fd >= 0) close(x->out_fd);
-    x->in_fd = x->out_fd = -1;
+    if (x->err_fd >= 0) close(x->err_fd);
+    x->in_fd = x->out_fd = x->err_fd = -1;
     bool was_running = !x->status_changed;
-    x->status = ProcObj::St::Signal;
+    if (x->kind == ProcObj::Kind::Real) {
+      x->status = ProcObj::St::Signal;
+      x->code = SIGKILL;
+    } else {
+      // process.c: deleting a connection makes it (closed) with "deleted\n".
+      if (x->status == ProcObj::St::Exit || x->status == ProcObj::St::Closed || x->status == ProcObj::St::Failed)
+        was_running = false;
+      x->status = ProcObj::St::Closed;
+    }
     std::erase(processes, x->self);
     if (was_running) {
       GcRoot keep(x->self);
@@ -944,7 +1128,7 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("num-processors", (Opt<Value> query) -> int64_t { return sysconf(_SC_NPROCESSORS_ONLN); });
   DEFUN("gnutls-available-p", () -> Value { return Qnil; });
   DEFUN("network-interface-list", (Opt<Value> full, Opt<Value> family) -> Value { return Qnil; });
-  DEFUN("make-pipe-process", (Rest r) -> Value { error("make-pipe-process is not supported yet"); });
+  DEFUN("make-pipe-process", (Rest r) -> Value { return make_pipe_process(r); });
   DEFUN("make-network-process", (Rest r) -> Value { error("Network processes are not supported yet"); });
   DEFUN("make-serial-process", (Rest r) -> Value { error("Serial processes are not supported"); });
 }
