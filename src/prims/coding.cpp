@@ -83,6 +83,71 @@ static void define_coding(Rest a) {
   c.spec_type = a[2];
   c.type = type_of(a[2]);
   c.plist = a[11];
+  {
+    // coding.c: the plist is prefixed with :ascii-compatible-p and :category.
+    Value t = a[2];
+    std::string_view tn = symbolp(t) ? symbol_name(t) : std::string_view();
+    const char* cat = "coding-category-charset";
+    auto arg = [&](int64_t i) { return i < a.n ? a[i] : Qnil; };
+    if (tn == "utf-8") {
+      Value bom = arg(13);
+      cat = consp(bom) ? "coding-category-utf-8-auto" : nilp(bom) ? "coding-category-utf-8" : "coding-category-utf-8-sig";
+    } else if (tn == "utf-16") {
+      Value bom = arg(13), endian = arg(14);
+      bool big = !(endian == Q<"little">);
+      cat = consp(bom) ? "coding-category-utf-16-auto"
+            : nilp(bom) ? (big ? "coding-category-utf-16-be-nosig" : "coding-category-utf-16-le-nosig")
+                        : (big ? "coding-category-utf-16-be" : "coding-category-utf-16-le");
+    } else if (tn == "ccl") cat = "coding-category-ccl";
+    else if (tn == "emacs-mule") cat = "coding-category-emacs-mule";
+    else if (tn == "shift-jis") cat = "coding-category-sjis";
+    else if (tn == "big5") cat = "coding-category-big5";
+    else if (tn == "raw-text") cat = "coding-category-raw-text";
+    else if (tn == "undecided") cat = "coding-category-undecided";
+    else if (tn == "iso-2022") {
+      // coding.c: flags decide 7-bit vs 8-bit and tight/else variants.
+      Value flags = arg(16);
+      int64_t f = fixnump(flags) ? xfixnum(flags) : 0;
+      bool seven = f & 0x8, locking = f & 0x10, single = f & 0x20;
+      Value initial = arg(13);
+      if (seven) cat = (locking || single) ? "coding-category-iso-7-else"
+                       : (a[3] == Q<"iso-2022"> ? "coding-category-iso-7" : "coding-category-iso-7-tight");
+      else {
+        int64_t id1 = -1;
+        Value g1 = vectorp(initial) && xvector(initial)->size > 1 ? xvector(initial)->items()[1] : Qnil;
+        Charset* cs1 = symbolp(g1) && !nilp(g1) ? find_charset(g1) : nullptr;
+        if (cs1) id1 = 1;
+        cat = (locking || a[3] == Q<"iso-2022"> || id1 < 0) ? "coding-category-iso-8-else"
+              : (cs1->dimension == 1 ? "coding-category-iso-8-1" : "coding-category-iso-8-2");
+      }
+    }
+    // :ascii-compatible-p is the argument, upgraded from the charsets
+    // (charset/shift-jis/big5: any ascii-compatible charset; iso-2022: G0;
+    // emacs-mule, utf-8: always) and downgraded for non-8-bit iso-2022.
+    Value ascii = a[4];
+    auto charset_ascii = [](Value name) {
+      Charset* cs = symbolp(name) ? find_charset(name) : nullptr;
+      return cs && cs->ascii_compatible;
+    };
+    Value clist = a[3];
+    if (tn == "charset") {
+      for (Value l = clist; consp(l); l = XCDR(l)) if (charset_ascii(XCAR(l))) ascii = Qt;
+    } else if (tn == "shift-jis" || tn == "big5") {
+      if (consp(clist) && charset_ascii(XCAR(clist))) ascii = Qt;
+    } else if (tn == "emacs-mule") {
+      ascii = Qt;
+    } else if (tn == "utf-8") {
+      if (nilp(arg(13))) ascii = Qt;
+    } else if (tn == "raw-text") {
+      ascii = Qt;
+    } else if (tn == "iso-2022") {
+      Value initial = arg(13);
+      if (vectorp(initial) && xvector(initial)->size > 0 && charset_ascii(xvector(initial)->items()[0])) ascii = Qt;
+      if (std::string_view(cat) != "coding-category-iso-8-1" && std::string_view(cat) != "coding-category-iso-8-2")
+        ascii = Qnil;
+    }
+    c.plist = cons(Q<":ascii-compatible-p">, cons(ascii, cons(Q<":category">, cons(intern(cat), c.plist))));
+  }
   c.aliases = list1(name);
   Value eol = a[12];
   c.eol = fixnump(eol) ? int8_t(xfixnum(eol)) : EOL_DETECT;
@@ -482,6 +547,7 @@ EL_INIT_PRIO(init_coding, 40) {
     args[0] = intern(n);
     args[1] = make_fixnum('=');
     args[2] = intern(type);
+    args[4] = Qt;   // coding.c: raw-text and undecided are ASCII compatible
     args[11] = list({Q<":name">, args[0], Q<":coding-type">, args[2]});
     args[12] = eol;
     define_coding(Rest{args, 13});

@@ -22,17 +22,6 @@ static int64_t region_limit(bool beginningp) {
 EL_INIT(init_region) {
   DEFUN("region-beginning", () -> int64_t { return region_limit(true); });
   DEFUN("region-end", () -> int64_t { return region_limit(false); });
-  DEFUN("find-composition-internal", (Value pos, Value limit, Value string, Value detail_p) -> Value {
-    Value v = funcall_lisp(Q<"get-text-property">, {pos, Q<"composition">, string});
-    if (nilp(v)) return Qnil;
-    Value s = funcall_lisp(Q<"previous-single-property-change">,
-                           {funcall_lisp(Q<"1+">, {pos}), Q<"composition">, string});
-    Value e = funcall_lisp(Q<"next-single-property-change">, {pos, Q<"composition">, string});
-    if (nilp(s)) s = nilp(string) ? make_fixnum(current_buffer()->begv) : make_fixnum(0);
-    if (nilp(e)) e = nilp(string) ? make_fixnum(current_buffer()->zv) : make_fixnum(xstring(string)->size);
-    (void)limit; (void)detail_p;
-    return list3(s, e, v);
-  });
 }
 
 }  // namespace el

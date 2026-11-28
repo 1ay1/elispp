@@ -371,7 +371,21 @@ EL_INIT(init_fns_extra) {
   DEFUN("debugger-trap", () -> Value { return Qnil; });
   DEFUN("clear-this-command-keys", (Opt<Value> keep) -> Value { return Qnil; });
   DEFUN("command-modes", (Value cmd) -> Value { return get(cmd, Q<"command-modes">); });
-  DEFUN("current-input-mode", () -> Value { return list({Qnil, Qnil, Qt, make_fixnum(7)}); });
+  // keyboard.c input modes. In batch the selected frame is not a tty frame:
+  // flow control and meta mode only apply to tty terminals, so the setters
+  // are no-ops there and current-input-mode reports the non-tty values.
+  DEFUN("current-input-mode", () -> Value {
+    static Value quit = make_fixnum(7);
+    return list({Qt, Qnil, Qt, quit});
+  });
+  DEFUN("set-input-interrupt-mode", (Value interrupt) -> Value { return Qnil; });
+  DEFUN("set-output-flow-control", (Value flow, Opt<Value> terminal) -> Value { return Qnil; });
+  DEFUN("set-input-meta-mode", (Value meta, Opt<Value> terminal) -> Value { return Qnil; });
+  DEFUN("set-quit-char", (Value quit) -> Value {
+    // Needs the controlling tty's terminal, which batch Emacs lacks.
+    return Qnil;
+  });
+  DEFUN("set-input-mode", (Value interrupt, Value flow, Value meta, Opt<Value> quit) -> Value { return Qnil; });
   DEFUN("text-quoting-style", () -> Value {
     Value s = find_symbol_value(Q<"text-quoting-style">);
     return nilp(s) || s == Qunbound ? Q<"curve"> : s;

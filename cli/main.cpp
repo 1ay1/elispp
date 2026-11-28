@@ -69,6 +69,72 @@ int main(int argc, char** argv) {
     if (a.starts_with("--seccomp=")) load_seccomp(argv[i] + 10);
     else if (a == "--seccomp" && i + 1 < argc) load_seccomp(argv[++i]);
   }
+  // Emacs-compatible mode: any Emacs startup flag (or not using elispp's
+  // own --bootstrap/-p options) means "behave like `emacs`": emacs.c
+  // consumes the C-level options, then startup.el's normal-top-level
+  // processes the rest (-l, --eval, -f, -L, files, --, ...).
+  bool emacs_mode = false, native = false;
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--") break;
+    if (a == "--bootstrap" || a == "-p" || a == "--print") native = true;
+    if (a == "-batch" || a == "--batch" || a == "-Q" || a == "--quick" || a == "-script" || a == "--script" ||
+        a.starts_with("--script="))
+      emacs_mode = true;
+  }
+  if (emacs_mode && !native) {
+    // emacs.c: argmatch over standard_args; the C-level ones are removed.
+    std::vector<std::string> args{"emacs"};
+    bool noninteractive = false;
+    for (int i = 1; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--") { for (; i < argc; ++i) args.push_back(argv[i]); break; }
+      if (a.starts_with("--seccomp=")) continue;
+      if (a == "--seccomp") { ++i; continue; }
+      if (a == "-batch" || a == "--batch") { noninteractive = true; continue; }
+      if (a == "-script" || a == "--script" || a.starts_with("--script=")) {
+        // emacs.c turns --script FILE into -batch plus "-scriptload FILE".
+        noninteractive = true;
+        std::string f = a.starts_with("--script=") ? a.substr(9) : (i + 1 < argc ? argv[++i] : "");
+        args.push_back("-scriptload");
+        args.push_back(f);
+        continue;
+      }
+      if (a == "--version" || a == "-version") { printf("GNU Emacs 31.1\n"); return 0; }
+      if (a == "-nl" || a == "--no-loadup" || a == "-no-build-details" || a == "--no-build-details" ||
+          a == "-nsl" || a == "--no-site-lisp" || a == "-no-comp-spawn" || a == "--no-comp-spawn" ||
+          a == "-nw" || a == "--no-window-system" || a == "--no-windows")
+        continue;
+      if (a == "-chdir" || a == "--chdir") {
+        if (i + 1 < argc && chdir(argv[++i]) != 0) { fprintf(stderr, "emacs: Can't chdir to %s\n", argv[i]); return 1; }
+        continue;
+      }
+      if (a.starts_with("--chdir=")) { if (chdir(a.c_str() + 8) != 0) return 1; continue; }
+      args.push_back(a);
+    }
+    opt.noninteractive = noninteractive;
+    elispp::Runtime rt(opt);
+    return rt.run([&] {
+      rt.bootstrap();
+      std::string list = "(list";
+      for (auto& s : args) {
+        list += " \"";
+        for (char ch : s) {
+          if (ch == '"' || ch == '\\') list.push_back('\\');
+          list.push_back(ch);
+        }
+        list += "\"";
+      }
+      list += ")";
+      rt.eval("(setq command-line-args " + list + " command-line-args-left nil)");
+      rt.eval(std::string("(setq noninteractive ") + (noninteractive ? "t" : "nil") + ")");
+      rt.call("normal-top-level", {});
+      // In batch, normal-top-level returns after processing the args;
+      // Emacs then exits through kill-emacs (running kill-emacs-hook).
+      rt.call("kill-emacs", {});
+      return 0;
+    });
+  }
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a.starts_with("--seccomp=")) continue;
