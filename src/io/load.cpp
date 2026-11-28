@@ -297,12 +297,19 @@ EL_INIT(init_load) {
   defvar_lisp("system-type", Q<"gnu/linux">);
   defvar_lisp("system-configuration", make_string_auto("x86_64-pc-linux-gnu"));
   defvar_lisp("system-configuration-options", make_string_auto(""));
-  defvar_lisp("system-configuration-features", make_string_auto("GMP ZLIB"));
+  defvar_lisp("system-configuration-features", make_string_auto("GMP SECCOMP ZLIB"));
   defvar_lisp("system-name", make_string_auto(host_name()));
   defvar_lisp("window-system", Qnil);
   defvar_lisp("initial-window-system", Qnil);
-  defvar_lisp("invocation-name", make_string_auto("elispp"));
-  defvar_lisp("invocation-directory", make_string_auto(cwd()));
+  {
+    // emacs.c init_cmdargs: the directory and file name of the running binary.
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    std::string exe = n > 0 ? std::string(buf, size_t(n)) : cwd() + "/elispp";
+    size_t slash = exe.rfind('/');
+    defvar_lisp("invocation-name", make_string_auto(exe.substr(slash + 1)));
+    defvar_lisp("invocation-directory", make_string_auto(exe.substr(0, slash + 1)));
+  }
   defvar_lisp("installation-directory", Qnil);
   defvar_lisp("data-directory", make_string_auto("/usr/share/emacs/31.1/etc/"));
   defvar_lisp("doc-directory", make_string_auto("/usr/share/emacs/31.1/etc/"));
