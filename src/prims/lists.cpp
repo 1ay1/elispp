@@ -223,6 +223,7 @@ tail:
 
 static Value sort_impl(Value seq, Value pred, Value key, bool reverse, bool in_place) {
   GcVec v;
+  if (!listp(seq) && !vectorp(seq)) wrong_type(Q<"list-or-vector-p">, seq);
   for_each_elt(seq, [&](Value x) { v.push_back(x); });
   std::stable_sort(v.begin(), v.end(), [&](Value a, Value b) { return sort_less(pred, key, reverse, a, b); });
   if (reverse) {
@@ -350,8 +351,10 @@ EL_INIT(init_lists) {
     for (int64_t i = r.n - 1; i-- > 0;) {
       Value seq = seq_to_list(r[i]);
       GcVec xs;
-      for (Value l = seq; consp(l); l = XCDR(l)) xs.push_back(XCAR(l));
+      Value l = seq;
+      for (; consp(l); l = XCDR(l)) xs.push_back(XCAR(l));
       if (!listp(seq)) wrong_type(Qsequencep, r[i]);
+      if (!nilp(l)) wrong_type(Qlistp, l);
       for (size_t k = xs.size(); k-- > 0;) result = cons(xs[k], result);
     }
     return result;
@@ -593,7 +596,13 @@ EL_INIT(init_lists) {
   });
   DEFUN("vconcat", (Rest r) -> Value {
     GcVec xs;
-    for (Value s : r) for_each_elt(s, [&](Value x) { xs.push_back(x); });
+    for (Value s : r) {
+      if (consp(s)) {
+        Value l = s;
+        for (; consp(l); l = XCDR(l)) xs.push_back(XCAR(l));
+        if (!nilp(l)) wrong_type(Qlistp, l);
+      } else for_each_elt(s, [&](Value x) { xs.push_back(x); });
+    }
     Value v = make_vector(int64_t(xs.size()), Qnil);
     std::copy(xs.begin(), xs.end(), xvector(v)->items());
     return v;

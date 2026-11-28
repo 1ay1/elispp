@@ -480,8 +480,8 @@ EL_INIT(init_strings) {
     }
     return r;
   });
-  DEFUN("format", (Rest r) -> Value { return Fformat(r.p, r.n, false); });
-  DEFUN("format-message", (Rest r) -> Value { return Fformat(r.p, r.n, true); });
+  DEFUN("format", (Value, Rest r) -> Value { return Fformat(r.p - 1, r.n + 1, false); });
+  DEFUN("format-message", (Value, Rest r) -> Value { return Fformat(r.p - 1, r.n + 1, true); });
   DEFUN("string-equal", (Value a, Value b) -> bool {
     a = string_or_symbol(a);
     b = string_or_symbol(b);
@@ -525,6 +525,7 @@ EL_INIT(init_strings) {
     return true;
   });
   DEFUN("compare-strings", (Str a, Value s1, Value e1, Str b, Value s2, Value e2, Opt<Value> ic) -> Value {
+    for (Value v : {s1, e1, s2, e2}) if (!nilp(v) && !fixnump(v)) wrong_type(Qintegerp, v);
     std::vector<int64_t> x = string_to_chars(a.value()), y = string_to_chars(b.value());
     int64_t a0 = nilp(s1) ? 0 : xfixnum(s1), a1 = nilp(e1) ? int64_t(x.size()) : std::min<int64_t>(xfixnum(e1), int64_t(x.size()));
     int64_t b0 = nilp(s2) ? 0 : xfixnum(s2), b1 = nilp(e2) ? int64_t(y.size()) : std::min<int64_t>(xfixnum(e2), int64_t(y.size()));
@@ -647,6 +648,10 @@ EL_INIT(init_strings) {
     int64_t st = start ? as<Fixnum>(*start).get() : 0;
     if (st < 0 || st > hay->size) args_out_of_range(hay, *start);
     std::vector<int64_t> n = string_to_chars(needle), h = string_to_chars(hay);
+    auto raw = [](Value s, std::vector<int64_t>& v) {
+      if (!xstring(s)->multibyte()) for (auto& c : v) if (c >= 0x80 && c < 0x100) c += 0x3FFF00;
+    };
+    raw(needle, n); raw(hay, h);
     auto it = std::search(h.begin() + st, h.end(), n.begin(), n.end());
     if (it == h.end() && !n.empty()) return Qnil;
     return make_fixnum(int64_t(it - h.begin()));

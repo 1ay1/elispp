@@ -633,7 +633,7 @@ EL_INIT_PRIO(init_coding, 40) {
     int64_t lines = 0, longest = 0, cur = 0, total = 0;
     for (char32_t c : b->text) {
       if (c == U'\n') { ++lines; longest = std::max(longest, cur); total += cur; cur = 0; }
-      else ++cur;
+      else cur += (c < 0x80 || c >= 0x3FFF80) ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : c < 0x200000 ? 4 : 5;
     }
     if (cur) { ++lines; longest = std::max(longest, cur); total += cur; }
     return list3(make_fixnum(lines), make_fixnum(longest), make_float(lines ? double(total) / double(lines) : 0.0));

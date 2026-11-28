@@ -104,6 +104,7 @@ EL_INIT(init_misc) {
   DEFUN("line-number-at-pos", (Opt<Value> pos, Opt<Value> absolute) -> int64_t {
     BufferObj* b = current_buffer();
     int64_t p = pos ? position_arg(*pos) : b->pt;
+    if (p < b->begv || p > b->zv) args_out_of_range(make_fixnum(p), make_fixnum(b->begv));
     int64_t start = absolute ? 1 : b->begv, n = 1;
     for (int64_t q = start; q < p && q < b->z(); ++q) if (b->text[size_t(q - 1)] == U'\n') ++n;
     return n;
