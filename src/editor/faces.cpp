@@ -123,6 +123,101 @@ static void check_attr_value(int idx, Value attr, Value v) {
   (void)attr;
 }
 
+// face_inheritance_cycle: would FACE (an :inherit value) reach CHILD?
+static bool inheritance_cycle(Value frame, Value face, Value child, int depth = 0) {
+  if (depth > 100) return true;
+  if (consp(face)) {
+    for (Value t = face; consp(t); t = XCDR(t)) {
+      Value p = XCAR(t);
+      if (p == child) return true;
+      if (!nilp(p) && !unspecifiedp(p) && p != Q<"reset"> && inheritance_cycle(frame, p, child, depth + 1))
+        return true;
+    }
+    return false;
+  }
+  if (!symbolp(face) || nilp(face)) return false;
+  Value v = lface(face, frame, false);
+  if (!vectorp(v)) return false;
+  Value parent = xvector(v)->items()[16];
+  if (parent == face || parent == child) return true;
+  if (!nilp(parent) && !unspecifiedp(parent) && parent != Q<"reset">)
+    return inheritance_cycle(frame, parent, child, depth + 1);
+  return false;
+}
+
+// ---- colors (xfaces.c parse_color_spec / tty_defined_color)
+struct Rgb { long r = 0, g = 0, b = 0; };
+static bool parse_hex_comp(const char* s, const char* e, long& dst) {
+  int n = int(e - s);
+  if (n <= 0 || n > 4) return false;
+  long val = 0;
+  for (; s < e; ++s) {
+    int d;
+    if (*s >= '0' && *s <= '9') d = *s - '0';
+    else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+    else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+    else return false;
+    val = (val << 4) | d;
+  }
+  long maxval = (1L << (n * 4)) - 1;
+  dst = (unsigned long)val * 65535 / maxval;
+  return true;
+}
+static bool parse_float_comp(const char* s, const char* e, long& dst) {
+  for (const char* p = s; p < e; ++p)
+    if (!((*p >= '0' && *p <= '9') || *p == '.' || *p == '+' || *p == '-' || *p == 'e' || *p == 'E')) return false;
+  char* end;
+  double x = strtod(s, &end);
+  if (end == e && 0 <= x && x <= 1) { dst = lrint(x * 65535); return true; }
+  return false;
+}
+static bool parse_color_spec(const char* spec, Rgb& c) {
+  int len = int(strlen(spec));
+  if (spec[0] == '#') {
+    if ((len - 1) % 3 == 0) {
+      int n = (len - 1) / 3;
+      return parse_hex_comp(spec + 1, spec + 1 + n, c.r) && parse_hex_comp(spec + 1 + n, spec + 1 + 2 * n, c.g) &&
+             parse_hex_comp(spec + 1 + 2 * n, spec + 1 + 3 * n, c.b);
+    }
+    return false;
+  }
+  bool rgbi = strncmp(spec, "rgbi:", 5) == 0;
+  if (!rgbi && strncmp(spec, "rgb:", 4) != 0) return false;
+  const char* s1 = spec + (rgbi ? 5 : 4);
+  const char* e1 = strchr(s1, '/');
+  if (!e1) return false;
+  const char* s2 = e1 + 1;
+  const char* e2 = strchr(s2, '/');
+  if (!e2) return false;
+  const char* s3 = e2 + 1;
+  const char* e3 = spec + len;
+  auto f = rgbi ? parse_float_comp : parse_hex_comp;
+  return f(s1, e1, c.r) && f(s2, e2, c.g) && f(s3, e3, c.b);
+}
+static bool parse_rgb_list(Value l, Rgb& c) {
+  long* f[3] = {&c.r, &c.g, &c.b};
+  for (int i = 0; i < 3; ++i) {
+    if (!consp(l) || !fixnump(XCAR(l))) return false;
+    *f[i] = long(xfixnum(XCAR(l)));
+    l = XCDR(l);
+  }
+  return true;
+}
+// tty_lookup_color + tty_defined_color in batch (the initial terminal).
+static bool tty_defined_color(Value color, Rgb& c) {
+  if (!stringp(color)) return false;
+  std::string s(xstring(color)->sv());
+  if (s == "unspecified-fg" || s == "unspecified-bg") return true;
+  if (nilp(funcall_lisp(Q<"fboundp">, {Q<"tty-color-desc">}))) return false;
+  Value d = funcall_lisp(Q<"tty-color-desc">, {color, Qnil});
+  if (consp(d) && consp(XCDR(d))) {
+    if (!fixnump(XCAR(XCDR(d)))) return false;
+    return parse_rgb_list(XCDR(XCDR(d)), c);
+  }
+  if (nilp(find_symbol_value(Q<"tty-defined-color-alist">))) return parse_color_spec(s.c_str(), c);
+  return false;
+}
+
 static Value set_lface_attr(Value face, Value attr, Value value, Value frame) {
   face = resolve_face(face);
   int idx = attr_index(attr);
@@ -130,6 +225,11 @@ static Value set_lface_attr(Value face, Value attr, Value value, Value frame) {
   else if (idx == -3) { attr = Q<":slant">; idx = 6; value = nilp(value) ? Q<"normal"> : Q<"italic">; }
   if (idx < 0) xsignal2(Qerror, make_string_auto("Invalid face attribute name"), attr);
   check_attr_value(idx, attr, value);
+  if (idx == 16 && !unspecifiedp(value) && value != Q<"reset">) {
+    Value cf = (frame == Qt || fixnump(frame)) ? Qt : frame;
+    if (value == face || inheritance_cycle(cf, value, face))
+      xsignal2(Qerror, make_string_auto("Face inheritance results in inheritance cycle"), value);
+  }
   auto set_in = [&](Value v) { if (vectorp(v)) xvector(v)->items()[idx] = value; };
   if (frame == Qt) {
     Value v = lface(face, Qt, false);
@@ -254,18 +354,41 @@ EL_INIT_PRIO(init_faces, 130) {
   DEFUN("internal-set-lisp-face-attribute-from-resource", (Value face, Value attr, Value v, Opt<Value> f) -> Value { return face; });
   DEFUN("display-supports-face-attributes-p", (Value attrs, Opt<Value> display) -> bool { return false; });
   DEFUN("clear-face-cache", (Opt<Value> all) -> Value { elispp::host().face_changed(Qnil, Qt); return Qnil; });
-  DEFUN("x-list-fonts", (Value pattern, Rest r) -> Value { return Qnil; });
+  DEFUN("x-list-fonts", (Value pattern, Rest r) -> Value { error("Window system is not in use or not initialized"); });
   DEFUN("x-family-fonts", (Opt<Value> family, Opt<Value> frame) -> Value { return Qnil; });
-  DEFUN("color-gray-p", (Value color, Opt<Value> frame) -> bool { return false; });
-  DEFUN("color-supported-p", (Value color, Opt<Value> frame, Opt<Value> bg) -> bool { return false; });
-  DEFUN("color-distance", (Value a, Value b, Opt<Value> frame, Opt<Value> metric) -> int64_t { return 0; });
+  DEFUN("color-gray-p", (Str color, Opt<Value> frame) -> bool {
+    Rgb c;
+    if (!tty_defined_color(color, c)) return false;
+    auto ab = [](long x) { return x < 0 ? -x : x; };
+    return (c.r < 5000 && c.g < 5000 && c.b < 5000) ||
+           (ab(c.r - c.g) < std::max(c.r, c.g) / 20 && ab(c.g - c.b) < std::max(c.g, c.b) / 20 &&
+            ab(c.b - c.r) < std::max(c.b, c.r) / 20);
+  });
+  DEFUN("color-supported-p", (Str color, Opt<Value> frame, Opt<Value> bg) -> bool {
+    Rgb c;
+    return tty_defined_color(color, c);
+  });
+  DEFUN("color-distance", (Value a, Value b, Opt<Value> frame, Opt<Value> metric) -> Value {
+    Rgb x, y;
+    auto get = [](Value v, Rgb& c) {
+      if (consp(v)) return parse_rgb_list(v, c);
+      if (stringp(v)) return tty_defined_color(v, c);
+      wrong_type(Qstringp, v);
+    };
+    if (!get(a, x)) xsignal2(Qerror, make_string_auto("Invalid color"), a);
+    if (!get(b, y)) xsignal2(Qerror, make_string_auto("Invalid color"), b);
+    if (metric && !nilp(*metric))
+      return funcall_lisp(*metric, {list3(make_fixnum(x.r), make_fixnum(x.g), make_fixnum(x.b)),
+                                    list3(make_fixnum(y.r), make_fixnum(y.g), make_fixnum(y.b))});
+    long long r = x.r - y.r, g = x.g - y.g, bb = x.b - y.b, rm = (x.r + y.r) >> 1;
+    return make_fixnum(((((2 * 65536 + rm) * r * r) >> 16) + 4 * g * g +
+                        (((2 * 65536 + 65535 - rm) * bb * bb) >> 16)) >> 16);
+  });
   DEFUN("color-values-from-color-spec", (Str spec) -> Value {
+    Rgb c;
     std::string s(spec->sv());
-    if (s.size() == 7 && s[0] == '#') {
-      auto h = [&](size_t i) { return int64_t(std::stoi(s.substr(i, 2), nullptr, 16)) * 257; };
-      return list3(make_fixnum(h(1)), make_fixnum(h(3)), make_fixnum(h(5)));
-    }
-    return Qnil;
+    if (!parse_color_spec(s.c_str(), c)) return Qnil;
+    return list3(make_fixnum(c.r), make_fixnum(c.g), make_fixnum(c.b));
   });
   DEFUN("tty-color-alist-internal-placeholder", () -> Value { return Qnil; });
 }

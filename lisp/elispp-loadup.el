@@ -43,6 +43,11 @@
 
 (setq elispp-loadup-failures (nreverse elispp-loadup-failures))
 
+;; startup.el's `command-line' registers the default TTY colors.
+(when (fboundp 'tty-register-default-colors)
+  (condition-case err (tty-register-default-colors)
+    (error (push (cons "tty-colors" err) elispp-loadup-failures))))
+
 ;; startup.el's `command-line': variables whose standard value depends on
 ;; the runtime context (`custom-initialize-delay') stay unbound until now.
 ;; Re-evaluate them in load order, then flip the list to t so later
