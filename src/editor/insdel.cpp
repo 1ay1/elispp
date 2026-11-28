@@ -37,13 +37,20 @@ static bool inhibit_read_only_for(Value prop_value) {
   return false;
 }
 
-static void barf_if_read_only(BufferObj* b) {
-  if (truthy(find_symbol_value(Q<"buffer-read-only">)) && !truthy(find_symbol_value(Q<"inhibit-read-only">)))
+// Fbarf_if_buffer_read_only: POS (1-based) may carry an inhibit-read-only property.
+static void barf_if_read_only(BufferObj* b, int64_t pos = 0) {
+  if (truthy(find_symbol_value(Q<"buffer-read-only">)) && !truthy(find_symbol_value(Q<"inhibit-read-only">))) {
+    if (pos >= 1 && pos < b->z() && !b->props.empty() &&
+        !nilp(textget(b->props.plist_at(pos - 1), Q<"inhibit-read-only">)))
+      return;
     xsignal1(Q<"buffer-read-only">, buffer_value_of(b));
+  }
 }
 
 static void check_text_read_only(BufferObj* b, int64_t start, int64_t end) {
-  if (b->props.empty() || find_symbol_value(Q<"inhibit-read-only">) == Qt) return;
+  if (b->props.empty()) return;
+  Value inh = find_symbol_value(Q<"inhibit-read-only">);
+  if (start == end && !(nilp(inh) || consp(inh))) return;
   if (start == end) {
     // Insertion: blocked by sticky read-only text on either side.
     if (start > 1) {
@@ -64,14 +71,21 @@ static void check_text_read_only(BufferObj* b, int64_t start, int64_t end) {
     }
     return;
   }
+  // verify_interval_modification, deletion/replacement case.
+  bool buffer_ro = !nilp(find_symbol_value(Q<"buffer-read-only">)) && nilp(inh);
+  int64_t p = start - 1;
   for (const PropRun& r : b->props.runs) {
     if (r.end <= start - 1 || r.start >= end - 1) continue;
+    if (r.start > p) break;  // gap (shouldn't happen: runs partition the text)
     Value ro = textget(r.plist, Q<"read-only">);
-    if (!nilp(ro) && !inhibit_read_only_for(ro)) {
-      Value data = stringp(ro) ? list1(ro) : Qnil;
-      xsignal(Q<"text-read-only">, data);
-    }
+    bool implied = nilp(ro) || (!nilp(inh) && !consp(inh));
+    bool express = !nilp(textget(r.plist, Q<"inhibit-read-only">)) ||
+                   (!nilp(ro) && consp(inh) && !nilp(memq_value(ro, inh)));
+    if (!implied && !express) xsignal(Q<"text-read-only">, stringp(ro) ? list1(ro) : Qnil);
+    else if (!express && buffer_ro) xsignal1(Q<"buffer-read-only">, buffer_value_of(b));
+    p = r.end;
   }
+  if (p < end - 1 && buffer_ro) xsignal1(Q<"buffer-read-only">, buffer_value_of(b));
 }
 
 // ------------------------------------------------------------ undo
@@ -161,7 +175,7 @@ static bool hooks_inhibited() { return truthy(find_symbol_value(Q<"inhibit-modif
 
 void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change) {
   CurrentBuffer cb(b);
-  barf_if_read_only(b);
+  barf_if_read_only(b, start);
   check_text_read_only(b, start, end);
   if (hooks_inhibited()) return;
   if (b->modiff <= b->save_modiff) run_change_hook(Q<"first-change-hook">, {});
