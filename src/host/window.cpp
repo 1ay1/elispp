@@ -705,6 +705,16 @@ EL_INIT_PRIO(init_windows, 125) {
     return Qnil;
   });
   DEFUN("window-dedicated-p", (Opt<Value> w) -> Value { return live_window(w.value_or(Qnil))->dedicated; });
+  // Cursor visibility (blink-cursor-mode toggles it); redisplay reads cursor_off.
+  DEFUN("internal-show-cursor", (Value w, Value show) -> Value {
+    WindowObj* x = live_window(w);
+    if (x->cursor_off != nilp(show)) {
+      x->cursor_off = nilp(show);
+      notify_host(x->frame);
+    }
+    return Qnil;
+  });
+  DEFUN("internal-show-cursor-p", (Opt<Value> w) -> bool { return !live_window(w.value_or(Qnil))->cursor_off; });
   DEFUN("set-window-dedicated-p", (Value w, Value flag) -> Value { return live_window(w)->dedicated = flag; });
   DEFUN("window-parameters", (Opt<Value> w) -> Value { return funcall_lisp(Q<"copy-alist">, {valid_window(w.value_or(Qnil))->parameters}); });
   DEFUN("window-parameter", (Value w, Value p) -> Value {

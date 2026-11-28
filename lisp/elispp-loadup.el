@@ -42,3 +42,15 @@
          (message "loadup: %s: %s" f (error-message-string err)))))))
 
 (setq elispp-loadup-failures (nreverse elispp-loadup-failures))
+
+;; startup.el's `command-line': variables whose standard value depends on
+;; the runtime context (`custom-initialize-delay') stay unbound until now.
+;; Re-evaluate them in load order, then flip the list to t so later
+;; defcustoms initialize immediately (bug#47072), exactly as Emacs does.
+(when (listp custom-delayed-init-variables)
+  (dolist (var (reverse custom-delayed-init-variables))
+    (condition-case err
+        (custom-reevaluate-setting var)
+      (error
+       (push (cons (format "delayed-init %s" var) err) elispp-loadup-failures)))))
+(setq custom-delayed-init-variables t)

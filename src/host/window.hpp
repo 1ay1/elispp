@@ -23,6 +23,7 @@ struct WindowObj final : NativeObj {
   bool mini = false;
   bool live_ = false;          // was ever a live window
   bool deleted = false;
+  bool cursor_off = false;     // internal-show-cursor
   Value start = Qnil, pointm = Qnil, old_pointm = Qnil;   // markers
   int64_t left_col = 0, top_line = 0, total_cols = 0, total_lines = 0;
   Value normal_cols = Qnil, normal_lines = Qnil;          // floats

@@ -26,3 +26,8 @@
 (with-temp-buffer (insert "foo bar\nbaz") (list (count-lines 1 (point-max)) (count-words 1 (point-max))))
 (progn (require 'ring) (let ((r (make-ring 3))) (ring-insert r 1) (ring-insert r 2) (ring-elements r)))
 (string-trim (with-output-to-string (princ (format "%S" (list 1.5 'sym "str")))))
+(list custom-delayed-init-variables (stringp user-mail-address) (equal (system-name) (car (split-string (shell-command-to-string "uname -n")))))
+(progn (require 'package) (list (stringp package-user-dir) (stringp package-gnupghome-dir)))
+(list (equal default-directory (with-temp-buffer default-directory)) (local-variable-p 'default-directory))
+(with-temp-buffer (list (markerp (mark-marker)) (eq (mark-marker) (mark-marker)) (marker-position (mark-marker)) (progn (insert "abc") (set-mark 2) (mark))))
+(list (internal-show-cursor-p) (progn (internal-show-cursor nil nil) (internal-show-cursor-p)) (progn (internal-show-cursor nil t) (internal-show-cursor-p)))

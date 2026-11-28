@@ -54,6 +54,13 @@ static std::string cwd() {
   return std::string(buf) + "/";
 }
 
+// sysdep.c init_system_name: the node name, as uname/gethostname reports it.
+static std::string host_name() {
+  char buf[256] = {};
+  if (gethostname(buf, sizeof buf - 1) != 0 || !*buf) return "localhost";
+  return buf;
+}
+
 std::string expand_file_name(std::string name, std::string dir) {
   if (name.starts_with("~")) {
     const char* home = std::getenv("HOME");
@@ -286,7 +293,7 @@ EL_INIT(init_load) {
   defvar_lisp("system-configuration", make_string_auto("x86_64-pc-linux-gnu"));
   defvar_lisp("system-configuration-options", make_string_auto(""));
   defvar_lisp("system-configuration-features", make_string_auto("GMP ZLIB"));
-  defvar_lisp("system-name", make_string_auto("localhost"));
+  defvar_lisp("system-name", make_string_auto(host_name()));
   defvar_lisp("window-system", Qnil);
   defvar_lisp("initial-window-system", Qnil);
   defvar_lisp("invocation-name", make_string_auto("elispp"));
