@@ -1,6 +1,13 @@
 // prims/fns_extra.cpp — remaining fns.c / data.c / editfns.c / casefiddle.c primitives.
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cerrno>
+#include <clocale>
+#include <cstring>
+#include <cwctype>
+#include <locale.h>
+#include <wchar.h>
+#include <string>
 #include <algorithm>
 #include <unistd.h>
 #include <cmath>
@@ -60,7 +67,50 @@ int64_t scan_words(int64_t from, int64_t count) {
   return p;
 }
 
+// fns.c/sysdep.c str_collate: wcscoll in LOCALE (or the current LC_COLLATE
+// locale), optionally case-folded with towlower.
+static int str_collate(Value a, Value b, Value locale, Value ic) {
+  if (symbolp(a)) a = xsymbol(a)->name;
+  if (symbolp(b)) b = xsymbol(b)->name;
+  as<String>(a);
+  as<String>(b);
+  if (!nilp(locale)) as<String>(locale);
+  auto wide = [](Value s) {
+    std::wstring w;
+    for (int64_t c : string_to_chars(s)) w.push_back(wchar_t(c));
+    return w;
+  };
+  std::wstring p1 = wide(a), p2 = wide(b);
+  int res, err;
+  if (stringp(locale)) {
+    std::string ln(xstring(locale)->sv());
+    locale_t loc = newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, ln.c_str(), locale_t(0));
+    if (!loc) error("Invalid locale %s: %s", ln.c_str(), strerror(errno));
+    if (!nilp(ic)) {
+      for (wchar_t& c : p1) c = wchar_t(towlower_l(wint_t(c), loc));
+      for (wchar_t& c : p2) c = wchar_t(towlower_l(wint_t(c), loc));
+    }
+    errno = 0;
+    res = wcscoll_l(p1.c_str(), p2.c_str(), loc);
+    err = errno;
+    freelocale(loc);
+  } else {
+    if (!nilp(ic)) {
+      for (wchar_t& c : p1) c = wchar_t(towlower(wint_t(c)));
+      for (wchar_t& c : p2) c = wchar_t(towlower(wint_t(c)));
+    }
+    errno = 0;
+    res = wcscoll(p1.c_str(), p2.c_str());
+    err = errno;
+  }
+  if (err) error("Invalid string for collation: %s", strerror(err));
+  return res;
+}
+
 EL_INIT(init_fns_extra) {
+  // emacs.c main: the locale comes from the environment (collation, ctype).
+  setlocale(LC_ALL, "");
+  setlocale(LC_NUMERIC, "C");   // Emacs keeps C numeric formatting
   defvar_lisp("words-include-escapes", Qnil);
 
   DEFUN("backward-prefix-chars", () -> Value {
@@ -265,10 +315,10 @@ EL_INIT(init_fns_extra) {
   });
   DEFUN("char-equal-placeholder", () -> Value { return Qnil; });
   DEFUN("string-collate-lessp", (Value a, Value b, Opt<Value> locale, Opt<Value> ic) -> bool {
-    return !nilp(funcall_lisp(Q<"string-lessp">, {a, b}));
+    return str_collate(a, b, locale.value_or(Qnil), ic.value_or(Qnil)) < 0;
   });
   DEFUN("string-collate-equalp", (Value a, Value b, Opt<Value> locale, Opt<Value> ic) -> bool {
-    return !nilp(funcall_lisp(Q<"string-equal">, {a, b}));
+    return str_collate(a, b, locale.value_or(Qnil), ic.value_or(Qnil)) == 0;
   });
   DEFUN("byte-to-string", (Value b) -> Value {
     int64_t v = as<Fixnum>(b).get();

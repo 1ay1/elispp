@@ -301,11 +301,12 @@ static Value backtrace_frame_apply(Value function, size_t i) {
 
 EL_INIT_PRIO(init_control, 20) {
   define_errors();
-  for (const char* sf : {"and", "catch", "cond", "condition-case", "defconst", "defvar", "function", "if",
-                         "inline", "interactive", "let", "let*", "or", "prog1", "progn", "quote",
-                         "save-current-buffer", "save-excursion", "save-restriction", "setq", "unwind-protect",
-                         "while"})
-    register_subr(sf, special_form_trampoline, 0, UNEVALLED);
+  static const std::pair<const char*, int> special_forms[] = {
+      {"and", 0}, {"catch", 1}, {"cond", 0}, {"condition-case", 2}, {"defconst", 2}, {"defvar", 1},
+      {"function", 1}, {"if", 2}, {"inline", 0}, {"interactive", 0}, {"let", 1}, {"let*", 1}, {"or", 0},
+      {"prog1", 1}, {"progn", 0}, {"quote", 1}, {"save-current-buffer", 0}, {"save-excursion", 0},
+      {"save-restriction", 0}, {"setq", 0}, {"unwind-protect", 1}, {"while", 1}};
+  for (auto& [sf, min] : special_forms) register_subr(sf, special_form_trampoline, int16_t(min), UNEVALLED);
 
   defvar_int("max-lisp-eval-depth", &max_lisp_eval_depth);
   defvar_lisp("max-specpdl-size", make_fixnum(2500));

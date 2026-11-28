@@ -103,8 +103,11 @@ EL_INIT(init_misc) {
   DEFUN("pos-eol", (Opt<Value> n) -> int64_t { return line_edge(n ? as<Fixnum>(*n).get() : 1, true); });
   DEFUN("line-number-at-pos", (Opt<Value> pos, Opt<Value> absolute) -> int64_t {
     BufferObj* b = current_buffer();
-    int64_t p = pos ? position_arg(*pos) : b->pt;
-    int64_t start = absolute ? 1 : b->begv, n = 1;
+    int64_t p = pos && !nilp(*pos) ? position_arg(*pos) : b->pt;
+    bool abs = absolute && !nilp(*absolute);
+    int64_t start = abs ? 1 : b->begv, n = 1;
+    // fns.c: position outside the (accessible or whole) buffer is an error.
+    if (p < start || p > (abs ? b->z() : b->zv)) xsignal3(Qargs_out_of_range, make_fixnum(p), make_fixnum(start), make_fixnum(abs ? b->z() : b->zv));
     for (int64_t q = start; q < p && q < b->z(); ++q) if (b->text[size_t(q - 1)] == U'\n') ++n;
     return n;
   });

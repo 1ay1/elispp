@@ -23,7 +23,9 @@ static void for_each_elt(Value seq, F&& f) {
   match(
       seq,
       [&](Ref<List> l) {
-        for (Value x = l; consp(x); x = XCDR(x)) f(XCAR(x));
+        Value x = l;
+        for (TailCheck tc(l); consp(x); x = XCDR(x), tc.step(x)) f(XCAR(x));
+        if (!nilp(x)) wrong_type(Qlistp, l);
       },
       [&](Ref<Vector> v) {
         for (uint64_t i = 0; i < v->size; ++i) f(v->items()[i]);

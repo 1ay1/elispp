@@ -7,6 +7,7 @@
 #include "io/print.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
+#include "prims/tail.hpp"
 
 namespace el {
 
@@ -127,10 +128,14 @@ Value Fconcat(Value* args, int64_t n) {
     else if (consp(a) || vectorp(a)) {
       auto chk = [&](Value c) {
         if (!fixnump(c) || xfixnum(c) < 0 || xfixnum(c) > MAX_CHAR) wrong_type(Qcharacterp, c);
-        if (xfixnum(c) >= 0x80) mb = true;
+        // fns.c concat_to_string: raw-byte chars don't force a multibyte result.
+        if (xfixnum(c) >= 0x80 && !char_byte8_p(xfixnum(c))) mb = true;
       };
-      if (consp(a)) for (Value l = a; consp(l); l = XCDR(l)) chk(XCAR(l));
-      else for (uint64_t k = 0; k < xvector(a)->size; ++k) chk(xvector(a)->items()[k]);
+      if (consp(a)) {
+        Value l = a;
+        for (TailCheck tc(a); consp(l); l = XCDR(l), tc.step(l)) chk(XCAR(l));
+        if (!nilp(l)) wrong_type(Qlistp, a);
+      } else for (uint64_t k = 0; k < xvector(a)->size; ++k) chk(xvector(a)->items()[k]);
     } else if (!nilp(a)) wrong_type(Qsequencep, a);
   }
   std::string out;
@@ -152,7 +157,7 @@ Value Fconcat(Value* args, int64_t n) {
     } else {
       auto put = [&](Value c) {
         if (mb) append_char(out, xfixnum(c));
-        else out.push_back(char(xfixnum(c)));
+        else out.push_back(char(char_byte8_p(xfixnum(c)) ? char_to_byte8(xfixnum(c)) : xfixnum(c)));
         ++charpos;
       };
       if (consp(a)) for (Value l = a; consp(l); l = XCDR(l)) put(XCAR(l));
@@ -496,20 +501,33 @@ EL_INIT(init_strings) {
   });
   DEFUN("compare-strings", (Str a, Value s1, Value e1, Str b, Value s2, Value e2, Opt<Value> ic) -> Value {
     std::vector<int64_t> x = string_to_chars(a.value()), y = string_to_chars(b.value());
-    int64_t a0 = nilp(s1) ? 0 : xfixnum(s1), a1 = nilp(e1) ? int64_t(x.size()) : std::min<int64_t>(xfixnum(e1), int64_t(x.size()));
-    int64_t b0 = nilp(s2) ? 0 : xfixnum(s2), b1 = nilp(e2) ? int64_t(y.size()) : std::min<int64_t>(xfixnum(e2), int64_t(y.size()));
-    if (a0 < 0) a0 += int64_t(x.size());
-    if (b0 < 0) b0 += int64_t(y.size());
-    if (a1 < 0) a1 += int64_t(x.size());
-    if (b1 < 0) b1 += int64_t(y.size());
-    if (a0 > a1 || a0 < 0) args_out_of_range(a.value(), s1);
-    if (b0 > b1 || b0 < 0) args_out_of_range(b.value(), s2);
+    // As multibyte: a unibyte string's bytes >= 0x80 are raw bytes.
+    if (!a->multibyte()) for (int64_t& c : x) if (c >= 0x80) c += 0x3FFF00;
+    if (!b->multibyte()) for (int64_t& c : y) if (c >= 0x80) c += 0x3FFF00;
+    // fns.c: too-large positive ends are clamped, then validate_subarray.
+    if (fixnump(e1) && int64_t(x.size()) < xfixnum(e1)) e1 = make_fixnum(int64_t(x.size()));
+    if (fixnump(e2) && int64_t(y.size()) < xfixnum(e2)) e2 = make_fixnum(int64_t(y.size()));
+    auto validate = [](Value arr, Value from, Value to, int64_t size, int64_t* f, int64_t* t) {
+      if (fixnump(from)) { *f = xfixnum(from); if (*f < 0) *f += size; }
+      else if (nilp(from)) *f = 0;
+      else wrong_type(Qintegerp, from);
+      if (fixnump(to)) { *t = xfixnum(to); if (*t < 0) *t += size; }
+      else if (nilp(to)) *t = size;
+      else wrong_type(Qintegerp, to);
+      if (!(0 <= *f && *f <= *t && *t <= size)) xsignal3(Qargs_out_of_range, arr, from, to);
+    };
+    int64_t a0, a1, b0, b1;
+    validate(a.value(), s1, e1, int64_t(x.size()), &a0, &a1);
+    validate(b.value(), s2, e2, int64_t(y.size()), &b0, &b1);
+    bool fold = ic && !nilp(*ic);
     int64_t i = a0, j = b0;
     while (i < a1 && j < b1) {
       int64_t p = x[size_t(i)], q = y[size_t(j)];
-      if (ic) { p = upcase_char(p); q = upcase_char(q); }
-      if (p != q) return make_fixnum(p < q ? -(i - a0 + 1) : (i - a0 + 1));
       ++i; ++j;
+      if (p == q) continue;
+      if (fold) { p = upcase_char(p); q = upcase_char(q); }
+      if (p == q) continue;
+      return make_fixnum(p < q ? -(i - a0) : (i - a0));
     }
     if (i < a1) return make_fixnum(i - a0 + 1);
     if (j < b1) return make_fixnum(-(i - a0 + 1));
@@ -620,6 +638,12 @@ EL_INIT(init_strings) {
     int64_t st = start ? as<Fixnum>(*start).get() : 0;
     if (st < 0 || st > hay->size) args_out_of_range(hay, *start);
     std::vector<int64_t> n = string_to_chars(needle), h = string_to_chars(hay);
+    // fns.c: a unibyte string's bytes >= 0x80 are raw bytes ("\377" does not
+    // match "ÿ" in a multibyte string).
+    if (needle->multibyte() != hay->multibyte()) {
+      if (!needle->multibyte()) for (int64_t& c : n) if (c >= 0x80) c += 0x3FFF00;
+      if (!hay->multibyte()) for (int64_t& c : h) if (c >= 0x80) c += 0x3FFF00;
+    }
     auto it = std::search(h.begin() + st, h.end(), n.begin(), n.end());
     if (it == h.end() && !n.empty()) return Qnil;
     return make_fixnum(int64_t(it - h.begin()));
