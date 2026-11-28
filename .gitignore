@@ -4,3 +4,4 @@ compile_commands.json
 *.elc
 .cache/
 perf.data*
+.agentty/
