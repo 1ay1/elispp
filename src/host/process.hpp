@@ -1,0 +1,69 @@
+// host/process.hpp — shared state of the process subsystem (process.cpp,
+// netproc.cpp, pty.cpp) and the event loop's fd registration API.
+//
+// FD REGISTRATION API
+//   Any subsystem that owns a file descriptor (gnutls sessions, inotify,
+//   D-Bus, ...) can have the single event loop (wait_events, used by
+//   accept-process-output / sit-for / sleep-for and Runtime::dispatch_events)
+//   watch it:
+//
+//     int id = el::register_fd(fd, POLLIN, [](int fd, short revents) { ... });
+//     el::unregister_fd(id);
+//
+//   The callback runs on the Lisp thread from inside the event loop and may
+//   call Lisp (funcall_lisp etc.); it must not block. It may unregister
+//   itself. A registered fd that becomes ready counts as "events handled",
+//   so accept-process-output without a process returns t after it ran.
+//   Process fds are polled internally and do not go through this table.
+#pragma once
+#include <sys/types.h>
+#include <functional>
+#include <string>
+#include <vector>
+#include "gc/heap.hpp"
+
+namespace el {
+
+struct Tracer;
+
+int register_fd(int fd, short events, std::function<void(int fd, short revents)> cb);
+void unregister_fd(int id);
+
+// A process object (PVec::Process). Kind distinguishes subprocesses from
+// pipe/network/serial processes (process-type).
+struct ProcObj final : NativeObj {
+  Value name = Qnil, command = Qnil, buffer = Qnil, mark = Qnil, filter = Qnil, sentinel = Qnil;
+  Value plist = Qnil, self = Qnil, coding = Qnil, stderr_target = Qnil, contact = Qnil, log = Qnil;
+  Value datagram_address = Qnil;
+  enum class Kind { Real, Pipe, Network, Serial } kind = Kind::Real;
+  pid_t pid = -1;
+  int in_fd = -1, out_fd = -1, err_fd = -1;   // our ends: write to child / read from child
+  enum class St { Run, Stop, Exit, Signal, Closed, Open, Listen, Connect, Failed } status = St::Run;
+  int code = 0;
+  bool query_on_exit = true, status_changed = false, reaped = false;
+  bool server = false, datagram = false, inherit_coding = false;
+  std::string pending;          // undecoded bytes (partial UTF-8 sequences)
+  std::string tty_in, tty_out, tty_err;   // pty slave names per stream (process-tty-name)
+  std::string fail_msg;         // status message for Failed / network close
+  void trace(Tracer& t) override {
+    for (Value v : {name, command, buffer, mark, filter, sentinel, plist, coding, stderr_target, contact, log,
+                    datagram_address})
+      t.mark(v);
+  }
+};
+
+// process.cpp exports for the other process TUs.
+Value register_process(ProcObj* p);
+Value unique_process_name(Value name);
+Value plist_get_kw(const Value* args, int64_t n, const char* kw);
+ProcObj* proc_of(Value p);
+void run_filter(ProcObj* p, Value text);
+void run_sentinel_msg(ProcObj* p, Value msg);
+void init_process_mark(ProcObj* p);
+void set_nonblock(int fd);
+std::vector<Value>& process_table();
+
+// pty.cpp: open a pty master; returns master fd and sets SLAVE name, -1 on failure.
+int open_pty(std::string& slave);
+
+}  // namespace el
