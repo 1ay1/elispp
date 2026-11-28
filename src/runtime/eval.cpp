@@ -27,7 +27,11 @@ static LispSignal* sig_head = nullptr;
 static LispThrow* throw_head = nullptr;
 
 LispSignal::LispSignal(Value s, Value d) : sym(s), data(d), prev(sig_head) { sig_head = this; }
-LispSignal::LispSignal(const LispSignal& o) : sym(o.sym), data(o.data), prev(sig_head) { sig_head = this; }
+LispSignal::LispSignal(const LispSignal& o) : sym(o.sym), data(o.data), prev(sig_head), obj(o.obj), target(o.target) { sig_head = this; }
+Value LispSignal::err() const {
+  if (!nilp(obj)) return obj;
+  return const_cast<LispSignal*>(this)->obj = cons(sym, data);
+}
 LispSignal::~LispSignal() {
   LispSignal** pp = &sig_head;
   while (*pp && *pp != this) pp = &(*pp)->prev;
@@ -57,7 +61,7 @@ void mark_runtime_roots(Tracer& t) {
     t.mark(b.old);
   }
   for (auto& h : handlers) { t.mark(h.tag); t.mark(h.fn); }
-  for (LispSignal* s = sig_head; s; s = s->prev) { t.mark(s->sym); t.mark(s->data); }
+  for (LispSignal* s = sig_head; s; s = s->prev) { t.mark(s->sym); t.mark(s->data); t.mark(s->obj); }
   for (LispThrow* s = throw_head; s; s = s->prev) { t.mark(s->tag); t.mark(s->value); }
   for (BtFrame* b = bt_base; b < bt_top; ++b) t.mark(b->fn);
   t.mark(Vtoplevel_specials);
@@ -80,7 +84,9 @@ static bool in_handler_bind = false;
 
 void xsignal(Value sym, Value data) {
   // Emacs allows (signal ERROR-OBJECT nil) meaning (car . cdr).
-  if (nilp(sym) && consp(data)) { sym = XCAR(data); data = XCDR(data); }
+  Value obj = Qnil;
+  if (nilp(sym) && consp(data)) { obj = data; sym = XCAR(data); data = XCDR(data); }
+  GcRoot r0(obj);
   Value conditions = get(sym, Qerror_conditions);
   if (nilp(conditions) && !(sym == Qquit))
     xsignal2(Qerror, make_string_auto("Invalid error symbol"), sym);
@@ -101,23 +107,28 @@ void xsignal(Value sym, Value data) {
     }
   }
   // Run handler-bind handlers that are reached before any condition-case.
+  size_t target = size_t(-1);
   for (size_t i = handlers.size(); i-- > 0;) {
     Handler& h = handlers[i];
     if (h.kind == Handler::CondCase) {
       bool hit = false;
       for (Value s = h.tag; consp(s); s = XCDR(s))
         if (error_matches(conditions, XCAR(s))) { hit = true; break; }
-      if (hit) break;
+      if (hit) { target = i; break; }
     } else if (h.kind == Handler::HandlerBind && error_matches(conditions, h.tag)) {
       Value fn = h.fn;
       Handler saved = h;
       // Mask this and inner handlers while the handler runs.
       size_t keep = handlers.size();
-      std::vector<Handler> inner(handlers.begin() + ptrdiff_t(i), handlers.end());
-      handlers.resize(i);
+      // Mask the whole handler-bind group (down to its nil-tag sentinel).
+      size_t lo = i;
+      while (lo > 0 && handlers[lo - 1].kind == Handler::HandlerBind && !nilp(handlers[lo].tag)) --lo;
+      std::vector<Handler> inner(handlers.begin() + ptrdiff_t(lo), handlers.end());
+      handlers.resize(lo);
       try {
         GcRoot r1(sym), r2(data);
-        funcall_lisp(fn, {cons(sym, data)});
+        if (nilp(obj)) obj = cons(sym, data);
+        funcall_lisp(fn, {obj});
       } catch (...) {
         handlers.insert(handlers.end(), inner.begin(), inner.end());
         throw;
@@ -126,7 +137,10 @@ void xsignal(Value sym, Value data) {
       (void)keep; (void)saved;
     }
   }
-  throw LispSignal(sym, data);
+  LispSignal s(sym, data);
+  s.obj = obj;
+  s.target = target;
+  throw s;
 }
 void xsignal0(Value s) { xsignal(s, Qnil); }
 void xsignal1(Value s, Value a) { xsignal(s, list1(a)); }

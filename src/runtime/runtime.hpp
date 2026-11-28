@@ -10,9 +10,12 @@ namespace el {
 struct LispSignal {
   Value sym, data;
   LispSignal* prev;
+  Value obj = Qnil;   // the (SYM . DATA) object if already materialized
+  size_t target = size_t(-1);   // index in `handlers` of the condition-case chosen at signal time
   LispSignal(Value s, Value d);
   LispSignal(const LispSignal& o);
   ~LispSignal();
+  Value err() const;
 };
 struct LispThrow {
   Value tag, value;

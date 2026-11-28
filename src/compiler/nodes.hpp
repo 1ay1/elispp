@@ -301,8 +301,8 @@ struct NCondCase : Node {
       int32_t which = -1;
       for (int32_t i = 0; i < n->nh; ++i)
         if (error_matches(conditions, n->conds[i])) { which = i; break; }
-      if (which < 0) throw;
-      Value err = cons(e.sym, e.data);
+      if (which < 0 || e.target != st.hand) throw;
+      Value err = e.err();
       st.restore();
       if (n->slot >= 0) n->bind(f, err);
       Value r = EV(n->hbodies[which], f);

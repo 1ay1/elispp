@@ -389,6 +389,7 @@ EL_INIT_PRIO(init_control, 20) {
   });
   DEFUN("handler-bind-1", (Value bodyfun, Rest r) -> Value {
     HandlerState st;
+    handlers.push_back({Handler::HandlerBind, Qnil, Qnil});   // group sentinel; never matches
     for (int64_t i = r.n - 2; i >= 0; i -= 2)
       handlers.push_back({Handler::HandlerBind, r[i], r[i + 1]});
     Value v = funcall(bodyfun, nullptr, 0);

@@ -655,9 +655,9 @@ Value NBytecode::run(Node* n_, Frame* f) {
       Value conditions = get(e.sym, Qerror_conditions);
       size_t i = st.hs.size();
       while (i-- > 0)
-        if (!st.hs[i].is_catch && error_matches(conditions, st.hs[i].tag)) break;
+        if (!st.hs[i].is_catch && st.hs[i].ghand == e.target && error_matches(conditions, st.hs[i].tag)) break;
       if (i == size_t(-1)) { unwind_inline(st, 0); throw; }
-      Value err = cons(e.sym, e.data);
+      Value err = e.err();
       GcRoot keep(err);
       resume_at(st, i, err);
     }
