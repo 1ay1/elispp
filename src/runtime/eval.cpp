@@ -173,10 +173,28 @@ void xsignal3(Value s, Value a, Value b, Value c) { xsignal(s, list3(a, b, c)); 
 void wrong_type(Value pred, Value x) { xsignal2(Qwrong_type_argument, pred, x); }
 void args_out_of_range(Value a, Value b) { xsignal2(Qargs_out_of_range, a, b); }
 void error(const char* fmt, ...) {
+  // eval.c verror -> doprnt: ` and ' in the format text itself (not in %
+  // conversions) follow `text-quoting-style'.
+  Value style = funcall_lisp(Q<"text-quoting-style">, {});
+  std::string f2;
+  for (const char* p = fmt; *p; ++p) {
+    if (*p == '%' && p[1]) {
+      f2.push_back(*p++);
+      while (*p && !std::isalpha((unsigned char)*p) && *p != '%') f2.push_back(*p++);
+      while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 't' || *p == 'j') f2.push_back(*p++);
+      if (*p) f2.push_back(*p);
+      else break;
+      continue;
+    }
+    if (style == Q<"curve"> && *p == '`') f2 += "\u2018";
+    else if (style == Q<"curve"> && *p == '\'') f2 += "\u2019";
+    else if (style == Q<"straight"> && *p == '`') f2.push_back('\'');
+    else f2.push_back(*p);
+  }
   char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(buf, sizeof buf, fmt, ap);
+  vsnprintf(buf, sizeof buf, f2.c_str(), ap);
   va_end(ap);
   xsignal1(Qerror, make_string_auto(buf));
 }
@@ -563,10 +581,16 @@ Value call_subr(Subr* s, Value* args, int64_t n) {
   if (n < s->min_args || (s->max_args >= 0 && n > s->max_args)) [[unlikely]]
     xsignal2(Qwrong_number_of_arguments, make_vec_value(s), make_fixnum(n));
   if (s->max_args == UNEVALLED) xsignal1(Qinvalid_function, make_vec_value(s));
-  if (s->max_args == MANY || n == s->max_args) return s->fn(args, n);
+  // eval.c: every call of a primitive through funcall/eval is recorded in
+  // the backtrace (record_in_backtrace), like Lisp function calls.
+  if (s->max_args == MANY || n == s->max_args) {
+    SubrFrame fr(make_vec_value(s), args, n);
+    return s->fn(args, n);
+  }
   Value buf[8];
   for (int64_t i = 0; i < n; ++i) buf[i] = args[i];
   for (int64_t i = n; i < s->max_args; ++i) buf[i] = Qnil;
+  SubrFrame fr(make_vec_value(s), args, n);
   return s->fn(buf, n);
 }
 

@@ -373,7 +373,10 @@ op_call: {
     if (s->max_args == MANY || n == s->max_args) [[likely]] {
       if (n < s->min_args) xsignal2(Qwrong_number_of_arguments, fn, make_fixnum(n));
       vm_sp = fnp + 1 + n;
-      r = s->fn(fnp + 1, n);
+      {
+        SubrFrame bt(fn, fnp + 1, n);
+        r = s->fn(fnp + 1, n);
+      }
       vm_sp = frame_top;
     } else {
       r = call_subr(s, fnp + 1, n);

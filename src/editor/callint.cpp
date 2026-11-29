@@ -373,21 +373,12 @@ EL_INIT(init_callint) {
 
   DEFUN("prefix-numeric-value", (Value raw) -> Value { return prefix_numeric(raw); });
   DEFUN("funcall-interactively", (Value fn, Rest r) -> Value {
-    // The frame records the call as Emacs does: (funcall-interactively FN . ARGS).
-    Value* base = vm_sp;
-    vm_reserve(size_t(r.n + 1));
-    base[0] = fn;
-    for (int64_t i = 0; i < r.n; ++i) base[i + 1] = r[i];
-    vm_sp = base + r.n + 1;
-    BtScope bt(Q<"funcall-interactively">, base, r.n + 1);
-    Value v = funcall(fn, base + 1, r.n);
-    vm_sp = base;
-    return v;
+    // The primitive's own frame is (funcall-interactively FN . ARGS),
+    // recorded by the call path like every subr call.
+    return funcall(fn, r.p, r.n);
   });
   DEFUN("call-interactively", (Value fn, Opt<Value> record, Opt<Value> keys) -> Value {
-    Value a[3] = {fn, record.value_or(Qnil), keys.value_or(Qnil)};
-    BtScope bt(Q<"call-interactively">, a, 3);
-    return call_interactively(fn, a[1], a[2]);
+    return call_interactively(fn, record.value_or(Qnil), keys.value_or(Qnil));
   });
 }
 

@@ -98,6 +98,12 @@ extern BtFrame* bt_end;
 }
 [[gnu::always_inline]] inline void backtrace_pop() { --bt_top; }
 inline size_t backtrace_depth() { return size_t(bt_top - bt_base); }
+// A backtrace frame for a primitive call; restores the top on any exit.
+struct SubrFrame {
+  BtFrame* saved;
+  [[gnu::always_inline]] SubrFrame(Value fn, Value* args, int64_t n) : saved(bt_top) { backtrace_push(fn, args, n); }
+  [[gnu::always_inline]] ~SubrFrame() { bt_top = saved; }
+};
 
 // Saves/restores all dynamic state across a handler boundary.
 struct HandlerState {

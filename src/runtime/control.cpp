@@ -180,32 +180,89 @@ static bool functionp(Value f) {
 
 Value subr_interactive_form(Value f);   // runtime/subr_interactive.cpp
 
+// lisp.h VALID_DOCSTRING_P
+static bool valid_docstring_p(Value doc) {
+  return fixnump(doc) || stringp(doc) || (consp(doc) && stringp(XCAR(doc)) && fixnump(XCDR(doc)));
+}
+// An invalid "docstring" in a closure is a sign that it is an OClosure.
+static bool oclosure_p(Value fun) {
+  if (!closurep(fun)) return false;
+  Closure* c = xclosure(fun);
+  if (c->size > CLOSURE_INTERACTIVE || c->size <= CLOSURE_DOC_STRING) return false;
+  Value doc = c->slots()[CLOSURE_DOC_STRING];
+  return !(nilp(doc) || valid_docstring_p(doc));
+}
+
+// data.c Finteractive_form
 Value interactive_form(Value cmd) {
-  Value f = indirect_function(cmd);
-  if (subrp(f)) {
-    Value form = subr_interactive_form(f);
-    if (!nilp(form)) return form;
+  Value fun = indirect_function(cmd);
+  if (nilp(fun)) return Qnil;
+  // An `interactive-form' property wins, as for function-documentation.
+  fun = cmd;
+  while (symbolp(fun) && !nilp(fun)) {
+    Value tmp = get(fun, Q<"interactive-form">);
+    if (!nilp(tmp)) return tmp;
+    fun = xsymbol(fun)->function;
   }
-  if (closurep(f)) {
-    Closure* c = xclosure(f);
+  bool genfun = false;
+  if (subrp(fun)) {
+    Value form = subr_interactive_form(fun);
+    if (!nilp(form)) return form;
+  } else if (closurep(fun)) {
+    Closure* c = xclosure(fun);
     if (c->size > CLOSURE_INTERACTIVE) {
       Value spec = c->slots()[CLOSURE_INTERACTIVE];
       if (vectorp(spec)) spec = xvector(spec)->items()[0];
       return list2(Qinteractive, spec);
     }
-    return Qnil;
-  }
-  if (consp(f)) {
-    if (XCAR(f) == Qautoload) return nilp(car(cdr(cdr(cdr(f))))) ? Qnil : list1(Qinteractive);
-    if (XCAR(f) == Qlambda || XCAR(f) == Qclosure) {
-      Value body = XCAR(f) == Qlambda ? cdr(cdr(f)) : cdr(cdr(cdr(f)));
-      if (consp(body) && stringp(XCAR(body))) body = XCDR(body);
-      if (consp(body) && consp(XCAR(body)) && XCAR(XCAR(body)) == Qdeclare) body = XCDR(body);
-      if (consp(body) && consp(XCAR(body)) && XCAR(XCAR(body)) == Qinteractive) return XCAR(body);
+    genfun = oclosure_p(fun);
+  } else if (consp(fun) && XCAR(fun) == Qautoload) {
+    return interactive_form(funcall_lisp(Q<"autoload-do-load">, {fun, cmd, Qnil}));
+  } else if (consp(fun)) {
+    Value funcar = XCAR(fun);
+    if (funcar == Qlambda) {
+      Value form = cdr(XCDR(fun));
+      Value spec = funcall_lisp(Q<"assq">, {Qinteractive, form});
+      if (nilp(cdr(cdr(spec)))) return spec;
+      return list2(Qinteractive, car(cdr(spec)));
     }
   }
-  Value spec = symbolp(cmd) ? get(cmd, Q<"interactive-form">) : Qnil;
-  return spec;
+  if (genfun && !nilp(xsymbol(Q<"oclosure-interactive-form">)->function))
+    return funcall_lisp(Q<"oclosure-interactive-form">, {fun});
+  return Qnil;
+}
+
+// eval.c Fcommandp
+static bool commandp(Value function, bool for_call_interactively) {
+  Value fun = indirect_function(function);
+  if (nilp(fun)) return false;
+  bool genfun = false;
+  if (subrp(fun)) {
+    if (!nilp(subr_interactive_form(fun))) return true;
+  } else if (closurep(fun)) {
+    if (xclosure(fun)->size > CLOSURE_INTERACTIVE) return true;
+    genfun = oclosure_p(fun);
+  } else if (stringp(fun) || vectorp(fun)) {
+    return !for_call_interactively;   // keyboard macros
+  } else if (!consp(fun)) {
+    return false;
+  } else {
+    Value funcar = XCAR(fun);
+    if (funcar == Qautoload) {
+      if (!nilp(car(cdr(cdr(XCDR(fun)))))) return true;
+    } else {
+      Value body = consp(XCDR(fun)) ? XCDR(XCDR(fun)) : Qnil;
+      if (!(funcar == Qlambda)) return false;
+      return !nilp(funcall_lisp(Q<"assq">, {Qinteractive, body}));
+    }
+  }
+  fun = function;
+  while (symbolp(fun) && !nilp(fun)) {
+    if (!nilp(get(fun, Q<"interactive-form">))) error("Found an 'interactive-form' property!");
+    fun = xsymbol(fun)->function;
+  }
+  if (genfun) return !nilp(funcall_lisp(Q<"interactive-form">, {fun}));
+  return false;
 }
 
 static Value run_hook(Value hook, Value* args, int64_t n, int mode) {
@@ -368,13 +425,7 @@ EL_INIT_PRIO(init_control, 20) {
   DEFUN("functionp", (Value f) -> bool { return functionp(f); });
   DEFUN("func-arity", (Value f) -> Value { return func_arity(f); });
   DEFUN("interactive-form", (Value f) -> Value { return interactive_form(f); });
-  DEFUN("commandp", (Value f, Opt<Value> forcall) -> bool {
-    Value g = indirect_function(f);
-    if (!functionp(g) && !(consp(g) && XCAR(g) == Qautoload)) {
-      return stringp(g) || vectorp(g);   // keyboard macros
-    }
-    return !nilp(interactive_form(f));
-  });
+  DEFUN("commandp", (Value f, Opt<Value> forcall) -> bool { return commandp(f, !nilp(forcall.value_or(Qnil))); });
   DEFUN("make-interpreted-closure", (Value args, Value body, Value env, Opt<Value> doc, Opt<Value> iform) -> Value {
     Value spec = Qnil;
     if (iform) spec = *iform;

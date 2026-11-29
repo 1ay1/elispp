@@ -402,6 +402,7 @@ struct NCallSym : Node {
         Value buf[8];
         for (int32_t i = 0; i < na; ++i) buf[i] = EV(n->args[i], f);
         for (int32_t i = na; i < s->max_args; ++i) buf[i] = Qnil;
+        SubrFrame bt(fn, buf, na);
         return s->fn(buf, na);
       }
       if (s->max_args == MANY) {
@@ -413,7 +414,11 @@ struct NCallSym : Node {
           base[i] = v;
           vm_sp = base + i + 1;
         }
-        Value r = s->fn(base, na);
+        Value r;
+        {
+          SubrFrame bt(fn, base, na);
+          r = s->fn(base, na);
+        }
         vm_sp = base;
         return r;
       }
