@@ -344,11 +344,18 @@ EL_INIT(init_fileio) {
   });
   DEFUN("make-symbolic-link", (Str target, Str linkname, Opt<Value> ok) -> Value {
     std::string to = target_name(target, linkname);
-    check_overwrite(make_string_auto(to), ok.value_or(Qnil), "make it a link");
     std::string t = str(target);
-    if (t.starts_with("~")) t = expand(target);
-    if (symlink(t.c_str(), to.c_str()) != 0) file_error("Making symbolic link", linkname, errno);
-    return Qnil;
+    if (ok && fixnump(*ok)) {
+      if (t.starts_with("~")) t = expand(target);
+      else if (t.starts_with("/:")) t = t.substr(2);
+    }
+    if (symlink(t.c_str(), to.c_str()) == 0) return Qnil;
+    if (errno == EEXIST) {
+      check_overwrite(make_string_auto(to), ok.value_or(Qnil), "make it a link");
+      unlink(to.c_str());
+      if (symlink(t.c_str(), to.c_str()) == 0) return Qnil;
+    }
+    file_error("Making symbolic link", linkname, errno);
   });
   DEFUN("delete-directory-internal", (Str d) -> Value {
     if (rmdir(expand(d).c_str()) != 0) file_error("Removing directory", d, errno);
@@ -560,7 +567,65 @@ EL_INIT(init_fileio) {
       // Emacs also records the detected coding when inserting into an empty buffer.
       funcall_lisp(Q<"set">, {Q<"buffer-file-coding-system">, used});
     }
-    return list2(make_string_auto(p), make_fixnum(xstring(s)->size));
+    int64_t inserted = xstring(s)->size;
+    Value visitv = visit.value_or(Qnil);
+    auto check_inserted = [&](Value v) {
+      BufferObj* b = current_buffer();
+      if (!fixnump(v) || xfixnum(v) < 0 || xfixnum(v) > b->zv - b->pt) wrong_type(Q<"inserted-chars">, v);
+      return xfixnum(v);
+    };
+    if (!nilp(funcall_lisp(Q<"fboundp">, {Q<"after-insert-file-set-coding">}))) {
+      Value v = funcall_lisp(Q<"after-insert-file-set-coding">, {make_fixnum(inserted), visitv});
+      if (!nilp(v)) inserted = check_inserted(v);
+    }
+    // Decode file formats, then run after-insert-file-functions, without
+    // modification hooks or undo records (fileio.c).
+    if (inserted > 0 && !nilp(funcall_lisp(Q<"fboundp">, {Q<"format-decode">}))) {
+      size_t depth = specpdl.size();
+      specbind(Q<"inhibit-point-motion-hooks">, Qt);
+      specbind(Q<"inhibit-modification-hooks">, Qt);
+      Value old_undo = find_symbol_value(Q<"buffer-undo-list">);
+      GcRoot keep_undo(old_undo);
+      funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, Qt});
+      try {
+        bool rep = replace && !nilp(*replace);
+        auto run = [&](Value fn, bool fmt) {
+          BufferObj* b = current_buffer();
+          if (!rep) {
+            Value v = fmt ? funcall_lisp(fn, {Qnil, make_fixnum(inserted), visitv}) : funcall_lisp(fn, {make_fixnum(inserted)});
+            if (fmt || !nilp(v)) inserted = check_inserted(v);
+            return;
+          }
+          int64_t opoint = b->pt, oinserted = b->zv - b->begv, ochars = b->chars_modiff;
+          b->pt = b->begv;
+          Value v = fmt ? funcall_lisp(fn, {Qnil, make_fixnum(oinserted), visitv}) : funcall_lisp(fn, {make_fixnum(oinserted)});
+          if (!fmt && nilp(v)) return;
+          int64_t n = check_inserted(v);
+          if (ochars == current_buffer()->chars_modiff) current_buffer()->pt = opoint;
+          else inserted = n;
+        };
+        run(Q<"format-decode">, true);
+        Value fns = find_symbol_value(Q<"after-insert-file-functions">);
+        if (fns == Qunbound) fns = Qnil;
+        // FOR_EACH_TAIL: a circular list signals circular-list.
+        Value tortoise = fns;
+        int64_t steps = 0;
+        for (Value l = fns; consp(l); l = XCDR(l)) {
+          run(XCAR(l), false);
+          if (++steps % 2 == 0) {
+            tortoise = XCDR(tortoise);
+            if (tortoise == XCDR(l)) xsignal1(Q<"circular-list">, fns);
+          }
+        }
+      } catch (...) {
+        funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, old_undo});
+        unbind_to(depth);
+        throw;
+      }
+      funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, old_undo});
+      unbind_to(depth);
+    }
+    return list2(make_string_auto(p), make_fixnum(inserted));
   });
   DEFUN("write-region", (Value start, Value end, Str file, Opt<Value> append, Opt<Value> visit, Opt<Value> lockname, Opt<Value> mustbenew) -> Value {
     Value s = stringp(start) ? start

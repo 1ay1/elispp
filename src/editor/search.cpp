@@ -213,9 +213,8 @@ static Value replace_match(Value newtext, Value fixedcase, Value literal, Value 
   }
   BufferObj* b = current_buffer();
   int64_t delta = xstring(rep)->size - (e - a);
-  funcall_lisp(Q<"goto-char">, {make_fixnum(a)});
-  funcall_lisp(Q<"delete-region">, {make_fixnum(a), make_fixnum(e)});
-  funcall_lisp(Q<"insert">, {rep});
+  extern void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, bool run_hooks, bool inherit);
+  replace_range_string(b, a, e, rep, true, false);
   // Adjust match data like Emacs's update_search_regs.
   int64_t newend = a + xstring(rep)->size;
   for (size_t k = 0; k + 1 < match_regs.size(); k += 2) {

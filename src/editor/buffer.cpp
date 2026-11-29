@@ -223,54 +223,72 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
   modify_end(b, from, from + newlen, oldlen);
 }
 
-// insdel.c replace_range with a buffer source: replace [FROM, TO) of B with
-// [SBEG, SEND) of SRC, including its text properties. Markers inside the
-// replaced text go to FROM, point inside it goes to the end of the new text.
-void replace_range_text(BufferObj* b, int64_t from, int64_t to, BufferObj* src, int64_t sbeg, int64_t send) {
-  modify_begin(b, from, to);
+// insdel.c replace_range: replace [FROM, TO) of B with NEW (a string,
+// with its text properties) as one change. Markers inside the replaced
+// text go to FROM; point inside it goes to the end of the new text.
+void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, bool run_hooks, bool inherit) {
+  GcRoot keep_ins(ins_s);
+  if (run_hooks) {
+    int64_t range_length = to - from;
+    modify_begin(b, from, to, true, &from);
+    to = from + range_length;
+  }
   from = std::clamp(from, b->begv, b->zv);
   to = std::clamp(to, b->begv, b->zv);
-  int64_t oldlen = to - from, newlen = send - sbeg;
+  std::vector<int64_t> cs = chars_for_buffer(b, ins_s);
+  int64_t oldlen = to - from, newlen = int64_t(cs.size());
   if (oldlen <= 0 && newlen == 0) return;
-  Value ins_s = text_to_string(src, sbeg, send, true);
-  GcRoot keep_ins(ins_s);
-  if (oldlen > 0) {
-    Value text = text_to_string(b, from, to, true);
-    GcRoot keep(text);
-    record_delete(b, from, text);
-  }
-  std::u32string ins = src->text.substr(size_t(sbeg - 1), size_t(newlen));
-  if (b->multibyte != src->multibyte)
-    for (char32_t& c : ins) {
-      if (b->multibyte && c >= 0x80 && c < 0x100) c += 0x3FFF00;
-      else if (!b->multibyte) c = c >= 0x3FFF80 ? c - 0x3FFF00 : c & 0xff;
-    }
+  Value deletion = Qnil;
+  GcRoot keep(deletion);
+  if (oldlen > 0) deletion = text_to_string(b, from, to, true);
+  std::u32string ins;
+  ins.reserve(cs.size());
+  for (int64_t c : cs) ins.push_back(char32_t(c));
   b->text.replace(size_t(from - 1), size_t(oldlen), ins);
+  // Undo: the insertion first, so undoing deletes before re-inserting.
+  if (!nilp(deletion)) {
+    record_insert(b, from + oldlen, newlen);
+    record_delete(b, from, deletion);
+  }
   int64_t d = newlen - oldlen;
-  auto mmap = [&](int64_t p) { return p >= to ? p + d : p > from ? from : p; };
-  for (MarkerObj* m : b->markers) m->pos = mmap(m->pos);
-  if (b->pt >= to) b->pt += d;
-  else if (b->pt > from) b->pt = from + newlen;
+  auto mmap = [&](MarkerObj* m) {
+    if (oldlen == 0) {
+      if (m->pos > from || (m->pos == from && m->insertion_type)) m->pos += newlen;
+    } else if (m->pos >= to) {
+      m->pos += d;
+    } else if (m->pos > from) {
+      m->pos = from;
+    }
+  };
+  for (MarkerObj* m : b->markers) mmap(m);
+  if (from < b->pt || b->pt == to) b->pt += from + newlen - std::min(b->pt, to);
   if (oldlen > 0) b->props.delete_range(from - 1, to - 1);
-  if (newlen > 0) b->props.insert_gap(from - 1, newlen, false);
+  if (newlen > 0) b->props.insert_gap(from - 1, newlen, inherit);
   if (!b->overlays.empty()) {
-    if (oldlen > 0) overlays_adjust_delete(b, from, to);
-    if (newlen > 0) overlays_adjust_insert(b, from, newlen, false);
+    if (newlen > 0) overlays_adjust_insert(b, from + oldlen, newlen, true);
+    if (oldlen > 0) overlays_adjust_delete(b, from, from + oldlen);
   }
   b->zv += d;
   for_each_sharer(b, [&](BufferObj* o) {
-    for (MarkerObj* m : o->markers) m->pos = mmap(m->pos);
-    o->pt = mmap(o->pt);
+    for (MarkerObj* m : o->markers) mmap(m);
+    auto mp = [&](int64_t p) { return p >= to ? p + d : p > from ? from : p; };
+    o->pt = mp(o->pt);
     o->zv += d;
     o->modiff = b->modiff;
     o->chars_modiff = b->chars_modiff;
   });
   if (newlen > 0) {
-    record_insert(b, from, newlen);
+    if (nilp(deletion)) record_insert(b, from, newlen);
     insert_string_props(b, ins_s, from);
   }
   notify_change(b, from, to, from + newlen);
-  modify_end(b, from, from + newlen, oldlen);
+  if (run_hooks) modify_end(b, from, from + newlen, oldlen);
+  else { ++b->modiff; b->chars_modiff = b->modiff; b->modified = true; }
+}
+
+void replace_range_text(BufferObj* b, int64_t from, int64_t to, BufferObj* src, int64_t sbeg, int64_t send) {
+  Value s = text_to_string(src, sbeg, send, true);
+  replace_range_string(b, from, to, s, true, false);
 }
 
 void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
@@ -856,7 +874,7 @@ EL_INIT_PRIO(init_buffers, 30) {
         }
         mi += size_t(len);
         int nb = char_byte8_p(c) ? 1 : char_bytes(c);
-        for (int k = 0; k < nb && bi < old.size(); ++k) map[bi++] = int64_t(nt.size());
+        for (int k = 0; k < nb && bi < old.size(); ++k) map[bi++] = int64_t(nt.size()) + (k > 0 ? 1 : 0);
         nt.push_back(char32_t(c));
       }
       while (bi <= old.size()) map[bi++] = int64_t(nt.size());

@@ -39,6 +39,7 @@ struct Coding {
   int8_t eol;
   bool bom = false, big_endian = true;
   Value charset_list = Qnil;          // charset-type codings: charsets tried in order
+  Value bom_auto = Qnil;              // utf-8 :bom (WITH-SIGNATURE . WITHOUT): detect
   Value subsidiaries = Qnil;          // [unix dos mac] or nil
 };
 static std::vector<Coding> codings;
@@ -154,7 +155,10 @@ static void define_coding(Rest a) {
   c.aliases = list1(name);
   Value eol = a[12];
   c.eol = fixnump(eol) ? int8_t(xfixnum(eol)) : EOL_DETECT;
-  if (c.type == CodingType::Utf8 && a.n > 13) c.bom = !nilp(a[13]) && !(a[13] == Qnil);
+  if (c.type == CodingType::Utf8 && a.n > 13) {
+    c.bom = !nilp(a[13]);
+    if (consp(a[13])) c.bom_auto = a[13];
+  }
   if (c.type == CodingType::Utf16 && a.n > 14) {
     c.bom = !nilp(a[13]);
     c.big_endian = !(a[14] == Q<"little">);
@@ -308,7 +312,10 @@ static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
   if (cs.type == CodingType::Undecided) {
     bool nonascii = std::any_of(raw.begin(), raw.end(), [](char ch) { return uint8_t(ch) >= 0x80; });
     if (nonascii) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
+    if (t == CodingType::Utf8 && raw.starts_with("\xEF\xBB\xBF") && find_coding(Q<"utf-8-with-signature">))
+      base = Q<"utf-8-with-signature">;
   }
+  if (consp(c->bom_auto)) base = raw.starts_with("\xEF\xBB\xBF") ? XCAR(c->bom_auto) : XCDR(c->bom_auto);
   Coding* bc = find_coding(base);
   int8_t eol_idx = cs.eol == EOL_DETECT ? eol_used : cs.eol;
   bool changed = !(base == c->base);
@@ -596,6 +603,7 @@ void mark_coding_roots(Tracer& t) {
   mark_charset_roots(t);
   for (auto& c : codings) {
     t.mark(c.charset_list);
+    t.mark(c.bom_auto);
     t.mark(c.name); t.mark(c.base); t.mark(c.plist); t.mark(c.aliases); t.mark(c.spec_type); t.mark(c.subsidiaries);
   }
 }
