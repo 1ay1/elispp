@@ -9,6 +9,7 @@
 #include "elispp/elispp.hpp"
 #include "gc/heap.hpp"
 #include "io/reader.hpp"
+#include "libs/treesit.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -110,7 +111,9 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   std::u32string ins;
   ins.reserve(cs.size());
   for (int64_t c : cs) ins.push_back(char32_t(c));
+  TsEdit tse = treesit_pre_change(b, at, at);
   b->text.insert(size_t(at - 1), ins);
+  treesit_text_changed(b);
   for (MarkerObj* m : b->markers)
     if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
   b->props.insert_gap(at - 1, n, inherit);
@@ -126,6 +129,7 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
     if (o->zv >= at) o->zv += n;
     o->modiff = b->modiff; o->chars_modiff = b->chars_modiff;
   });
+  treesit_post_change(b, tse, at + n);
   record_insert(b, at, n);
   if (stringp(props_from)) insert_string_props(b, props_from, at);
   notify_change(b, at, at, at + n);
@@ -162,7 +166,9 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   Value text = text_to_string(b, from, to, true);
   GcRoot keep(text);
   record_delete(b, from, text);
+  TsEdit tse = treesit_pre_change(b, from, to);
   b->text.erase(size_t(from - 1), size_t(to - from));
+  treesit_text_changed(b);
   int64_t n = to - from;
   for (MarkerObj* m : b->markers) {
     if (m->pos >= to) m->pos -= n;
@@ -180,6 +186,7 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
     o->pt = map(o->pt); o->begv = map(o->begv); o->zv = map(o->zv);
     o->modiff = b->modiff; o->chars_modiff = b->chars_modiff;
   });
+  treesit_post_change(b, tse, from);
   notify_change(b, from, to, from);
   modify_end(b, from, from, n);
 }
@@ -211,10 +218,13 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
   std::u32string ins;
   ins.reserve(cs.size());
   for (int64_t c : cs) ins.push_back(char32_t(c));
+  TsEdit tse = treesit_pre_change(b, from, to);
   if (oldlen == newlen) {
     b->text.replace(size_t(from - 1), size_t(oldlen), ins);
+    treesit_text_changed(b);
   } else {
     b->text.replace(size_t(from - 1), size_t(oldlen), ins);
+    treesit_text_changed(b);
     int64_t d = newlen - oldlen;
     auto map = [&](int64_t p) { return p >= to ? p + d : p > from + newlen ? from + newlen : p; };
     for (MarkerObj* m : b->markers) m->pos = map(m->pos);
@@ -231,6 +241,7 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
       o->pt = map(o->pt); o->zv += d;
     });
   }
+  treesit_post_change(b, tse, from + newlen);
   for_each_sharer(b, [&](BufferObj* o) { o->modiff = b->modiff; o->chars_modiff = b->chars_modiff; });
   record_insert(b, rstart, (rend - rstart) + newlen - oldlen);
   notify_change(b, from, to, from + newlen);
@@ -258,7 +269,9 @@ void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, b
   std::u32string ins;
   ins.reserve(cs.size());
   for (int64_t c : cs) ins.push_back(char32_t(c));
+  TsEdit tse = treesit_pre_change(b, from, to);
   b->text.replace(size_t(from - 1), size_t(oldlen), ins);
+  treesit_text_changed(b);
   // insdel.c: record the insertion first (after the deletion), so undo
   // deletes the new text before restoring the old.
   if (!nilp(deletion)) {
@@ -292,6 +305,7 @@ void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, b
     o->modiff = b->modiff;
     o->chars_modiff = b->chars_modiff;
   });
+  treesit_post_change(b, tse, from + newlen);
   if (newlen > 0) {
     if (nilp(deletion)) record_insert(b, from, newlen);
     insert_string_props(b, ins_s, from);
@@ -853,6 +867,8 @@ EL_INIT_PRIO(init_buffers, 30) {
         }
     }
     bo->live = false;
+    bo->ts_parser_list = Qnil;   // reset_buffer
+    bo->ts_linecol_begv = bo->ts_linecol_point = bo->ts_linecol_zv = {};
     bo->last_name = bo->name;
     if (bo->base) std::erase(bo->base->indirects, bo);
     for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_buffer_killed(bo);
@@ -925,6 +941,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     for (PropRun& r : b->props.runs) { r.start = map[size_t(r.start)]; r.end = map[size_t(r.end)]; }
     std::erase_if(b->props.runs, [](const PropRun& r) { return r.start >= r.end; });
     b->text = std::move(nt);
+    treesit_text_changed(b);
     b->multibyte = to;
     Value ul = find_symbol_value(Q<"buffer-undo-list">);
     if (!(ul == Qt))

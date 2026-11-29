@@ -3,6 +3,7 @@
 #include "editor/buffer.hpp"
 #include "editor/insdel.hpp"
 #include "elispp/elispp.hpp"
+#include "libs/treesit.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -65,7 +66,10 @@ EL_INIT(init_transpose) {
     std::u32string r1 = b->text.substr(size_t(start1 - 1), size_t(len1));
     std::u32string r2 = b->text.substr(size_t(start2 - 1), size_t(len2));
     std::u32string mid = b->text.substr(size_t(end1 - 1), size_t(len_mid));
+    TsEdit tse = treesit_pre_change(b, start1, end2);
     b->text.replace(size_t(start1 - 1), size_t(end2 - start1), r2 + mid + r1);
+    treesit_text_changed(b);
+    treesit_post_change(b, tse, end2);
 
     if (!b->props.empty() || !p1.empty() || !p2.empty() || !pm.empty()) {
       if (len1 != len2 && !pm.empty()) b->props.graft(tlen, pm, start1 - 1 + len2);

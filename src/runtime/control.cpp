@@ -40,7 +40,7 @@ void defalias_internal(const char* alias, const char* target) { xsymbol(intern(a
 void detail::match_failure(Value v) { xsignal1(Qwrong_type_argument, v); }
 
 // ------------------------------------------------------------ errors
-static void define_error(Value sym, const char* msg, std::initializer_list<Value> parents) {
+void define_error(Value sym, const char* msg, std::initializer_list<Value> parents) {
   Value conds = list1(sym);
   Value tail = conds;
   for (Value p : parents) {

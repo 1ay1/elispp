@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <cmath>
 #include "editor/buffer.hpp"
+#include "libs/treesit.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -241,7 +242,13 @@ EL_INIT(init_fns_extra) {
     BufferObj* bo = current_buffer();
     int64_t s = position_arg(a), e = position_arg(b);
     for (int64_t p = s; p < e; ++p)
-      if (int64_t(bo->text[size_t(p - 1)]) == from.get()) bo->text[size_t(p - 1)] = char32_t(to.get());
+      if (int64_t(bo->text[size_t(p - 1)]) == from.get()) {
+        // editfns.c: record each substituted char as a change.
+        TsEdit tse = treesit_pre_change(bo, p, p + 1);
+        bo->text[size_t(p - 1)] = char32_t(to.get());
+        treesit_text_changed(bo);
+        treesit_post_change(bo, tse, p + 1);
+      }
     ++bo->modiff;
     bo->chars_modiff = bo->modiff;
     return Qnil;
@@ -274,7 +281,13 @@ EL_INIT(init_fns_extra) {
       int64_t c = int64_t(bo->text[size_t(p - 1)]);
       Value t = lookup(c);
       if (fixnump(t)) {
-        if (xfixnum(t) != c) { bo->text[size_t(p - 1)] = char32_t(xfixnum(t)); ++n; ++bo->modiff; bo->chars_modiff = bo->modiff; }
+        if (xfixnum(t) != c) {
+          TsEdit tse = treesit_pre_change(bo, p, p + 1);
+          bo->text[size_t(p - 1)] = char32_t(xfixnum(t));
+          treesit_text_changed(bo);
+          treesit_post_change(bo, tse, p + 1);
+          ++n; ++bo->modiff; bo->chars_modiff = bo->modiff;
+        }
         ++p;
         continue;
       }
@@ -388,7 +401,6 @@ EL_INIT(init_fns_extra) {
     struct stat sb;
     return stat(p.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && access(p.c_str(), X_OK) == 0;
   });
-  DEFUN("treesit-available-p", () -> bool { return false; });
   DEFUN("internal-char-font", (Value pos, Opt<Value> c) -> Value { return Qnil; });
   DEFUN("force-window-update", (Opt<Value> obj) -> Value { return Qnil; });
   DEFUN("tty-display-pixel-height", (Opt<Value> t) -> int64_t { return 25; });

@@ -43,10 +43,20 @@ struct BufferObj final : NativeObj {
   int64_t visited_modtime_sec = 0, visited_modtime_nsec = 0;   // 0: unknown, -1: nonexistent
   std::vector<MarkerObj*> markers;
   std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
+  // Tree-sitter (libs/treesit.cpp): parsers of this (base) buffer, and the
+  // linecol caches of buffer.h (bytepos 0 = not tracking line/column).
+  Value ts_parser_list = Qnil;
+  struct TsLinecol { int64_t bytepos = 0, line = 0, col = 0; };
+  TsLinecol ts_linecol_begv, ts_linecol_point, ts_linecol_zv;
+  // charpos <-> internal-bytepos anchor, kept on the base buffer (text is
+  // shared) and valid while byte_cache_gen == text_gen; every text change
+  // bumps text_gen (libs/treesit.hpp treesit_text_changed).
+  int64_t byte_cache_char = 1, byte_cache_byte = 1, byte_cache_gen = -1, text_gen = 0;
   int64_t z() const { return int64_t(text.size()) + 1; }
   ~BufferObj() override;
   void trace(Tracer& t) override {
     t.mark(name);
+    t.mark(ts_parser_list);
     t.mark(basev);
     t.mark(last_name);
     t.mark(locals);

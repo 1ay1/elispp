@@ -1,0 +1,1116 @@
+// libs/treesit.cpp — treesit.c: tree-sitter integration, part 1: language
+// loading, line/column tracking, change recording, visible-region syncing,
+// parsers and nodes. Queries, predicates, search and navigation are in
+// treesit_query.cpp.
+//
+// Tree-sitter byte offsets are Emacs-internal multibyte bytes relative to
+// the parser's visible_beg, as in Emacs; buffers store chars, so
+// buf_charpos_to_bytepos/buf_bytepos_to_charpos convert through a per-buffer
+// anchor cache.
+#include <dlfcn.h>
+#include <algorithm>
+#include <cstring>
+#include "core/chars.hpp"
+#include "libs/treesit.hpp"
+#include "prims/defun.hpp"
+
+namespace el {
+
+void define_error(Value sym, const char* msg, std::initializer_list<Value> parents);   // runtime/control.cpp
+
+// ------------------------------------------------------------ char <-> byte
+// buffer.h buf_charpos_to_bytepos: scan from the nearest of BEG, the cached
+// anchor and Z (all positions 1-based; bytes are internal multibyte bytes).
+static int64_t char_len(const BufferObj* b, int64_t pos) {
+  int64_t c = int64_t(b->text[size_t(pos - 1)]);
+  return b->multibyte ? char_bytes(c) : 1;
+}
+static void ensure_byte_cache(BufferObj* b) {
+  if (b->byte_cache_gen != b->text_gen) {
+    b->byte_cache_char = b->byte_cache_byte = 1;
+    b->byte_cache_gen = b->text_gen;
+  }
+}
+int64_t buf_charpos_to_bytepos(BufferObj* buf, int64_t charpos) {
+  BufferObj* b = buf->base ? buf->base : buf;
+  ensure_byte_cache(b);
+  int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
+  if (charpos < c / 2) { c = 1; by = 1; }
+  while (c < charpos) by += char_len(b, c++);
+  while (c > charpos) by -= char_len(b, --c);
+  b->byte_cache_char = c;
+  b->byte_cache_byte = by;
+  return by;
+}
+int64_t buf_bytepos_to_charpos(BufferObj* buf, int64_t bytepos) {
+  BufferObj* b = buf->base ? buf->base : buf;
+  ensure_byte_cache(b);
+  int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
+  if (bytepos < by / 2) { c = 1; by = 1; }
+  int64_t z = b->z();
+  while (by < bytepos && c < z) by += char_len(b, c++);
+  while (by > bytepos && c > 1) by -= char_len(b, --c);
+  b->byte_cache_char = c;
+  b->byte_cache_byte = by;
+  return c;
+}
+
+#if !ELISPP_HAVE_TREESIT
+TsEdit treesit_pre_change(BufferObj*, int64_t, int64_t) { return {}; }
+void treesit_post_change(BufferObj*, const TsEdit&, int64_t) {}
+#else
+
+namespace {
+
+const TsLinecol TREESIT_BOB_LINECOL = {1, 1, 0};
+const TsLinecol TREESIT_EMPTY_LINECOL = {0, 0, 0};
+const TSPoint TREESIT_TS_POINT_1_0 = {1, 0};
+
+Value var(const char* n) {
+  Value v = find_symbol_value(intern(n));
+  return v == Qunbound ? Qnil : v;
+}
+
+BufferObj* base_of(BufferObj* b) { return b->base ? b->base : b; }
+bool buf_tracks_linecol_p(BufferObj* b) { return b->ts_linecol_begv.bytepos != 0; }
+
+// Byte at internal byte position BYTEPOS (1-based) of B, for line counting.
+// Only newlines matter, and a newline is always a single-byte char, so
+// walking chars is equivalent to Emacs's byte scan.
+// treesit_count_lines (display_count_lines on the whole buffer): count up to
+// |COUNT| newlines from START_BYTE towards LIMIT_BYTE; *BYTE_POS_PTR is where
+// it stopped (after the newline going forward, at the newline going back).
+int64_t count_lines(BufferObj* b, int64_t start_byte, int64_t limit_byte, int64_t count, int64_t* byte_pos_ptr) {
+  int64_t orig_count = count;
+  int64_t cpos = buf_bytepos_to_charpos(b, start_byte), cbyte = start_byte;
+  int64_t result;
+  if (count > 0) {
+    while (cbyte < limit_byte) {
+      int64_t ch = int64_t(b->text[size_t(cpos - 1)]);
+      cbyte += char_len(b, cpos);
+      ++cpos;
+      if (ch == '\n' && --count == 0) {
+        *byte_pos_ptr = cbyte;
+        return orig_count;
+      }
+    }
+    *byte_pos_ptr = cbyte;
+    result = orig_count - count;
+  } else {
+    bool done = false;
+    while (cbyte > limit_byte) {
+      --cpos;
+      cbyte -= char_len(b, cpos);
+      if (int64_t(b->text[size_t(cpos - 1)]) == '\n' && ++count == 0) {
+        // display_count_lines stops after the newline and returns -orig-1.
+        *byte_pos_ptr = cbyte + 1;
+        result = -orig_count - 1;
+        done = true;
+        break;
+      }
+    }
+    if (!done) {
+      *byte_pos_ptr = cbyte;
+      result = -orig_count + count;
+    }
+  }
+  // treesit_count_lines: going back, stop *at* the newline and count it.
+  if (orig_count < 0 && limit_byte != *byte_pos_ptr) {
+    result += 1;
+    *byte_pos_ptr -= 1;
+  }
+  return result;
+}
+
+// treesit_linecol_of_pos
+TsLinecol linecol_of_pos(BufferObj* b, int64_t target_bytepos, TsLinecol cache) {
+  int64_t byte_pos_1 = 0, byte_pos_2 = 0, line_delta = 0;
+  if (target_bytepos == cache.bytepos) return cache;
+  if (cache.bytepos < target_bytepos) {
+    byte_pos_2 = cache.bytepos;
+    while (byte_pos_2 < target_bytepos) {
+      int64_t counted = count_lines(b, byte_pos_2, target_bytepos, 1, &byte_pos_2);
+      if (counted > 0) byte_pos_1 = byte_pos_2;
+      line_delta += counted;
+    }
+    TsLinecol t;
+    t.bytepos = target_bytepos;
+    t.line = cache.line + line_delta;
+    t.col = line_delta > 0 ? target_bytepos - byte_pos_1 : target_bytepos - cache.bytepos + cache.col;
+    return t;
+  }
+  byte_pos_2 = cache.bytepos;
+  while (byte_pos_2 > target_bytepos) {
+    int64_t counted = count_lines(b, byte_pos_2, target_bytepos, -1, &byte_pos_2);
+    line_delta -= counted;
+  }
+  TsLinecol t;
+  t.bytepos = target_bytepos;
+  t.line = cache.line + line_delta;
+  if (line_delta == 0) {
+    t.col = cache.col - (cache.bytepos - target_bytepos);
+  } else {
+    int64_t counted = count_lines(b, byte_pos_2, 1, -1, &byte_pos_2);
+    t.col = target_bytepos - (byte_pos_2 + counted == 1 ? 1 : 0);
+  }
+  return t;
+}
+
+TSPoint make_ts_point(TsLinecol visible_beg, TsLinecol pos) {
+  TSPoint p;
+  if (visible_beg.line == pos.line) {
+    p.row = 0;
+    p.column = uint32_t(pos.col - visible_beg.col);
+  } else {
+    p.row = uint32_t(pos.line - visible_beg.line);
+    p.column = uint32_t(pos.col);
+  }
+  return p;
+}
+
+void tree_edit_1(TSTree* tree, int64_t start, int64_t old_end, int64_t new_end, TSPoint sp, TSPoint op, TSPoint np) {
+  TSInputEdit edit = {uint32_t(start), uint32_t(old_end), uint32_t(new_end), sp, op, np};
+  ts_tree_edit(tree, &edit);
+}
+
+// compute_new_linecol_by_change
+TsLinecol new_linecol_by_change(BufferObj* b, TsLinecol pos, TsLinecol start, TsLinecol old_end, TsLinecol new_end,
+                                int64_t target) {
+  TsLinecol n;
+  if (start.bytepos >= pos.bytepos) {
+    n = pos;
+  } else if (old_end.bytepos <= pos.bytepos) {
+    n.line = pos.line + (new_end.line - old_end.line);
+    n.bytepos = pos.bytepos + new_end.bytepos - old_end.bytepos;
+    n.col = old_end.line == pos.line ? new_end.col + (pos.col - old_end.col) : pos.col;
+  } else if (target - start.bytepos < std::abs(target - new_end.bytepos)) {
+    n = linecol_of_pos(b, target, start);
+  } else {
+    n = linecol_of_pos(b, target, new_end);
+  }
+  if (n.bytepos != target) n = linecol_of_pos(b, target, n);
+  return n;
+}
+
+TsLinecol linecol_maybe(BufferObj* b, int64_t pos_byte, TsLinecol cache) {
+  if (nilp(base_of(b)->ts_parser_list) || !buf_tracks_linecol_p(b)) return TREESIT_EMPTY_LINECOL;
+  return linecol_of_pos(b, pos_byte, cache);
+}
+
+// treesit_record_change_1
+void record_change_1(BufferObj* cur, int64_t start_byte, int64_t old_end_byte, int64_t new_end_byte,
+                     TsLinecol start_lc, TsLinecol old_end_lc, TsLinecol new_end_lc) {
+  BufferObj* base = base_of(cur);
+  bool buf_tracks = start_lc.bytepos != 0;
+  (void)buf_tracks;
+  for (Value l = base->ts_parser_list; consp(l); l = XCDR(l)) {
+    TsParserObj* p = check_ts_parser(XCAR(l));
+    TSTree* tree = p->tree;
+    bool parser_tracks = p->visi_beg_linecol.bytepos != 0;
+    if (!tree) continue;
+    int64_t vb = p->visible_beg, ve = p->visible_end;
+    int64_t start_offset = std::min(ve, std::max(vb, start_byte)) - vb;
+    int64_t old_end_offset = std::min(ve, std::max(vb, old_end_byte)) - vb;
+    int64_t new_end_offset = std::max(vb, new_end_byte) - vb;
+    int64_t visi_beg_delta = old_end_byte > new_end_byte ? std::min(vb, new_end_byte) - std::min(vb, old_end_byte)
+                                                          : (old_end_byte < vb ? new_end_byte - old_end_byte : 0);
+    int64_t new_vb = vb + visi_beg_delta;
+    int64_t new_ve = ve + visi_beg_delta + (new_end_offset - old_end_offset);
+    p->visible_beg = new_vb;
+    p->visible_end = new_ve;
+    TSPoint sp = TREESIT_TS_POINT_1_0, op = TREESIT_TS_POINT_1_0, np = TREESIT_TS_POINT_1_0;
+    if (parser_tracks) {
+      TsLinecol old_vb_lc = p->visi_beg_linecol, old_ve_lc = p->visi_end_linecol;
+      p->visi_beg_linecol = new_linecol_by_change(cur, old_vb_lc, start_lc, old_end_lc, new_end_lc, new_vb);
+      p->visi_end_linecol = new_linecol_by_change(cur, old_ve_lc, start_lc, old_end_lc, new_end_lc, new_ve);
+      TsLinecol nb = p->visi_beg_linecol;
+      op = make_ts_point(old_vb_lc, old_end_lc);
+      sp = make_ts_point(nb, start_lc);
+      np = make_ts_point(nb, new_end_lc);
+    }
+    tree_edit_1(tree, start_offset, old_end_offset, new_end_offset, sp, op, np);
+    p->need_reparse = true;
+  }
+}
+
+TSRange* make_ts_ranges(Value ranges, Value parser, uint32_t* len);
+
+// treesit_sync_visible_region
+void sync_visible_region(Value parser) {
+  TsParserObj* p = xts_parser(parser);
+  TSTree* tree = p->tree;
+  BufferObj* buffer = parser_buffer(p);
+  bool track = buf_tracks_linecol_p(buffer);
+  int64_t begv_byte = buf_charpos_to_bytepos(buffer, buffer->begv);
+  int64_t zv_byte = buf_charpos_to_bytepos(buffer, buffer->zv);
+  if (!tree) {
+    p->visible_beg = begv_byte;
+    p->visible_end = zv_byte;
+    return;
+  }
+  int64_t vb = p->visible_beg, ve = p->visible_end;
+  if (vb != begv_byte || ve != zv_byte) p->need_reparse = true;
+  TsLinecol vb_lc = track ? p->visi_beg_linecol : TREESIT_EMPTY_LINECOL;
+  TsLinecol ve_lc = track ? p->visi_end_linecol : TREESIT_EMPTY_LINECOL;
+  TsLinecol begv_lc = track ? linecol_of_pos(buffer, begv_byte, buffer->ts_linecol_begv) : TREESIT_EMPTY_LINECOL;
+  TsLinecol zv_lc = track ? linecol_of_pos(buffer, zv_byte, buffer->ts_linecol_zv) : TREESIT_EMPTY_LINECOL;
+  if (vb > begv_byte) {
+    TSPoint ne = track ? make_ts_point(begv_lc, vb_lc) : TREESIT_TS_POINT_1_0;
+    tree_edit_1(tree, 0, 0, vb - begv_byte, TREESIT_TS_POINT_1_0, TREESIT_TS_POINT_1_0, ne);
+    vb = begv_byte;
+    vb_lc = begv_lc;
+  }
+  if (ve < zv_byte) {
+    TSPoint st = track ? make_ts_point(vb_lc, ve_lc) : TREESIT_TS_POINT_1_0;
+    TSPoint ne = track ? make_ts_point(vb_lc, zv_lc) : TREESIT_TS_POINT_1_0;
+    tree_edit_1(tree, ve - vb, ve - vb, zv_byte - vb, st, st, ne);
+    ve = zv_byte;
+    ve_lc = zv_lc;
+  } else if (ve > zv_byte) {
+    TSPoint st = track ? make_ts_point(vb_lc, zv_lc) : TREESIT_TS_POINT_1_0;
+    TSPoint oe = track ? make_ts_point(vb_lc, ve_lc) : TREESIT_TS_POINT_1_0;
+    tree_edit_1(tree, zv_byte - vb, ve - vb, zv_byte - vb, st, oe, st);
+    ve = zv_byte;
+    ve_lc = zv_lc;
+  }
+  if (vb < begv_byte) {
+    TSPoint oe = track ? make_ts_point(vb_lc, begv_lc) : TREESIT_TS_POINT_1_0;
+    tree_edit_1(tree, 0, begv_byte - vb, 0, TREESIT_TS_POINT_1_0, oe, TREESIT_TS_POINT_1_0);
+    vb = begv_byte;
+    vb_lc = begv_lc;
+  }
+  p->visible_beg = vb;
+  p->visible_end = ve;
+  p->visi_beg_linecol = vb_lc;
+  p->visi_end_linecol = ve_lc;
+  // Clip the user-set ranges to the visible region.
+  Value lisp_ranges = p->last_set_ranges;
+  if (nilp(lisp_ranges)) return;
+  Value head = lisp_ranges, prev = Qnil;
+  for (; consp(lisp_ranges); lisp_ranges = XCDR(lisp_ranges)) {
+    Value range = XCAR(lisp_ranges);
+    int64_t beg = xfixnum(XCAR(range)), end = xfixnum(XCDR(range));
+    if (end <= buffer->begv) {
+      head = XCDR(head);
+    } else if (beg >= buffer->zv) {
+      if (nilp(prev)) head = Qnil;
+      else xcons(prev)->cdr = Qnil;
+      break;
+    } else {
+      if (beg < buffer->begv) xcons(range)->car = make_fixnum(buffer->begv);
+      if (end > buffer->zv) xcons(range)->cdr = make_fixnum(buffer->zv);
+    }
+    prev = lisp_ranges;
+  }
+  if (nilp(head)) head = list1(cons(make_fixnum(buffer->begv), make_fixnum(buffer->begv)));
+  p->last_set_ranges = head;
+  uint32_t len = 0;
+  TSRange* rs = make_ts_ranges(head, parser, &len);
+  ts_parser_set_included_ranges(p->parser, rs, len);
+  free(rs);
+}
+
+void check_buffer_size(BufferObj* b) {
+  int64_t bytes = buf_charpos_to_bytepos(b, b->z()) - 1;
+  if (bytes > int64_t(UINT32_MAX))
+    xsignal2(Q<"treesit-buffer-too-large">, make_string_auto("Buffer size cannot be larger than 4GB"),
+             make_fixnum(bytes));
+}
+
+Value make_ranges(const TSRange* ranges, uint32_t len, Value parser, BufferObj* buffer) {
+  Value list = Qnil;
+  TsParserObj* p = xts_parser(parser);
+  for (uint32_t i = 0; i < len; ++i) {
+    int64_t beg_byte = ranges[i].start_byte + p->visible_beg, end_byte = ranges[i].end_byte + p->visible_beg;
+    list = cons(cons(make_fixnum(buf_bytepos_to_charpos(buffer, beg_byte)),
+                     make_fixnum(buf_bytepos_to_charpos(buffer, end_byte))),
+                list);
+  }
+  return funcall_lisp(Q<"nreverse">, {list});
+}
+
+TSRange* make_ts_ranges(Value ranges, Value parser, uint32_t* len) {
+  int64_t n = xfixnum(funcall_lisp(Q<"length">, {ranges}));
+  if (n > int64_t(UINT32_MAX)) xsignal2(Qargs_out_of_range, ranges, make_fixnum(n));
+  *len = uint32_t(n);
+  auto* rs = static_cast<TSRange*>(malloc(sizeof(TSRange) * size_t(std::max<int64_t>(n, 1))));
+  TsParserObj* p = xts_parser(parser);
+  BufferObj* buffer = parser_buffer(p);
+  for (int64_t i = 0; i < n; ++i, ranges = XCDR(ranges)) {
+    Value r = XCAR(ranges);
+    int64_t bb = buf_charpos_to_bytepos(buffer, xfixnum(XCAR(r)));
+    int64_t eb = buf_charpos_to_bytepos(buffer, xfixnum(XCDR(r)));
+    rs[i] = TSRange{{0, 0}, {0, 0}, uint32_t(bb - p->visible_beg), uint32_t(eb - p->visible_beg)};
+  }
+  return rs;
+}
+
+Value get_affected_ranges(TSTree* old_tree, TSTree* new_tree, Value parser) {
+  BufferObj* buf = parser_buffer(xts_parser(parser));
+  if (old_tree) {
+    uint32_t len;
+    TSRange* ranges = ts_tree_get_changed_ranges(old_tree, new_tree, &len);
+    Value r = make_ranges(ranges, len, parser, buf);
+    free(ranges);
+    return r;
+  }
+  return list1(cons(make_fixnum(buf->begv), make_fixnum(buf->zv)));
+}
+
+void call_after_change_functions(Value parser, Value ranges) {
+  GcRoot k1(parser), k2(ranges);
+  for (Value f = xts_parser(parser)->after_change_functions; consp(f); f = XCDR(f)) {
+    // safe_calln: errors are logged, not propagated.
+    try {
+      funcall_lisp(XCAR(f), {ranges, parser});
+    } catch (LispSignal& s) {
+      funcall_lisp(Q<"message">, {make_string_auto("Error: %S"), cons(s.sym, s.data)});
+    }
+  }
+}
+
+// treesit_read_buffer: one character at BYTE_INDEX past visible_beg.
+const char* read_buffer(void* payload, uint32_t byte_index, TSPoint, uint32_t* bytes_read) {
+  auto* p = static_cast<TsParserObj*>(payload);
+  BufferObj* b = parser_buffer(p);
+  int64_t byte_pos = int64_t(byte_index) + p->visible_beg;
+  thread_local uint8_t buf[8];
+  if (!b->live || byte_pos >= p->visible_end) {
+    *bytes_read = 0;
+    return nullptr;
+  }
+  int64_t cpos = buf_bytepos_to_charpos(b, byte_pos);
+  int64_t c = int64_t(b->text[size_t(cpos - 1)]);
+  int n;
+  if (b->multibyte) n = char_string(c, buf);
+  else { buf[0] = uint8_t(c); n = 1; }
+  *bytes_read = uint32_t(n);
+  return reinterpret_cast<const char*>(buf);
+}
+
+// ------------------------------------------------------------ language loading
+struct LoadedLang {
+  Value symbol;
+  const TSLanguage* lang;
+  std::string filename;
+};
+std::vector<LoadedLang> lang_cache;
+
+void push_for_each_suffix(Value base, Value* candidates) {
+  for (Value s = var("dynamic-library-suffixes"); consp(s); s = XCDR(s)) {
+    Value c1 = funcall_lisp(Q<"concat">, {base, XCAR(s)});
+    Value c2 = funcall_lisp(Q<"concat">, {c1, make_string_auto(".0")});
+    Value c3 = funcall_lisp(Q<"concat">, {c2, make_string_auto(".0")});
+    *candidates = cons(c3, *candidates);
+    *candidates = cons(c2, *candidates);
+    for (int v = TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION; v <= TREE_SITTER_LANGUAGE_VERSION; ++v)
+      *candidates = cons(funcall_lisp(Q<"concat">, {c1, make_string_auto("." + std::to_string(v) + ".0")}), *candidates);
+    *candidates = cons(c1, *candidates);
+  }
+}
+
+bool find_override_name(Value lang, Value* name, Value* c_symbol) {
+  Value l = var("treesit-load-name-override-list");
+  if (!listp(l)) wrong_type(Qlistp, l);
+  for (; consp(l); l = XCDR(l)) {
+    Value entry = XCAR(l);
+    if (!listp(entry)) wrong_type(Qlistp, entry);
+    Value sym = XCAR(entry);
+    if (!symbolp(sym)) wrong_type(Qsymbolp, sym);
+    if (sym == lang) {
+      *name = funcall_lisp(Q<"nth">, {make_fixnum(1), entry});
+      if (!stringp(*name)) wrong_type(Qstringp, *name);
+      *c_symbol = funcall_lisp(Q<"nth">, {make_fixnum(2), entry});
+      if (!stringp(*c_symbol)) wrong_type(Qstringp, *c_symbol);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string str(Value s) { return std::string(xstring(s)->sv()); }
+
+}  // namespace
+
+const TSLanguage* treesit_load_language(Value language_symbol, Value* sig, Value* data, const char** filename) {
+  for (auto& e : lang_cache)
+    if (e.symbol == language_symbol) {
+      if (filename) *filename = e.filename.c_str();
+      return e.lang;
+    }
+  Value name = funcall_lisp(Q<"symbol-name">, {language_symbol});
+  GcRoot k0(name);
+  Value extra = var("treesit-extra-load-path");
+  if (!listp(extra)) wrong_type(Qlistp, extra);
+  Value lib_base = funcall_lisp(Q<"concat">, {make_string_auto("libtree-sitter-"), name});
+  Value base_name = funcall_lisp(Q<"concat">, {make_string_auto("tree-sitter-"), name});
+  GcRoot k1(lib_base), k2(base_name);
+  Value override_name = Qnil, override_c = Qnil;
+  bool found_override = find_override_name(language_symbol, &override_name, &override_c);
+  GcRoot k3(override_name), k4(override_c);
+  if (found_override) lib_base = override_name;
+  Value candidates = Qnil;
+  GcRoot k5(candidates);
+  push_for_each_suffix(lib_base, &candidates);
+  Value lib_name = funcall_lisp(Q<"expand-file-name">, {funcall_lisp(Q<"concat">, {make_string_auto("tree-sitter/"), lib_base}),
+                                                     var("user-emacs-directory")});
+  push_for_each_suffix(lib_name, &candidates);
+  for (Value t = funcall_lisp(Q<"reverse">, {extra}); consp(t); t = XCDR(t))
+    push_for_each_suffix(funcall_lisp(Q<"expand-file-name">, {lib_base, XCAR(t)}), &candidates);
+  void* handle = nullptr;
+  const char* err = nullptr;
+  Value errors = Qnil, loaded_lib = Qnil;
+  GcRoot k6(errors);
+  for (Value t = candidates; consp(t); t = XCDR(t)) {
+    std::string lib = str(funcall_lisp(Q<"encode-coding-string">, {XCAR(t), Q<"utf-8">, Qt}));
+    dlerror();
+    handle = dlopen(lib.c_str(), RTLD_LAZY);
+    err = handle ? nullptr : dlerror();
+    if (!err) {
+      loaded_lib = XCAR(t);
+      break;
+    }
+    errors = cons(make_string_auto(err), errors);
+  }
+  if (err) {
+    *sig = Q<"treesit-load-language-error">;
+    *data = cons(Q<"not-found">, funcall_lisp(Q<"nreverse">, {errors}));
+    return nullptr;
+  }
+  std::string c_name = found_override ? str(override_c) : str(base_name);
+  if (!found_override) std::replace(c_name.begin(), c_name.end(), '-', '_');
+  dlerror();
+  auto langfn = reinterpret_cast<const TSLanguage* (*)()>(dlsym(handle, c_name.c_str()));
+  err = dlerror();
+  if (err) {
+    *sig = Q<"treesit-load-language-error">;
+    *data = list2(Q<"symbol-error">, make_string_auto(err));
+    return nullptr;
+  }
+  const TSLanguage* lang = langfn();
+  TSParser* parser = ts_parser_new();
+  bool ok = ts_parser_set_language(parser, lang);
+  ts_parser_delete(parser);
+  if (!ok) {
+    Value msg = funcall_lisp(Q<"format-message">,
+                             {make_string_auto("%s's ABI version is %d, but supported versions are %d-%d"), loaded_lib,
+                              make_fixnum(ts_language_abi_version(lang)),
+                              make_fixnum(TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION),
+                              make_fixnum(TREE_SITTER_LANGUAGE_VERSION)});
+    *sig = Q<"treesit-load-language-error">;
+    *data = list2(Q<"language-grammar-version-mismatch">, msg);
+    return nullptr;
+  }
+  Dl_info info{};
+  std::string fname;
+  if (dladdr(reinterpret_cast<void*>(langfn), &info) && info.dli_fname) fname = info.dli_fname;
+  lang_cache.push_back({language_symbol, lang, fname});
+  if (filename) *filename = lang_cache.back().filename.c_str();
+  return lang;
+}
+
+Value resolve_language_symbol(Value lang) {
+  Value res = funcall_lisp(Q<"assoc">, {lang, var("treesit-language-remap-alist"), Q<"eq">});
+  return nilp(res) ? lang : XCDR(res);
+}
+
+void treesit_initialize() {}
+
+// ------------------------------------------------------------ change hooks
+TsEdit treesit_pre_change(BufferObj* b, int64_t start, int64_t old_end) {
+  TsEdit e;
+  if (nilp(base_of(b)->ts_parser_list)) return e;
+  e.active = true;
+  e.start_byte = buf_charpos_to_bytepos(b, start);
+  e.old_end_byte = buf_charpos_to_bytepos(b, old_end);
+  e.start_lc = linecol_maybe(b, e.start_byte, b->ts_linecol_point);
+  e.old_end_lc = linecol_maybe(b, e.old_end_byte, e.start_lc.bytepos ? e.start_lc : b->ts_linecol_point);
+  return e;
+}
+
+// treesit_record_change
+void treesit_post_change(BufferObj* b, const TsEdit& e, int64_t new_end) {
+  if (!e.active) return;
+  int64_t new_end_byte = buf_charpos_to_bytepos(b, new_end);
+  TsLinecol new_end_lc = linecol_maybe(b, new_end_byte, e.start_lc);
+  record_change_1(b, e.start_byte, e.old_end_byte, new_end_byte, e.start_lc, e.old_end_lc, new_end_lc);
+  if (new_end_lc.bytepos != 0) {
+    int64_t begv_byte = buf_charpos_to_bytepos(b, b->begv), zv_byte = buf_charpos_to_bytepos(b, b->zv);
+    TsLinecol nb = new_linecol_by_change(b, b->ts_linecol_begv, e.start_lc, e.old_end_lc, new_end_lc, begv_byte);
+    TsLinecol nz = new_linecol_by_change(b, b->ts_linecol_zv, e.start_lc, e.old_end_lc, new_end_lc, zv_byte);
+    b->ts_linecol_begv = nb;
+    b->ts_linecol_point = new_end_lc;
+    b->ts_linecol_zv = nz;
+  }
+}
+
+// ------------------------------------------------------------ objects
+TsParserObj::~TsParserObj() {
+  if (tree) ts_tree_delete(tree);
+  if (parser) ts_parser_delete(parser);
+}
+std::string TsParserObj::print_desc() const {
+  return "#<treesit-parser for " + std::string(symbol_name(language_symbol)) + ">";
+}
+std::string TsNodeObj::print_desc() const {
+  Value self = Qnil;
+  (void)self;
+  TsParserObj* p = xts_parser(parser);
+  if (timestamp != p->timestamp) return "#<treesit-node-outdated>";
+  BufferObj* b = parser_buffer(p);
+  if (!b->live) return "#<treesit-node-in-killed-buffer>";
+  bool named = ts_node_is_named(node);
+  const char* type = ts_node_type(node);
+  std::string d = named ? "" : "\"";
+  int64_t s = buf_bytepos_to_charpos(b, int64_t(ts_node_start_byte(node)) + p->visible_beg);
+  int64_t e = buf_bytepos_to_charpos(b, int64_t(ts_node_end_byte(node)) + p->visible_beg);
+  return "#<treesit-node " + d + (type ? type : "") + d + " in " + std::to_string(s) + "-" + std::to_string(e) + ">";
+}
+
+BufferObj* parser_buffer(TsParserObj* p) { return native_of<BufferObj>(p->buffer); }
+
+TsParserObj* check_ts_parser(Value obj) {
+  TsParserObj* p = xts_parser(obj);
+  if (!p) wrong_type(Q<"treesit-parser-p">, obj);
+  return p;
+}
+TsNodeObj* check_ts_node(Value obj) {
+  TsNodeObj* n = xts_node(obj);
+  if (!n) wrong_type(Q<"treesit-node-p">, obj);
+  return n;
+}
+void treesit_check_parser(Value obj) {
+  if (check_ts_parser(obj)->deleted) xsignal1(Q<"treesit-parser-deleted">, obj);
+}
+bool treesit_node_uptodate_p(Value obj) {
+  TsNodeObj* n = xts_node(obj);
+  return n->timestamp == xts_parser(n->parser)->timestamp;
+}
+bool treesit_node_buffer_live_p(Value obj) { return parser_buffer(xts_parser(xts_node(obj)->parser))->live; }
+void treesit_check_node(Value obj) {
+  check_ts_node(obj);
+  if (!treesit_node_uptodate_p(obj)) xsignal1(Q<"treesit-node-outdated">, obj);
+  if (!treesit_node_buffer_live_p(obj)) xsignal1(Q<"treesit-node-buffer-killed">, obj);
+}
+int64_t treesit_check_position(Value obj, BufferObj* buf) {
+  int64_t pos = position_arg(obj);
+  if (pos < buf->begv || pos > buf->zv) xsignal1(Qargs_out_of_range, obj);
+  return pos;
+}
+
+Value make_treesit_node(Value parser, TSNode node) {
+  auto* n = new TsNodeObj;
+  n->parser = parser;
+  n->node = node;
+  n->timestamp = xts_parser(parser)->timestamp;
+  return make_lib(n);
+}
+
+static Value make_treesit_parser(Value buffer, TSParser* parser, Value language, Value tag, bool tracks_linecol) {
+  auto* p = new TsParserObj;
+  p->language_symbol = language;
+  p->tag = tag;
+  p->buffer = buffer;
+  p->parser = parser;
+  p->input = TSInput{p, read_buffer, TSInputEncodingUTF8, nullptr};
+  BufferObj* b = native_of<BufferObj>(buffer);
+  p->visible_beg = buf_charpos_to_bytepos(b, b->begv);
+  p->visible_end = buf_charpos_to_bytepos(b, b->zv);
+  if (tracks_linecol) {
+    p->visi_beg_linecol = linecol_of_pos(b, p->visible_beg, TREESIT_BOB_LINECOL);
+    p->visi_end_linecol = linecol_of_pos(b, p->visible_end, p->visi_beg_linecol);
+  }
+  return make_lib(p);
+}
+
+// treesit_ensure_parsed: reparse if needed; returns the changed ranges.
+Value treesit_ensure_parsed(Value parser) {
+  TsParserObj* p = xts_parser(parser);
+  if (p->within_reparse) return Qnil;
+  p->within_reparse = true;
+  struct Guard { TsParserObj* p; ~Guard() { p->within_reparse = false; } } guard{p};
+  BufferObj* buffer = parser_buffer(p);
+  check_buffer_size(buffer);
+  sync_visible_region(parser);
+  if (!p->need_reparse) return Qnil;
+  TSTree* tree = p->tree;
+  TSTree* new_tree = ts_parser_parse(p->parser, tree, p->input);
+  if (!new_tree) xsignal1(Q<"treesit-parse-error">, p->buffer);
+  p->tree = new_tree;
+  p->need_reparse = false;
+  p->timestamp++;
+  Value ranges = get_affected_ranges(tree, new_tree, parser);
+  GcRoot k(ranges);
+  if (tree) ts_tree_delete(tree);
+  call_after_change_functions(parser, ranges);
+  return ranges;
+}
+
+// ------------------------------------------------------------ cursor helper
+static bool cursor_helper_1(TSTreeCursor* cursor, TSNode* target, uint32_t start_pos, uint32_t end_pos, int64_t limit) {
+  if (limit <= 0) return false;
+  TSNode cursor_node = ts_tree_cursor_current_node(cursor);
+  if (ts_node_eq(cursor_node, *target)) return true;
+  if (!((start_pos != end_pos && ts_tree_cursor_goto_first_child_for_byte(cursor, start_pos) != -1) ||
+        ts_tree_cursor_goto_first_child(cursor)))
+    return false;
+  while (ts_node_start_byte(cursor_node = ts_tree_cursor_current_node(cursor)) <= end_pos) {
+    if (ts_node_end_byte(cursor_node) >= end_pos && cursor_helper_1(cursor, target, start_pos, end_pos, limit - 1))
+      return true;
+    if (!ts_tree_cursor_goto_next_sibling(cursor)) break;
+  }
+  ts_tree_cursor_goto_parent(cursor);
+  return false;
+}
+
+// treesit_cursor_helper: a cursor positioned at NODE (rooted at the tree root).
+bool treesit_cursor_helper(TSTreeCursor* cursor, TSNode node, Value parser) {
+  uint32_t start_pos = ts_node_start_byte(node), end_pos = ts_node_end_byte(node);
+  TSNode root = ts_tree_root_node(xts_parser(parser)->tree);
+  *cursor = ts_tree_cursor_new(root);
+  bool ok = cursor_helper_1(cursor, &node, start_pos, end_pos, TREESIT_RECURSION_LIMIT);
+  if (!ok) ts_tree_cursor_delete(cursor);
+  return ok;
+}
+
+// ------------------------------------------------------------ primitives
+static void check_range_argument(Value ranges) {
+  BufferObj* buffer = current_buffer();
+  int64_t last = buffer->begv;
+  if (!listp(ranges)) wrong_type(Qlistp, ranges);
+  for (Value t = ranges; consp(t); t = XCDR(t)) {
+    Value r = XCAR(t);
+    if (!consp(r)) wrong_type(Qconsp, r);
+    if (!fixnump(XCAR(r))) wrong_type(Qfixnump, XCAR(r));
+    if (!fixnump(XCDR(r))) wrong_type(Qfixnump, XCDR(r));
+    int64_t beg = xfixnum(XCAR(r)), end = xfixnum(XCDR(r));
+    if (!(last <= beg && beg <= end && end <= buffer->zv))
+      xsignal2(Q<"treesit-range-invalid">, make_string_auto("RANGE is either overlapping, out-of-order or out-of-range"),
+               ranges);
+    last = end;
+  }
+}
+
+static Value buffer_arg(Value buffer, BufferObj** buf) {
+  if (nilp(buffer)) {
+    *buf = current_buffer();
+    return current_buffer_value();
+  }
+  if (!pvecp(buffer, PVec::Buffer)) wrong_type(Q<"bufferp">, buffer);
+  *buf = native_of<BufferObj>(buffer);
+  return buffer;
+}
+
+static Value parser_create(Value language, Value buffer, Value no_reuse, Value tag) {
+  if (!symbolp(language)) wrong_type(Qsymbolp, language);
+  if (!symbolp(tag)) wrong_type(Qsymbolp, tag);
+  BufferObj* buf;
+  Value buf_orig = buffer_arg(buffer, &buf);
+  buf = base_of(buf);
+  if (tag == Qt) wrong_type(list2(Q<"not">, Qt), Qt);
+  check_buffer_size(buf);
+  Value remapped = resolve_language_symbol(language);
+  if (!symbolp(remapped)) wrong_type(Qsymbolp, remapped);
+  if (nilp(no_reuse))
+    for (Value t = buf->ts_parser_list; consp(t); t = XCDR(t)) {
+      TsParserObj* p = xts_parser(XCAR(t));
+      if (p->tag == tag && p->language_symbol == language && p->buffer == buf_orig) return XCAR(t);
+    }
+  Value sig = Qnil, data = Qnil;
+  GcRoot k1(sig), k2(data);
+  const TSLanguage* lang = treesit_load_language(remapped, &sig, &data);
+  if (!lang) xsignal(sig, data);
+  TSParser* parser = ts_parser_new();
+  ts_parser_set_language(parser, lang);
+  bool need_linecol = !nilp(funcall_lisp(Q<"memq">, {remapped, var("treesit-languages-require-line-column-tracking")}));
+  Value lp = make_treesit_parser(buf_orig, parser, language, tag, need_linecol);
+  GcRoot k3(lp);
+  if (need_linecol && !buf_tracks_linecol_p(buf)) {
+    buf->ts_linecol_begv = buf->ts_linecol_point = buf->ts_linecol_zv = TREESIT_BOB_LINECOL;
+  }
+  buf->ts_parser_list = cons(lp, buf->ts_parser_list);
+  return lp;
+}
+
+static Value parser_root_node(Value parser) {
+  treesit_check_parser(parser);
+  treesit_ensure_parsed(parser);
+  return make_treesit_node(parser, ts_tree_root_node(xts_parser(parser)->tree));
+}
+
+static int64_t node_pos(Value node, bool end) {
+  TsNodeObj* n = xts_node(node);
+  TsParserObj* p = xts_parser(n->parser);
+  uint32_t off = end ? ts_node_end_byte(n->node) : ts_node_start_byte(n->node);
+  return buf_bytepos_to_charpos(parser_buffer(p), int64_t(off) + p->visible_beg);
+}
+
+static bool cursor_first_child_for_byte(TSTreeCursor* cursor, int64_t pos, bool named) {
+  if (ts_tree_cursor_goto_first_child_for_byte(cursor, uint32_t(pos)) == -1 && !ts_tree_cursor_goto_first_child(cursor))
+    return false;
+  TSNode node = ts_tree_cursor_current_node(cursor);
+  while (named && !ts_node_is_named(node)) {
+    if (!ts_tree_cursor_goto_next_sibling(cursor)) return false;
+    node = ts_tree_cursor_current_node(cursor);
+  }
+  while (int64_t(ts_node_end_byte(node)) <= pos) {
+    if (ts_tree_cursor_goto_next_sibling(cursor)) node = ts_tree_cursor_current_node(cursor);
+    else return false;
+  }
+  return true;
+}
+
+EL_INIT_PRIO(init_treesit, 172) {
+  define_error(Q<"treesit-error">, "Generic tree-sitter error", {Qerror});
+  for (auto [s, m] : std::initializer_list<std::pair<const char*, const char*>>{
+           {"treesit-query-error", "Query pattern is malformed"},
+           {"treesit-parse-error", "Parse failed"},
+           {"treesit-range-invalid", "RANGES are invalid: they have to be ordered and should not overlap"},
+           {"treesit-buffer-too-large", "Buffer too large (> 4GiB)"},
+           {"treesit-load-language-error", "Cannot load language definition"},
+           {"treesit-node-outdated", "This node is outdated, please retrieve a new one"},
+           {"treesit-buffer-changed",
+            "Buffer content changed, please don't edit buffer in predicate function, etc"},
+           {"treesit-node-buffer-killed", "The buffer associated with this node is killed"},
+           {"treesit-parser-deleted", "This parser is deleted and cannot be used"},
+           {"treesit-invalid-predicate",
+            "Invalid predicate, see `treesit-thing-settings' for valid forms for a predicate"}})
+    define_error(intern(s), m, {Q<"treesit-error">});
+
+  defvar_lisp("treesit-load-name-override-list", Qnil);
+  defvar_lisp("treesit-extra-load-path", Qnil);
+  defvar_lisp("treesit-thing-settings", Qnil);
+  defvar_lisp("treesit-language-remap-alist", Qnil);
+  funcall_lisp(Q<"make-variable-buffer-local">, {Q<"treesit-language-remap-alist">});
+  defvar_lisp("treesit-languages-require-line-column-tracking", list1(Q<"haskell">));
+  defvar_lisp("treesit-major-mode-remap-alist", Qnil);
+
+  DEFUN("treesit-available-p", () -> bool { return true; });
+  DEFUN("treesit-language-available-p", (Value language, Opt<Value> detail) -> Value {
+    if (!symbolp(language)) wrong_type(Qsymbolp, language);
+    Value sig = Qnil, data = Qnil;
+    GcRoot k1(sig), k2(data);
+    const TSLanguage* l = treesit_load_language(language, &sig, &data);
+    bool d = !nilp(detail.value_or(Qnil));
+    if (!l) return d ? cons(Qnil, data) : Qnil;
+    return d ? cons(Qt, Qnil) : Qt;
+  });
+  DEFUN("treesit-library-abi-version", (Opt<Value> min_compatible) -> int64_t {
+    return nilp(min_compatible.value_or(Qnil)) ? TREE_SITTER_LANGUAGE_VERSION
+                                               : TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION;
+  });
+  DEFUN("treesit-language-abi-version", (Opt<Value> language) -> Value {
+    Value lang = language.value_or(Qnil);
+    if (!symbolp(lang)) wrong_type(Qsymbolp, lang);
+    Value sig = Qnil, data = Qnil;
+    const TSLanguage* l = treesit_load_language(lang, &sig, &data);
+    return l ? make_fixnum(ts_language_abi_version(l)) : Qnil;
+  });
+  DEFUN("treesit-grammar-location", (Value language) -> Value {
+    if (!symbolp(language)) wrong_type(Qsymbolp, language);
+    Value sig = Qnil, data = Qnil;
+    const char* fname = nullptr;
+    const TSLanguage* l = treesit_load_language(language, &sig, &data, &fname);
+    if (!l || !fname || !*fname) return Qnil;
+    return funcall_lisp(Q<"decode-coding-string">, {make_string(std::string_view(fname), false), Q<"utf-8">});
+  });
+
+  // Line/column tracking.
+  DEFUN("treesit-tracking-line-column-p", (Opt<Value> buffer) -> bool {
+    BufferObj* b;
+    buffer_arg(buffer.value_or(Qnil), &b);
+    return buf_tracks_linecol_p(b);
+  });
+  DEFUN("treesit-parser-tracking-line-column-p", (Value parser) -> bool {
+    return check_ts_parser(parser)->visi_beg_linecol.bytepos != 0;
+  });
+  DEFUN("treesit--linecol-at", (Value pos) -> Value {
+    BufferObj* b = current_buffer();
+    int64_t fixpos = treesit_check_position(pos, b);
+    TsLinecol lc = linecol_of_pos(b, buf_charpos_to_bytepos(b, fixpos), b->ts_linecol_point);
+    return cons(make_fixnum(lc.line), make_fixnum(lc.col));
+  });
+  DEFUN("treesit--linecol-cache-set", (Value line, Value col, Value bytepos) -> Value {
+    for (Value v : {line, col, bytepos})
+      if (!fixnump(v)) wrong_type(Qfixnump, v);
+    current_buffer()->ts_linecol_point = TsLinecol{xfixnum(bytepos), xfixnum(line), xfixnum(col)};
+    return Qnil;
+  });
+  DEFUN("treesit--linecol-cache", () -> Value {
+    TsLinecol c = current_buffer()->ts_linecol_point;
+    return list({Q<":line">, make_fixnum(c.line), Q<":col">, make_fixnum(c.col), Q<":bytepos">, make_fixnum(c.bytepos)});
+  });
+
+  // Parsers.
+  DEFUN("treesit-parser-p", (Value o) -> bool { return xts_parser(o) != nullptr; });
+  DEFUN("treesit-node-p", (Value o) -> bool { return xts_node(o) != nullptr; });
+  DEFUN("treesit-compiled-query-p", (Value o) -> bool { return xts_query(o) != nullptr; });
+  DEFUN("treesit-query-p", (Value o) -> bool { return xts_query(o) || consp(o) || stringp(o); });
+  DEFUN("treesit-parser-create", (Value language, Opt<Value> buffer, Opt<Value> no_reuse, Opt<Value> tag) -> Value {
+    return parser_create(language, buffer.value_or(Qnil), no_reuse.value_or(Qnil), tag.value_or(Qnil));
+  });
+  DEFUN("treesit-parser-delete", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    TsParserObj* p = xts_parser(parser);
+    BufferObj* b = base_of(parser_buffer(p));
+    b->ts_parser_list = funcall_lisp(Q<"delete">, {parser, b->ts_parser_list});
+    p->deleted = true;
+    return Qnil;
+  });
+  DEFUN("treesit-parser-list", (Opt<Value> buffer, Opt<Value> language, Opt<Value> tag) -> Value {
+    BufferObj* buf;
+    Value buf_orig = buffer_arg(buffer.value_or(Qnil), &buf);
+    buf = base_of(buf);
+    Value lang = language.value_or(Qnil), tg = tag.value_or(Qnil), out = Qnil;
+    for (Value t = buf->ts_parser_list; consp(t); t = XCDR(t)) {
+      TsParserObj* p = xts_parser(XCAR(t));
+      if ((nilp(lang) || lang == p->language_symbol) && (tg == Qt || tg == p->tag) && p->buffer == buf_orig)
+        out = cons(XCAR(t), out);
+    }
+    return funcall_lisp(Q<"nreverse">, {out});
+  });
+  DEFUN("treesit-parser-buffer", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    return xts_parser(parser)->buffer;
+  });
+  DEFUN("treesit-parser-language", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    return xts_parser(parser)->language_symbol;
+  });
+  DEFUN("treesit-parser-tag", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    return xts_parser(parser)->tag;
+  });
+  DEFUN("treesit-parser-embed-level", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    return xts_parser(parser)->embed_level;
+  });
+  DEFUN("treesit-parser-set-embed-level", (Value parser, Value level) -> Value {
+    treesit_check_parser(parser);
+    if (!nilp(level)) {
+      if (!numberp(level)) wrong_type(Q<"numberp">, level);
+      if (fixnump(level) && xfixnum(level) < 0) xsignal(Qargs_out_of_range, list1(level));
+    }
+    xts_parser(parser)->embed_level = level;
+    return level;
+  });
+  DEFUN("treesit-parser-root-node", (Value parser) -> Value { return parser_root_node(parser); });
+  DEFUN("treesit-parser-set-included-ranges", (Value parser, Value ranges) -> Value {
+    treesit_check_parser(parser);
+    if (!nilp(ranges) && !consp(ranges)) wrong_type(Qconsp, ranges);
+    TsParserObj* p = xts_parser(parser);
+    if (!nilp(funcall_lisp(Q<"equal">, {p->last_set_ranges, ranges}))) return Qnil;
+    check_range_argument(ranges);
+    check_buffer_size(parser_buffer(p));
+    sync_visible_region(parser);
+    bool success;
+    if (nilp(ranges)) {
+      success = ts_parser_set_included_ranges(p->parser, nullptr, 0);
+    } else {
+      uint32_t len = 0;
+      TSRange* rs = make_ts_ranges(ranges, parser, &len);
+      success = ts_parser_set_included_ranges(p->parser, rs, len);
+      free(rs);
+    }
+    if (!success)
+      xsignal2(Q<"treesit-range-invalid">, make_string_auto("Something went wrong when setting ranges"), ranges);
+    p->need_reparse = true;
+    p->last_set_ranges = funcall_lisp(Q<"copy-tree">, {ranges});
+    return Qnil;
+  });
+  DEFUN("treesit-parser-included-ranges", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    return xts_parser(parser)->last_set_ranges;
+  });
+  DEFUN("treesit-parser-notifiers", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    return xts_parser(parser)->after_change_functions;
+  });
+  DEFUN("treesit-parser-add-notifier", (Value parser, Value function) -> Value {
+    treesit_check_parser(parser);
+    TsParserObj* p = xts_parser(parser);
+    if (nilp(funcall_lisp(Q<"memq">, {function, p->after_change_functions})))
+      p->after_change_functions = cons(function, p->after_change_functions);
+    return Qnil;
+  });
+  DEFUN("treesit-parser-remove-notifier", (Value parser, Value function) -> Value {
+    treesit_check_parser(parser);
+    TsParserObj* p = xts_parser(parser);
+    if (!nilp(funcall_lisp(Q<"memq">, {function, p->after_change_functions})))
+      p->after_change_functions = funcall_lisp(Q<"delq">, {function, p->after_change_functions});
+    return Qnil;
+  });
+  DEFUN("treesit-parse-string", (Value string, Value language) -> Value {
+    if (!symbolp(language)) wrong_type(Qsymbolp, language);
+    if (!stringp(string)) wrong_type(Qstringp, string);
+    Value name = funcall_lisp(Q<"generate-new-buffer-name">, {make_string_auto(" *treesit-parse-string*"), Qnil});
+    Value buffer = funcall_lisp(Q<"get-buffer-create">, {name, Qt});
+    GcRoot k(buffer);
+    Value old = current_buffer_value();
+    funcall_lisp(Q<"set-buffer">, {buffer});
+    funcall_lisp(Q<"insert">, {string});
+    funcall_lisp(Q<"set-buffer">, {old});
+    Value parser = parser_create(language, buffer, Qt, Qnil);
+    GcRoot kp(parser);
+    xts_parser(parser)->need_to_gc_buffer = true;
+    native_of<BufferObj>(buffer)->ts_parser_list = Qnil;
+    return parser_root_node(parser);
+  });
+  DEFUN("treesit-parser-changed-regions", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    return treesit_ensure_parsed(parser);
+  });
+
+  // Nodes.
+  DEFUN("treesit-node-type", (Value node) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    const char* type = ts_node_type(xts_node(node)->node);
+    return make_string_auto(type ? type : "");
+  });
+  DEFUN("treesit-node-start", (Value node) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    return make_fixnum(node_pos(node, false));
+  });
+  DEFUN("treesit-node-end", (Value node) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    return make_fixnum(node_pos(node, true));
+  });
+  DEFUN("treesit-node-string", (Value node) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    char* s = ts_node_string(xts_node(node)->node);
+    Value r = make_string_auto(s);
+    free(s);
+    return r;
+  });
+  DEFUN("treesit-node-parent", (Value node) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    TsNodeObj* n = xts_node(node);
+    Value parser = n->parser;
+    TSTreeCursor cursor;
+    if (!treesit_cursor_helper(&cursor, n->node, parser)) return Qnil;
+    Value r = Qnil;
+    if (ts_tree_cursor_goto_parent(&cursor)) r = make_treesit_node(parser, ts_tree_cursor_current_node(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return r;
+  });
+  DEFUN("treesit-node-child", (Value node, Value n, Opt<Value> named) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    if (!integerp(n)) wrong_type(Qintegerp, n);
+    int64_t idx = fixnump(n) ? xfixnum(n) : INT64_MAX;
+    TSNode tn = xts_node(node)->node;
+    bool nm = !nilp(named.value_or(Qnil));
+    if (idx < 0) idx += nm ? ts_node_named_child_count(tn) : ts_node_child_count(tn);
+    if (idx < 0) return Qnil;
+    if (idx > int64_t(UINT32_MAX)) xsignal1(Qargs_out_of_range, n);
+    TSNode child = nm ? ts_node_named_child(tn, uint32_t(idx)) : ts_node_child(tn, uint32_t(idx));
+    if (ts_node_is_null(child)) return Qnil;
+    return make_treesit_node(xts_node(node)->parser, child);
+  });
+  DEFUN("treesit-node-check", (Value node, Value property) -> Value {
+    if (nilp(node)) return Qnil;
+    check_ts_node(node);
+    if (!symbolp(property)) wrong_type(Qsymbolp, property);
+    TsNodeObj* n = xts_node(node);
+    TSNode tn = n->node;
+    if (property == Q<"outdated">) return treesit_node_uptodate_p(node) ? Qnil : Qt;
+    if (property == Q<"live">) {
+      TsParserObj* p = xts_parser(n->parser);
+      return !p->deleted && treesit_node_uptodate_p(node) && treesit_node_buffer_live_p(node) ? Qt : Qnil;
+    }
+    treesit_check_node(node);
+    bool r;
+    if (property == Q<"named">) r = ts_node_is_named(tn);
+    else if (property == Q<"missing">) r = ts_node_is_missing(tn);
+    else if (property == Q<"extra">) r = ts_node_is_extra(tn);
+    else if (property == Q<"has-error">) r = ts_node_has_error(tn);
+    else
+      xsignal2(Qerror, make_string_auto("Expecting `named', `missing', `extra', `outdated', `has-error', or `live', but got"),
+               property);
+    return r ? Qt : Qnil;
+  });
+  DEFUN("treesit-node-field-name-for-child", (Value node, Value n) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    if (!integerp(n)) wrong_type(Qintegerp, n);
+    int64_t idx = fixnump(n) ? xfixnum(n) : INT64_MAX;
+    TSNode tn = xts_node(node)->node;
+    if (idx < 0) idx += ts_node_child_count(tn);
+    if (idx < 0) return Qnil;
+    if (idx > int64_t(UINT32_MAX)) xsignal1(Qargs_out_of_range, n);
+    const char* name = ts_node_field_name_for_child(tn, uint32_t(idx));
+    return name ? make_string_auto(name) : Qnil;
+  });
+  DEFUN("treesit-node-child-count", (Value node, Opt<Value> named) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    TSNode tn = xts_node(node)->node;
+    return make_fixnum(nilp(named.value_or(Qnil)) ? ts_node_child_count(tn) : ts_node_named_child_count(tn));
+  });
+  DEFUN("treesit-node-child-by-field-name", (Value node, Value field_name) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    if (!stringp(field_name)) wrong_type(Qstringp, field_name);
+    std::string_view f = xstring(field_name)->sv();
+    TSNode child = ts_node_child_by_field_name(xts_node(node)->node, f.data(), uint32_t(f.size()));
+    if (ts_node_is_null(child)) return Qnil;
+    return make_treesit_node(xts_node(node)->parser, child);
+  });
+  DEFUN("treesit-node-next-sibling", (Value node, Opt<Value> named) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    TSNode tn = xts_node(node)->node;
+    TSNode s = nilp(named.value_or(Qnil)) ? ts_node_next_sibling(tn) : ts_node_next_named_sibling(tn);
+    return ts_node_is_null(s) ? Qnil : make_treesit_node(xts_node(node)->parser, s);
+  });
+  DEFUN("treesit-node-prev-sibling", (Value node, Opt<Value> named) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    TSNode tn = xts_node(node)->node;
+    TSNode s = nilp(named.value_or(Qnil)) ? ts_node_prev_sibling(tn) : ts_node_prev_named_sibling(tn);
+    return ts_node_is_null(s) ? Qnil : make_treesit_node(xts_node(node)->parser, s);
+  });
+  DEFUN("treesit-node-first-child-for-pos", (Value node, Value pos, Opt<Value> named) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    TsNodeObj* n = xts_node(node);
+    TsParserObj* p = xts_parser(n->parser);
+    BufferObj* buf = parser_buffer(p);
+    int64_t fixpos = treesit_check_position(pos, buf);
+    int64_t byte_pos = buf_charpos_to_bytepos(buf, fixpos);
+    TSTreeCursor cursor = ts_tree_cursor_new(n->node);
+    if (!cursor_first_child_for_byte(&cursor, byte_pos - p->visible_beg, !nilp(named.value_or(Qnil)))) {
+      ts_tree_cursor_delete(&cursor);
+      return Qnil;
+    }
+    Value r = make_treesit_node(n->parser, ts_tree_cursor_current_node(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return r;
+  });
+  DEFUN("treesit-node-descendant-for-range", (Value node, Value beg, Value end, Opt<Value> named) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    TsNodeObj* n = xts_node(node);
+    TsParserObj* p = xts_parser(n->parser);
+    BufferObj* buf = parser_buffer(p);
+    int64_t fb = treesit_check_position(beg, buf), fe = treesit_check_position(end, buf);
+    int64_t bb = buf_charpos_to_bytepos(buf, fb) - p->visible_beg, eb = buf_charpos_to_bytepos(buf, fe) - p->visible_beg;
+    TSNode child = nilp(named.value_or(Qnil)) ? ts_node_descendant_for_byte_range(n->node, uint32_t(bb), uint32_t(eb))
+                                              : ts_node_named_descendant_for_byte_range(n->node, uint32_t(bb), uint32_t(eb));
+    return ts_node_is_null(child) ? Qnil : make_treesit_node(n->parser, child);
+  });
+  DEFUN("treesit-node-eq", (Value n1, Value n2) -> Value {
+    if (nilp(n1) || nilp(n2)) return Qnil;
+    check_ts_node(n1);
+    check_ts_node(n2);
+    return ts_node_eq(xts_node(n1)->node, xts_node(n2)->node) ? Qt : Qnil;
+  });
+}
+#endif
+
+}  // namespace el
