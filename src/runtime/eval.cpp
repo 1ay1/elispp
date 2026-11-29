@@ -68,6 +68,8 @@ void mark_runtime_roots(Tracer& t) {
   for (LispSignal* s = sig_head; s; s = s->prev) { t.mark(s->sym); t.mark(s->data); t.mark(s->obj); }
   for (LispThrow* s = throw_head; s; s = s->prev) { t.mark(s->tag); t.mark(s->value); }
   for (BtFrame* b = bt_base; b < bt_top; ++b) t.mark(b->fn);
+  extern void mark_profiler_roots(Tracer&);
+  mark_profiler_roots(t);
   t.mark(Vtoplevel_specials);
   extern Value uncaught_backtrace;
   t.mark(uncaught_backtrace);

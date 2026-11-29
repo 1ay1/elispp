@@ -59,6 +59,8 @@ extern uint64_t gc_threshold;
 extern uint64_t gc_bytes_since;
 extern uint64_t gc_count;
 extern bool gc_inhibit;
+extern bool profiler_memory_running;    // runtime/profiler.cpp
+void malloc_probe(size_t size);         // alloc.c malloc_probe
 
 enum Pool : uint8_t { P_CONS, P_FLOAT, P_SYMBOL, P_STRING, P_VEC_FIRST };
 void* gc_alloc_pool(int pool_kind, size_t bytes);

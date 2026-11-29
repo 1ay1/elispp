@@ -336,6 +336,7 @@ void* fast_alloc_slow(FastPool& fp) {
   int pool = &fp == &fast_cons_pool ? P_CONS : P_FLOAT;
   PoolState& ps = pools[pool];
   gc_bytes_since += BLOCK / 4;   // amortized accounting per block step
+  if (profiler_memory_running) [[unlikely]] malloc_probe(BLOCK / 4);
   if (gc_bytes_since > gc_threshold && !gc_inhibit && stack_bottom) garbage_collect();
   for (;;) {
     if (ps.cur >= ps.blocks.size()) {
@@ -385,6 +386,7 @@ void Tracer::mark(Value v) {
 void* gc_alloc_pool(int pool, size_t bytes) {
   if (!pools_ready) init_pools();
   gc_bytes_since += bytes;
+  if (profiler_memory_running) [[unlikely]] malloc_probe(bytes);
   if (gc_bytes_since > gc_threshold && !gc_inhibit && stack_bottom) garbage_collect();
   if (pool >= P_VEC_FIRST) {
     if (bytes > 2048) return alloc_large(bytes);

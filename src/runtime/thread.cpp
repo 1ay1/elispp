@@ -13,6 +13,8 @@
 // specpdl), and on switch-in the incoming thread's are re-established.
 #include <sys/mman.h>
 #include <ucontext.h>
+#include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -259,6 +261,11 @@ static bool runnable(ThreadObj* t);
 static void switch_to(ThreadObj* next) {
   if (next == cur) return;
   ThreadObj* prev = cur;
+  // The profiler's SIGPROF handler must not sample while the per-thread
+  // backtrace globals are half swapped.
+  extern volatile sig_atomic_t bt_switching;   // runtime/profiler.cpp
+  bt_switching = 1;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
   if (!prev->finished) {
     unbind_for_switch(specpdl);
     save_globals(prev->st);
@@ -267,6 +274,8 @@ static void switch_to(ThreadObj* next) {
   }
   cur = next;
   restore_globals(next->st);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  bt_switching = 0;
   rebind_for_switch(specpdl);
   if (prev->finished) {
     zombie = prev;

@@ -1,6 +1,7 @@
 // runtime.hpp — non-local exits, dynamic binding (specpdl), VM stack.
 #pragma once
 #include "core/value.hpp"
+#include <atomic>
 #include <vector>
 
 namespace el {
@@ -88,7 +89,12 @@ extern BtFrame* bt_end;
 [[noreturn]] void bt_overflow();
 [[gnu::always_inline]] inline void backtrace_push(Value fn, Value* args, int64_t n) {
   if (bt_top == bt_end) [[unlikely]] bt_overflow();
-  *bt_top++ = {fn, args, n};
+  // The profiler's SIGPROF handler reads bt_base..bt_top: publish the frame
+  // before the new top (a compiler-only barrier).
+  BtFrame* f = bt_top;
+  *f = {fn, args, n};
+  std::atomic_signal_fence(std::memory_order_release);
+  bt_top = f + 1;
 }
 [[gnu::always_inline]] inline void backtrace_pop() { --bt_top; }
 inline size_t backtrace_depth() { return size_t(bt_top - bt_base); }
