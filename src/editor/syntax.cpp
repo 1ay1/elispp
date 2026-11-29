@@ -60,6 +60,31 @@ struct Ctx {
     comment_end_can_be_escaped = truthy(find_symbol_value(Q<"comment-end-can-be-escaped">));
     multibyte_syntax_as_symbol = truthy(find_symbol_value(Q<"multibyte-syntax-as-symbol">));
     words_include_escapes = truthy(find_symbol_value(Q<"words-include-escapes">));
+    if (lookup_props) read_done();
+  }
+
+  // syntax.c parse_sexp_propertize: before a scan looks at the properties
+  // of a char at or beyond `syntax-propertize--done', have
+  // internal--syntax-propertize fill them in (errors are ignored, as
+  // safe_calln does). DONE caches the variable between calls.
+  mutable int64_t done = INT64_MAX;
+  void read_done() const {
+    Value d = find_symbol_value(Q<"syntax-propertize--done">);
+    done = fixnump(d) ? xfixnum(d) : INT64_MAX;
+  }
+  [[gnu::noinline]] void propertize(int64_t charpos) const {
+    if (charpos < done || done >= b->zv) return;
+    if (nilp(xsymbol(Q<"internal--syntax-propertize">)->function)) { done = INT64_MAX; return; }
+    int64_t before = done;
+    HandlerState hs;
+    try {
+      funcall_lisp(Q<"internal--syntax-propertize">, {make_fixnum(std::min(b->zv, charpos + 1))});
+    } catch (const LispSignal&) {
+      hs.restore();
+    }
+    read_done();
+    // Never retry a propertizer that did not move (syntax.c signals).
+    if (done <= before) done = INT64_MAX;
   }
 
   int64_t BEGV() const { return b->begv; }
@@ -70,10 +95,13 @@ struct Ctx {
   int SWF(int64_t pos) const {
     int c = FETCH(pos);
     Value e = Qnil;
-    if (lookup_props && !b->props.empty()) {
-      Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
-      if (consp(p)) e = p;
-      else if (pvecp(p, PVec::CharTable)) e = funcall_lisp(Q<"aref">, {p, make_fixnum(c)});
+    if (lookup_props) {
+      if (pos >= done) [[unlikely]] propertize(pos);
+      if (!b->props.empty()) {
+        Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
+        if (consp(p)) e = p;
+        else if (pvecp(p, PVec::CharTable)) e = funcall_lisp(Q<"aref">, {p, make_fixnum(c)});
+      }
     }
     if (nilp(e)) e = syntax_entry_of(c);
     if (!consp(e) || !fixnump(XCAR(e))) return Swhitespace;
@@ -82,9 +110,12 @@ struct Ctx {
   int SYN(int64_t pos) const { return SWF(pos) & 0xff; }
   int64_t MATCH(int64_t pos) const {
     Value e = syntax_entry_of(FETCH(pos));
-    if (lookup_props && !b->props.empty()) {
-      Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
-      if (consp(p)) e = p;
+    if (lookup_props) {
+      if (pos >= done) [[unlikely]] propertize(pos);
+      if (!b->props.empty()) {
+        Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
+        if (consp(p)) e = p;
+      }
     }
     return consp(e) && fixnump(XCDR(e)) ? xfixnum(XCDR(e)) : -1;
   }
