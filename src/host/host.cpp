@@ -104,7 +104,12 @@ static void flush_delayed() {
 static void message_dolog(Value s) {
   Value mlm = find_symbol_value(Q<"message-log-max">);
   if (nilp(mlm) || mlm == Qunbound) return;
-  auto call = [](Value f, std::initializer_list<Value> a) { return funcall_lisp(f, a); };
+  // Like xdisp.c, use the primitives themselves: advice on goto-char,
+  // insert, ... must not see (or recurse through) message logging.
+  auto call = [](Value f, std::initializer_list<Value> a) {
+    extern Value primitive_function(std::string_view name);   // runtime/control.cpp
+    return funcall_lisp(primitive_function(symbol_name(f)), a);
+  };
   Value name = find_symbol_value(Q<"messages-buffer-name">);
   if (!stringp(name)) {
     name = make_string_auto("*Messages*");

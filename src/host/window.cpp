@@ -262,7 +262,14 @@ void resize_frame_windows(Value frame, int64_t cols, int64_t lines) {
 // ------------------------------------------------------------ select
 static void select_window(Value w, bool norecord) {
   WindowObj* nw = live_window(w);
-  if (pvecp(selected_win, PVec::Window) && xwin(selected_win)->is_live() && !(selected_win == w)) {
+  // window.c select_window: make the window's buffer current; if it is
+  // already the selected window, point is not swapped from window-point.
+  funcall_lisp(Q<"set-buffer">, {nw->contents});
+  if (selected_win == w) {
+    if (!norecord) nw->use_time = ++use_time_counter;
+    return;
+  }
+  if (pvecp(selected_win, PVec::Window) && xwin(selected_win)->is_live()) {
     WindowObj* ow = xwin(selected_win);
     // The selected window's point lives in its buffer; save it.
     BufferObj* ob = native_of<BufferObj>(ow->contents);
@@ -270,7 +277,6 @@ static void select_window(Value w, bool norecord) {
   }
   selected_win = w;
   live_frame(nw->frame)->selected_window = w;
-  funcall_lisp(Q<"set-buffer">, {nw->contents});
   BufferObj* b = native_of<BufferObj>(nw->contents);
   b->pt = std::clamp(marker_pos(nw->pointm, b->pt), b->begv, b->zv);
   if (!norecord) nw->use_time = ++use_time_counter;

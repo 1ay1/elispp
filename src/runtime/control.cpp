@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
+#include <unordered_map>
 #include "compiler/compiler.hpp"
 #include "prims/defun.hpp"
 
@@ -20,6 +22,11 @@ void run_initializers() {
   for (InitReg* r : all) r->fn();
 }
 
+static std::unordered_map<std::string_view, Value>& subr_registry() {
+  static std::unordered_map<std::string_view, Value> m;
+  return m;
+}
+
 Value register_subr(const char* name, SubrFn fn, int16_t min_args, int16_t max_args) {
   Subr* s = static_cast<Subr*>(gc_alloc(sizeof(Subr)));
   s->type = PVec::Subr;
@@ -32,7 +39,15 @@ Value register_subr(const char* name, SubrFn fn, int16_t min_args, int16_t max_a
   s->sym = sym;
   Value v = make_vec_value(s);
   xsymbol(sym)->function = v;
+  subr_registry()[name] = v;   // subrs are never freed (static allocation in Emacs)
   return v;
+}
+
+// The primitive NAME as defined in C, regardless of the symbol's current
+// function (advice, redefinition): what C code calls as Fxxx.
+Value primitive_function(std::string_view name) {
+  auto it = subr_registry().find(name);
+  return it == subr_registry().end() ? intern(name) : it->second;
 }
 
 void defalias_internal(const char* alias, const char* target) { xsymbol(intern(alias))->function = intern(target); }
