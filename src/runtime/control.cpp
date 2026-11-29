@@ -178,8 +178,14 @@ static bool functionp(Value f) {
   return false;
 }
 
+Value subr_interactive_form(Value f);   // runtime/subr_interactive.cpp
+
 Value interactive_form(Value cmd) {
   Value f = indirect_function(cmd);
+  if (subrp(f)) {
+    Value form = subr_interactive_form(f);
+    if (!nilp(form)) return form;
+  }
   if (closurep(f)) {
     Closure* c = xclosure(f);
     if (c->size > CLOSURE_INTERACTIVE) {

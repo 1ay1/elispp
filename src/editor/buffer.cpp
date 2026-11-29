@@ -1074,26 +1074,43 @@ EL_INIT_PRIO(init_buffers, 30) {
     while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p;
     return p;
   });
-  DEFUN("forward-line", (Opt<Value> n) -> int64_t {
+  DEFUN("forward-line", (Opt<Value> n) -> Value {
+    // cmds.c: find COUNT newlines forward (or 1-COUNT backward); a partial
+    // last line counts as a line moved over.
     BufferObj* b = cur();
-    int64_t k = n ? as<Fixnum>(*n).get() : 1;
-    int64_t p = b->pt;
-    if (k > 0) {
-      while (k > 0 && p < b->zv) {
-        while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p;
-        if (p < b->zv) { ++p; --k; } else break;
-      }
-      b->pt = p;
-      return k;
+    int64_t count;
+    Value excess = make_fixnum(0);
+    if (!n) count = 1;
+    else if (fixnump(*n)) count = xfixnum(*n);
+    else {
+      if (!integerp(*n)) wrong_type(Qintegerp, *n);
+      // A bignum: count as far as the buffer allows; the rest is shortage.
+      bool neg = funcall_lisp(Q<"<">, {*n, make_fixnum(0)}) != Qnil;
+      count = neg ? MOST_NEGATIVE_FIXNUM : MOST_POSITIVE_FIXNUM;
+      excess = funcall_lisp(Q<"-">, {*n, make_fixnum(count)});
     }
-    while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p;
-    while (k < 0 && p > b->begv) {
-      --p;
-      while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p;
-      ++k;
+    int64_t opoint = b->pt, p = b->pt, shortage;
+    if (count <= 0) {
+      int64_t need = 1 - count;
+      while (need > 0 && p > b->begv) {
+        if (b->text[size_t(p - 2)] == U'\n' && --need == 0) break;
+        --p;
+      }
+      if (need > 0) p = b->begv;
+      shortage = need;
+    } else {
+      int64_t need = count;
+      while (need > 0 && p < b->zv) {
+        if (b->text[size_t(p - 1)] == U'\n') --need;
+        ++p;
+      }
+      shortage = need;
     }
     b->pt = p;
-    return k;
+    if (shortage > 0 && (count <= 0 || (b->zv > b->begv && p != opoint && b->text[size_t(p - 2)] != U'\n'))) --shortage;
+    Value r = make_integer(count <= 0 ? -shortage : shortage);
+    if (!(excess == make_fixnum(0))) r = funcall_lisp(Q<"+">, {r, excess});
+    return r;
   });
 
   // markers
