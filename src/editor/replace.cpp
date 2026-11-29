@@ -61,9 +61,11 @@ EL_INIT_PRIO(init_replace, 200) {
     if (min_a < a->begv || e > a->zv) args_out_of_range(beg, end);
     GcRoot keep_src(source);
     if (!nilp(funcall_lisp(Q<"functionp">, {source}))) {
-      // Deprecated: call SOURCE with the buffer narrowed to the region.
+      // editfns.c: call SOURCE with the buffer narrowed to the region,
+      // inside save-excursion/save-restriction.
       Value r = funcall_lisp(Q<"eval">, {list({Q<"save-excursion">, list({Q<"save-restriction">,
-        list3(Q<"narrow-to-region">, make_fixnum(min_a), make_fixnum(e)), list1(list2(Qquote, source))})}), Qt});
+        list3(Q<"narrow-to-region">, make_fixnum(min_a), make_fixnum(e)),
+        list2(Q<"funcall">, list2(Qquote, source))})}), Qt});
       source = r;
     }
     Value tmpbuf = Qnil;

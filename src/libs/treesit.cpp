@@ -920,6 +920,7 @@ EL_INIT_PRIO(init_treesit, 172) {
   });
   DEFUN("treesit-parser-included-ranges", (Value parser) -> Value {
     treesit_check_parser(parser);
+    sync_visible_region(parser);
     return xts_parser(parser)->last_set_ranges;
   });
   DEFUN("treesit-parser-notifiers", (Value parser) -> Value {
@@ -1019,16 +1020,17 @@ EL_INIT_PRIO(init_treesit, 172) {
     TsNodeObj* n = xts_node(node);
     TSNode tn = n->node;
     if (property == Q<"outdated">) return treesit_node_uptodate_p(node) ? Qnil : Qt;
-    if (property == Q<"live">) {
-      TsParserObj* p = xts_parser(n->parser);
-      return !p->deleted && treesit_node_uptodate_p(node) && treesit_node_buffer_live_p(node) ? Qt : Qnil;
-    }
     treesit_check_node(node);
     bool r;
     if (property == Q<"named">) r = ts_node_is_named(tn);
     else if (property == Q<"missing">) r = ts_node_is_missing(tn);
     else if (property == Q<"extra">) r = ts_node_is_extra(tn);
     else if (property == Q<"has-error">) r = ts_node_has_error(tn);
+    else if (property == Q<"live">) {
+      // treesit_parser_live_p
+      TsParserObj* p = xts_parser(n->parser);
+      r = !p->deleted && parser_buffer(p)->live;
+    }
     else
       xsignal2(Qerror, make_string_auto("Expecting `named', `missing', `extra', `outdated', `has-error', or `live', but got"),
                property);
