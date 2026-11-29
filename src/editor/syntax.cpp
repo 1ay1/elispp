@@ -84,6 +84,7 @@ struct Ctx {
       hs.restore();
     }
     read_done();
+    invalidate_caches();
     // Never retry a propertizer that did not move (syntax.c signals).
     if (done <= before) done = INT64_MAX;
   }
@@ -93,20 +94,55 @@ struct Ctx {
   int FETCH(int64_t pos) const { return int(b->text[size_t(pos - 1)]); }
 
   // SYNTAX_WITH_FLAGS of the character at POS (honoring syntax-table props).
+  // Like gl_state, the property interval around the last position looked
+  // at is cached, so a scan does one run lookup per interval, not per char;
+  // plain ASCII syntax codes are cached too. Both are dropped whenever
+  // Lisp runs (propertize), which may change properties or the table.
+  mutable int64_t run_lo = 1, run_hi = 0;   // [lo, hi) in 0-based offsets
+  mutable Value run_prop = Qnil;
+  mutable int ascii_swf[128];
+  mutable bool ascii_valid = false;
+  void invalidate_caches() const { run_lo = 1; run_hi = 0; ascii_valid = false; }
+  Value prop_at(int64_t pos) const {
+    int64_t off = pos - 1;
+    if (off < run_lo || off >= run_hi) [[unlikely]] {
+      int64_t i = b->props.index_at(off);
+      if (i < 0) { run_lo = off; run_hi = off + 1; run_prop = Qnil; }
+      else {
+        const auto& r = b->props.runs[size_t(i)];
+        run_lo = r.start; run_hi = r.end;
+        run_prop = textget(r.plist, Q<"syntax-table">);
+      }
+    }
+    return run_prop;
+  }
+  int plain_swf(int c) const {
+    if (c < 128) [[likely]] {
+      if (!ascii_valid) [[unlikely]] {
+        for (int i = 0; i < 128; ++i) ascii_swf[i] = entry_code(syntax_entry_of(i));
+        ascii_valid = true;
+      }
+      return ascii_swf[c];
+    }
+    return entry_code(syntax_entry_of(c));
+  }
+  static int entry_code(Value e) { return consp(e) && fixnump(XCAR(e)) ? int(xfixnum(XCAR(e))) : Swhitespace; }
   int SWF(int64_t pos) const {
     int c = FETCH(pos);
-    Value e = Qnil;
     if (lookup_props) {
       if (pos >= done) [[unlikely]] propertize(pos);
       if (!b->props.empty()) {
-        Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
-        if (consp(p)) e = p;
-        else if (pvecp(p, PVec::CharTable)) e = funcall_lisp(Q<"aref">, {p, make_fixnum(c)});
+        Value p = prop_at(pos);
+        if (!nilp(p)) {
+          if (consp(p)) return entry_code(p);
+          if (pvecp(p, PVec::CharTable)) {
+            Value e = funcall_lisp(Q<"aref">, {p, make_fixnum(c)});
+            if (!nilp(e)) return entry_code(e);
+          }
+        }
       }
     }
-    if (nilp(e)) e = syntax_entry_of(c);
-    if (!consp(e) || !fixnump(XCAR(e))) return Swhitespace;
-    return int(xfixnum(XCAR(e)));
+    return plain_swf(c);
   }
   int SYN(int64_t pos) const { return SWF(pos) & 0xff; }
   int64_t MATCH(int64_t pos) const {
@@ -114,7 +150,7 @@ struct Ctx {
     if (lookup_props) {
       if (pos >= done) [[unlikely]] propertize(pos);
       if (!b->props.empty()) {
-        Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
+        Value p = prop_at(pos);
         if (consp(p)) e = p;
       }
     }
