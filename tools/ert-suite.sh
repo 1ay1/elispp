@@ -5,6 +5,8 @@
 # Usage: tools/ert-suite.sh [-j N] [-t SECS] [FILE.el ...]
 #   default files: $ERT_TESTS/src/*-tests.el  (ERT_TESTS=~/Projects/neomacs/test)
 # Env: ELISPP (binary), ERT_OUT (result dir, default /tmp/elispp-ert)
+#      ERT_PRELOAD (a Lisp form evaluated first in both, e.g.
+#      "(setq treesit-extra-load-path '(\"/tmp/ts-grammars\"))")
 # Output: one line per file "file  emacs-passed  elispp-passed  [crash]",
 #         $ERT_OUT/<name>.missing lists tests to fix, TOTAL line at the end.
 cd "$(dirname "$0")/.." || exit 1
@@ -13,6 +15,9 @@ ELISPP=${ELISPP:-$root/build/elispp}
 case $ELISPP in /*) ;; *) ELISPP=$root/$ELISPP ;; esac
 ERT_TESTS=${ERT_TESTS:-$HOME/Projects/neomacs/test}
 out=${ERT_OUT:-/tmp/elispp-ert}
+preload=${ERT_PRELOAD:-nil}
+[ -n "$preload" ] || preload=nil
+export ERT_PRELOAD="$preload"
 jobs=$(( $(nproc) / 2 )); secs=60
 # Run in our own process group so cleanup can never hit the caller; the
 # outer copy forwards TERM/INT (e.g. from `timeout`) to the whole group.
@@ -38,7 +43,7 @@ mkdir -p "$out"
 run_one() {   # $1 = test file (absolute)
   f=$1; name=$(basename "$f" .el); d=$(dirname "$f")
   # ert-x/resources resolve relative to the test file; test/lisp holds helpers.
-  ( cd "$d" && timeout --foreground -k 5 "$secs" emacs -Q --batch -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
+  ( cd "$d" && timeout --foreground -k 5 "$secs" emacs -Q --batch --eval "$ERT_PRELOAD" -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
       -f ert-run-tests-batch-and-exit >"$out/$name.emacs" 2>&1 ) </dev/null
   # Emacs's run order: "   passed  3/61  some-test (...)" -> some-test
   grep -aE '^ +(passed|FAILED|skipped) +[0-9]+/[0-9]+ ' "$out/$name.emacs" | awk '{print $3}' >"$out/$name.order"
@@ -49,7 +54,7 @@ run_one() {   # $1 = test file (absolute)
   while :; do
     sel=t
     [ -n "$skip" ] && sel="(not (member $skip))"
-    ( cd "$d" && timeout --foreground -k 5 "$secs" "$ELISPP" --bootstrap -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
+    ( cd "$d" && timeout --foreground -k 5 "$secs" "$ELISPP" --bootstrap --eval "$ERT_PRELOAD" -L "$ERT_TESTS/lisp" -L "$d" -l ert -l "$f" \
         --eval "(ert-run-tests-batch-and-exit '$sel)" >"$out/$name.part" 2>&1 ) </dev/null; rc=$?
     cat "$out/$name.part" >>"$out/$name.elispp"
     grep -aq '^Ran [0-9]* test' "$out/$name.part" && break

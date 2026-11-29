@@ -86,6 +86,13 @@ struct Host {
   // (split, delete, set-window-buffer, resize, configuration restore).
   virtual void window_changed(Value frame) {}
 
+  // Images on window-system frames (image.c). OP is one of the symbols
+  // size (ARG = pixels flag; return (W . H)), mask-p, metadata, flush,
+  // clear-cache (SPEC nil; FRAME a frame or a file name string),
+  // clear-animation-cache, transforms (image-transforms-p), cache-size.
+  // Specs are already validated; text frames never get here.
+  virtual Value image_query(Value op, Value spec, Value frame, Value arg);
+
   // Called once after the engine's primitives exist and before any Lisp
   // runs: register host primitives here (DEFUN, defvar_lisp, ...).
   virtual void install_primitives() {}

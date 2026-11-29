@@ -51,6 +51,7 @@ bool host_input_eof() { return batch_input_eof; }
 Value Host::selected_frame() { return Qnil; }
 Value Host::selected_window() { return Qnil; }
 Value Host::frame_list() { return Qnil; }
+Value Host::image_query(Value, Value, Value, Value) { return Qnil; }
 
 static Host default_host;
 static Host* active_host = &default_host;
