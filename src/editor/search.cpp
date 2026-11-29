@@ -354,6 +354,28 @@ EL_INIT(init_search) {
   DEFUN("re-search-forward", (Str re, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
     return buffer_search(re, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), true, true);
   });
+  // search.c posix-*: the same with POSIX longest-match backtracking.
+  struct PosixScope {
+    bool saved = regex_posix_mode;
+    PosixScope() { regex_posix_mode = true; }
+    ~PosixScope() { regex_posix_mode = saved; }
+  };
+  DEFUN("posix-string-match", (Value re, Value s, Opt<Value> start, Opt<Value> inhibit) -> Value {
+    PosixScope ps;
+    return string_match(re, s, start.value_or(Qnil), !inhibit);
+  });
+  DEFUN("posix-looking-at", (Value re, Opt<Value> inhibit) -> Value {
+    PosixScope ps;
+    return funcall_lisp(Q<"looking-at">, {re, inhibit.value_or(Qnil)});
+  });
+  DEFUN("posix-search-forward", (Str re, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
+    PosixScope ps;
+    return buffer_search(re, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), true, true);
+  });
+  DEFUN("posix-search-backward", (Str re, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
+    PosixScope ps;
+    return buffer_search(re, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), false, true);
+  });
   DEFUN("re-search-backward", (Str re, Opt<Value> bound, Opt<Value> noerr, Opt<Value> count) -> Value {
     return buffer_search(re, bound.value_or(Qnil), noerr.value_or(Qnil), count.value_or(Qnil), false, true);
   });

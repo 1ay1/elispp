@@ -14,6 +14,7 @@
 #include "compiler/compiler.hpp"
 #include "io/print.hpp"
 #include "io/reader.hpp"
+#include "editor/buffer.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -102,28 +103,29 @@ static std::string locate(const std::string& file, bool nosuffix, bool must_suff
 }
 
 // ------------------------------------------------------------ read-eval loop
-static void eager_eval(Value form, Value lexical, int depth) {
+static Value eager_eval(Value form, Value lexical, int depth) {
   Value expander = xsymbol(Q<"internal-macroexpand-for-load">)->function;
   if (!nilp(expander) && depth < 100) {
     Value one = funcall_lisp(Q<"internal-macroexpand-for-load">, {form, Qnil});
     GcRoot keep(one);
     if (consp(one) && XCAR(one) == Q<"progn">) {
-      for (Value l = XCDR(one); consp(l); l = XCDR(l)) eager_eval(XCAR(l), lexical, depth + 1);
-      return;
+      Value val = Qnil;
+      for (Value l = XCDR(one); consp(l); l = XCDR(l)) val = eager_eval(XCAR(l), lexical, depth + 1);
+      return val;
     }
     Value full = funcall_lisp(Q<"internal-macroexpand-for-load">, {one, Qt});
     GcRoot keep2(full);
-    eval_form(full, lexical);
-    return;
+    return eval_form(full, lexical);
   }
   // No macroexp yet: split top-level progn after expanding the head.
   Value ex = macroexpand(form, Qnil);
   GcRoot keep(ex);
   if (consp(ex) && XCAR(ex) == Q<"progn"> && depth < 100) {
-    for (Value l = XCDR(ex); consp(l); l = XCDR(l)) eager_eval(XCAR(l), lexical, depth + 1);
-    return;
+    Value val = Qnil;
+    for (Value l = XCDR(ex); consp(l); l = XCDR(l)) val = eager_eval(XCAR(l), lexical, depth + 1);
+    return val;
   }
-  eval_form(ex, lexical);
+  return eval_form(ex, lexical);
 }
 
 void eval_text(std::string_view text, Value filename, bool lexical_default) {
@@ -150,6 +152,132 @@ void eval_text(std::string_view text, Value filename, bool lexical_default) {
   }
   Vtoplevel_specials = saved_specials;
   unbind_to(depth);
+}
+
+// lread.c build_load_history: add CURRENT-LOAD-LIST to `load-history' for
+// FILENAME (replacing an old entry if ENTIRE, else merging into it).
+static void build_load_history(Value filename, bool entire) {
+  Value hist = default_value(Qload_history);
+  GcRoot k(hist);
+  Value cll = find_symbol_value(Qcurrent_load_list);
+  bool foundit = false;
+  Value prev = Qnil;
+  for (Value tail = hist; consp(tail); tail = XCDR(tail)) {
+    Value tem = XCAR(tail);
+    if (equal(filename, car(tem))) {
+      foundit = true;
+      if (entire) {
+        if (nilp(prev)) hist = XCDR(tail);
+        else xcons(prev)->cdr = XCDR(tail);
+        continue;
+      }
+      for (Value t2 = cll; consp(t2); t2 = XCDR(t2)) {
+        Value newelt = XCAR(t2);
+        if (nilp(funcall_lisp(Q<"member">, {newelt, XCAR(tail)})))
+          xcons(tail)->car = cons(car(XCAR(tail)), cons(newelt, cdr(XCAR(tail))));
+      }
+    }
+    prev = tail;
+  }
+  if (entire || !foundit) hist = cons(nreverse_list(cll), hist);
+  set_default(Qload_history, hist);
+}
+
+// lread.c readevalloop over buffer BUF from START to END (nil: point to the
+// accessible end), with SOURCENAME recorded in load-history.
+static void readevalloop_buffer(Value buf, Value sourcename, bool printflag, Value readfun, Value start, Value end) {
+  auto call = [](Value f, std::initializer_list<Value> a) { return funcall_lisp(f, a); };
+  size_t count = specpdl.size();
+  BufferObj* b = native_of<BufferObj>(buf);
+  Value macroexpand = Q<"internal-macroexpand-for-load">;
+  if (nilp(xsymbol(macroexpand)->function)) macroexpand = Qnil;
+  specbind(Qcurrent_load_list, Qnil);
+  Value lex = find_symbol_value(Qlexical_binding);
+  bool lexical = !(nilp(lex) || lex == Qunbound);
+  extern Value Vtoplevel_specials;
+  Value saved_specials = Vtoplevel_specials;
+  Vtoplevel_specials = Qnil;
+  if (!nilp(sourcename) && !nilp(call(Q<"file-name-absolute-p">, {sourcename})))
+    sourcename = call(Q<"expand-file-name">, {sourcename, Qnil});
+  GcRoot ks(sourcename), kst(start), ke(end), kb(buf);
+  set_internal(Qcurrent_load_list, list1(sourcename));   // loadhist_initialize
+  bool whole_buffer = false, first = true;
+  try {
+    for (;;) {
+      if (!b->live) error("Reading from killed buffer");
+      Value val;
+      bool stop = false;
+      {
+        // With START, read in BUF between START and END with point, ZV and
+        // the current buffer restored afterwards; without it the buffer
+        // itself is the stream and its point advances (lread.c).
+        Value saved = current_buffer_value();
+        Value opt = Qnil, oend = Qnil;
+        GcRoot kv(saved), k1(opt), k3(oend);
+        if (!nilp(start)) {
+          call(Q<"set-buffer">, {buf});
+          opt = call(Q<"point-marker">, {});
+          oend = call(Q<"point-max-marker">, {});
+        }
+        auto restore = [&] {
+          if (!nilp(start) && b->live) {
+            call(Q<"narrow-to-region">, {call(Q<"point-min">, {}), oend});
+            call(Q<"goto-char">, {opt});
+          }
+          if (native_of<BufferObj>(saved)->live) call(Q<"set-buffer">, {saved});
+        };
+        try {
+          if (!nilp(start)) {
+            call(Q<"goto-char">, {start});
+            if (!nilp(end)) call(Q<"narrow-to-region">, {call(Q<"point-min">, {}), end});
+            if (fixnump(end)) end = call(Q<"point-max-marker">, {});
+          }
+          if (first) whole_buffer = b->pt == 1 && b->zv == b->z();
+          // Skip whitespace and comments in BUF to detect the end.
+          {
+            Value cur = current_buffer_value();
+            GcRoot kc(cur);
+            call(Q<"set-buffer">, {buf});
+            call(Q<"forward-comment">, {make_fixnum(INT32_MAX)});
+            stop = b->pt >= b->zv;
+            call(Q<"set-buffer">, {cur});
+          }
+          if (!stop) {
+            if (!nilp(readfun)) {
+              val = call(readfun, {buf});
+              if (b->pt == b->zv) stop = false;
+            } else {
+              Value lrf = find_symbol_value(Q<"load-read-function">);
+              val = (!nilp(lrf) && lrf != Qunbound && lrf != Q<"read">) ? call(lrf, {buf}) : call(Q<"read">, {buf});
+            }
+            if (!nilp(start)) start = call(Q<"point-marker">, {});
+          }
+        } catch (...) { restore(); throw; }
+        restore();
+      }
+      if (stop) break;
+      GcRoot kv(val);
+      Value res;
+      if (!nilp(macroexpand)) {
+        res = eager_eval(val, lexical ? Qt : Qnil, 0);
+      } else {
+        res = eval_form(val, lexical ? Qt : Qnil);
+      }
+      if (printflag) {
+        set_internal(Q<"values">, cons(res, find_symbol_value(Q<"values">)));
+        if (find_symbol_value(Qstandard_output) == Qt) call(Q<"prin1">, {res});
+        else call(Q<"print">, {res});
+      }
+      first = false;
+    }
+  } catch (...) {
+    Vtoplevel_specials = saved_specials;
+    unbind_to(count);
+    throw;
+  }
+  Vtoplevel_specials = saved_specials;
+  build_load_history(sourcename, whole_buffer);
+  unbind_to(count);
 }
 
 static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, bool must_suffix) {
@@ -384,6 +512,19 @@ EL_INIT(init_load) {
     return Qnil;
   });
   DEFUN("require", (Sym feature, Opt<Value> filename, Opt<Value> noerror) -> Value {
+    // fns.c: record the `require' in load-history once per file, when
+    // loading or reading from a file.
+    {
+      Value cll = find_symbol_value(Qcurrent_load_list);
+      Value lip = find_symbol_value(Q<"load-in-progress">);
+      bool from_file = !nilp(lip) && lip != Qunbound;
+      for (Value t = cll; !from_file && consp(t); t = XCDR(t))
+        if (nilp(XCDR(t)) && stringp(XCAR(t))) from_file = true;
+      if (from_file && cll != Qunbound) {
+        Value tem = cons(Qrequire, feature.value());
+        if (nilp(funcall_lisp(Q<"member">, {tem, cll}))) loadhist_attach(tem);
+      }
+    }
     if (!nilp(memq_value(feature, find_symbol_value(Qfeatures)))) return feature;
     Value file = filename ? *filename : feature->name;
     Value r = load_file(file, bool(noerror), true, false, false);
@@ -395,14 +536,73 @@ EL_INIT(init_load) {
     }
     return feature;
   });
-  DEFUN("eval-buffer", (Opt<Value> buf, Opt<Value> printflag, Opt<Value> filename, Opt<Value> unibyte, Opt<Value> doall) -> Value {
-    Value s = funcall_lisp(Q<"buffer-string">, {});
-    eval_text(xstring(s)->sv(), Qnil, false);
+  DEFUN("eval-buffer", (Opt<Value> buffer, Opt<Value> printflag, Opt<Value> filename, Opt<Value> unibyte,
+                         Opt<Value> do_allow_print) -> Value {
+    auto call = [](Value f, std::initializer_list<Value> a) { return funcall_lisp(f, a); };
+    size_t count = specpdl.size();
+    Value buf = nilp(buffer.value_or(Qnil)) ? current_buffer_value() : call(Q<"get-buffer">, {*buffer});
+    if (nilp(buf)) error("No such buffer");
+    GcRoot kb(buf);
+    Value pf = printflag.value_or(Qnil);
+    Value tem = nilp(pf) && nilp(do_allow_print.value_or(Qnil)) ? Qsymbolp : pf;
+    Value fname = filename.value_or(Qnil);
+    if (nilp(fname)) fname = call(Q<"buffer-local-value">, {Q<"buffer-file-name">, buf});
+    GcRoot kf(fname);
+    specbind(Q<"eval-buffer-list">, cons(buf, find_symbol_value(Q<"eval-buffer-list">)));
+    specbind(Qstandard_output, tem);
+    // record_unwind_protect_excursion; read from BEGV.
+    Value saved = current_buffer_value();
+    BufferObj* b = native_of<BufferObj>(buf);
+    GcRoot ks(saved);
+    call(Q<"set-buffer">, {buf});
+    Value pm = call(Q<"point-marker">, {});
+    GcRoot kp(pm);
+    call(Q<"set-buffer">, {saved});
+    b->pt = b->begv;
+    if (nilp(call(Q<"local-variable-p">, {Qlexical_binding, buf}))) {
+      // get_lexical_binding (buf, buf)
+      call(Q<"set-buffer">, {buf});
+      Value lex;
+      try {
+        bool cookie_lex = false, cookie_dyn = false;
+        Value line = call(Q<"buffer-substring-no-properties">,
+                          {make_fixnum(b->begv), make_fixnum(std::min(b->zv, b->begv + 400))});
+        Reader r(xstring(line)->sv(), true);
+        int cookie = r.lexical_cookie_kind();
+        cookie_lex = cookie == 1;
+        cookie_dyn = cookie == 2;
+        Value fn = find_symbol_value(Q<"internal--get-default-lexical-binding-function">);
+        lex = cookie_lex ? Qt
+              : cookie_dyn ? Qnil
+              : (nilp(fn) || fn == Qunbound) ? call(Q<"default-toplevel-value">, {Qlexical_binding})
+                                             : call(fn, {buf});
+      } catch (...) { call(Q<"set-buffer">, {saved}); throw; }
+      call(Q<"set-buffer">, {saved});
+      specbind(Qlexical_binding, lex);
+    }
+    try {
+      readevalloop_buffer(buf, fname, !nilp(pf), Qnil, Qnil, Qnil);
+    } catch (...) {
+      if (b->live) b->pt = xfixnum(call(Q<"marker-position">, {pm}));
+      unbind_to(count);
+      throw;
+    }
+    if (b->live) b->pt = xfixnum(call(Q<"marker-position">, {pm}));
+    unbind_to(count);
     return Qnil;
   });
-  DEFUN("eval-region", (Value a, Value b, Opt<Value> pf, Opt<Value> rf) -> Value {
-    Value s = funcall_lisp(Q<"buffer-substring">, {a, b});
-    eval_text(xstring(s)->sv(), Qnil, !nilp(find_symbol_value(Qlexical_binding)));
+  DEFUN("eval-region", (Value start, Value end, Opt<Value> printflag, Opt<Value> read_function) -> Value {
+    size_t count = specpdl.size();
+    Value cbuf = current_buffer_value();
+    GcRoot kb(cbuf);
+    Value pf = printflag.value_or(Qnil);
+    specbind(Qstandard_output, nilp(pf) ? Qsymbolp : pf);
+    specbind(Q<"eval-buffer-list">, cons(cbuf, find_symbol_value(Q<"eval-buffer-list">)));
+    Value fname = funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, cbuf});
+    try {
+      readevalloop_buffer(cbuf, fname, !nilp(pf), read_function.value_or(Qnil), start, end);
+    } catch (...) { unbind_to(count); throw; }
+    unbind_to(count);
     return Qnil;
   });
   DEFUN("kill-emacs", (Opt<Value> arg, Opt<Value> restart) -> Value {

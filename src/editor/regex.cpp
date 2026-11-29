@@ -441,6 +441,10 @@ static bool symc_at(const Subject& s, int64_t i) {
   return k == 2 || k == 3;
 }
 
+// regex-emacs.c posix_backtracking: in POSIX mode keep backtracking after a
+// match and return the longest one (the first found among equal lengths).
+bool regex_posix_mode = false;
+
 bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector<int64_t>& groups) const {
   struct Choice { int32_t pc; int64_t pos; int32_t undo_reg; int64_t undo_val; };
   // Registers: 2*ngroups capture slots, then loop marks.
@@ -448,6 +452,8 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
   std::vector<int64_t> regs(size_t(nreg), -1);
   std::vector<Choice> stack;
   stack.push_back({0, start, -1, 0});
+  bool posix = regex_posix_mode, found = false;
+  int64_t best_end = -1;
   const auto& text = s.text;
   auto eqc = [&](int64_t a, int64_t b) {
     return a == b || (fold_ && downcase_char(a) == downcase_char(b));
@@ -552,15 +558,21 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
           break;
         }
         case MATCH:
-          groups.assign(regs.begin(), regs.begin() + 2 * ngroups_);
-          groups[0] = start;
-          groups[1] = pos;
-          return true;
+          if (!posix || pos > best_end) {
+            groups.assign(regs.begin(), regs.begin() + 2 * ngroups_);
+            groups[0] = start;
+            groups[1] = pos;
+            best_end = pos;
+            found = true;
+          }
+          if (!posix || pos == limit) return true;   // nothing can be longer
+          ok = false;
+          break;
       }
       if (!ok) break;
     }
   }
-  return false;
+  return found;
 }
 
 int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64_t limit,

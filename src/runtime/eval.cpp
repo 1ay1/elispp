@@ -302,6 +302,11 @@ SpecBinding* local_toplevel_binding(Value sym, Value buf) {
   return nullptr;
 }
 
+void loadhist_attach(Value x) {
+  Value cll = find_symbol_value(Qcurrent_load_list);
+  if (cll != Qunbound) set_internal(Qcurrent_load_list, cons(x, cll));
+}
+
 void defvar_runtime(Value sym, Value val, bool is_const) {
   Symbol* s = xsymbol(sym);
   s->special = true;

@@ -331,10 +331,12 @@ struct NDefvar : Node {
       return n->sym;
     }
     if (n->is_const) {
+      loadhist_attach(n->sym);
       defvar_runtime(n->sym, EV(n->val, f), true);
       put(n->sym, Qrisky_local_variable, Qt);
     } else {
       s->special = true;
+      loadhist_attach(n->sym);
       if (default_toplevel_value(n->sym) == Qunbound) set_default_toplevel_value(n->sym, EV(n->val, f));
     }
     if (n->doc) {

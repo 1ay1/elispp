@@ -125,6 +125,8 @@ void set_default(Value sym, Value val);
 Value default_toplevel_value(Value sym);         // Qunbound if void
 void set_default_toplevel_value(Value sym, Value val);
 void defvar_runtime(Value sym, Value val, bool is_const);
+// lisp.h LOADHIST_ATTACH: push X onto current-load-list.
+void loadhist_attach(Value x);
 Value indirect_variable(Value sym);
 void defvar_forward(const char* name, Value* storage);
 void defvar_int(const char* name, int64_t* storage);

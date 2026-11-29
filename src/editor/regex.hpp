@@ -7,6 +7,8 @@
 
 namespace el {
 
+extern bool regex_posix_mode;   // regex.cpp: longest-match backtracking
+
 // A subject is a sequence of characters with a logical origin (for
 // buffers: the position of index 0) and accessible bounds for anchors.
 struct Subject {

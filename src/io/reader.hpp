@@ -16,6 +16,7 @@ class Reader {
   // Char index of current position (for read-from-string).
   int64_t char_pos() const;
   bool lexical_cookie() const;   // scans the first line for -*- lexical-binding: t -*-
+  int lexical_cookie_kind() const;   // 0 no cookie, 1 lexical, 2 dynamic
   // Replace PLACEHOLDER by OBJ throughout TREE (cycle-safe, in place).
   static Value substitute(Value tree, Value placeholder, Value obj, int depth);
 

@@ -257,10 +257,9 @@ Value Fdefalias_value(Value sym, Value def, Value doc) {
     xsymbol(sym)->function = def;
   }
   if (!nilp(doc)) put(sym, Qfunction_documentation, doc);
-  // Record in load-history.
+  // Record in load-history (lisp.h LOADHIST_ATTACH).
   Value cll = find_symbol_value(Qcurrent_load_list);
-  if (!(cll == Qunbound) && !nilp(find_symbol_value(Qload_file_name)))
-    set_internal(Qcurrent_load_list, cons(cons(Q<"defun">, sym), cll));
+  if (!(cll == Qunbound)) set_internal(Qcurrent_load_list, cons(cons(Q<"defun">, sym), cll));
   return sym;
 }
 

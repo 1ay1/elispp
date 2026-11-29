@@ -707,18 +707,65 @@ Value Reader::read_hash() {
   }
 }
 
-bool Reader::lexical_cookie() const {
-  size_t e = s_.find('\n');
-  std::string_view line = s_.substr(0, e);
-  size_t a = line.find("-*-");
-  if (a == std::string_view::npos) return false;
-  size_t b = line.find("-*-", a + 3);
-  std::string_view body = line.substr(a + 3, b == std::string_view::npos ? std::string_view::npos : b - a - 3);
-  size_t k = body.find("lexical-binding:");
-  if (k == std::string_view::npos) return false;
-  k += 16;
-  while (k < body.size() && body[k] == ' ') ++k;
-  return !body.substr(k).starts_with("nil");
+bool Reader::lexical_cookie() const { return lexical_cookie_kind() == 1; }
+
+// lread.c lisp_file_lexical_cookie: 0 none, 1 lexical, 2 dynamic.
+int Reader::lexical_cookie_kind() const {
+  size_t p = 0, n = s_.size();
+  auto readc = [&]() -> int { return p < n ? (unsigned char)s_[p++] : -1; };
+  int ch = readc();
+  if (ch == '#') {
+    ch = readc();
+    if (ch != '!') return 0;
+    while (ch != '\n' && ch != -1) ch = readc();
+    if (ch == '\n') ch = readc();
+  }
+  if (ch != ';') return 0;
+  int rv = 0;
+  enum { NOMINAL, AFTER_FIRST_DASH, AFTER_ASTERIX } st = NOMINAL;
+  bool in_vars = false;
+  auto update = [&](int c) {
+    if (st == NOMINAL) st = c == '-' ? AFTER_FIRST_DASH : NOMINAL;
+    else if (st == AFTER_FIRST_DASH) st = c == '*' ? AFTER_ASTERIX : NOMINAL;
+    else {
+      if (c == '-') in_vars = !in_vars;
+      st = NOMINAL;
+    }
+  };
+  do {
+    ch = readc();
+    update(ch);
+  } while (!in_vars && ch != '\n' && ch != -1);
+  while (in_vars) {
+    std::string var, val;
+    ch = readc();
+    while (ch == ' ' || ch == '\t') ch = readc();
+    st = NOMINAL;
+    while (ch != ':' && ch != '\n' && ch != -1 && in_vars) {
+      if (var.size() < 99) var.push_back(char(ch));
+      update(ch);
+      ch = readc();
+    }
+    if (!in_vars || ch == '\n' || ch == -1) break;
+    while (!var.empty() && (var.back() == ' ' || var.back() == '\t')) var.pop_back();
+    if (ch == ':') {
+      ch = readc();
+      while (ch == ' ' || ch == '\t') ch = readc();
+      st = NOMINAL;
+      while (ch != ';' && ch != '\n' && ch != -1 && in_vars) {
+        if (val.size() < 99) val.push_back(char(ch));
+        update(ch);
+        ch = readc();
+      }
+      if (!in_vars) val.resize(val.size() >= 3 ? val.size() - 3 : 0);
+      while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+      if (var == "lexical-binding") {
+        rv = val != "nil" ? 1 : 2;
+        break;
+      }
+    }
+  }
+  return rv;
 }
 
 // ------------------------------------------------------------ primitives

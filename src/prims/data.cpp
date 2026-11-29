@@ -603,15 +603,18 @@ EL_INIT(init_data) {
   DEFUN("internal-make-var-non-special", (Sym s) -> Value { s->special = false; return Qnil; });
   DEFUN("internal--define-uninitialized-variable", (Sym s, Opt<Value> doc) -> Value {
     s->special = true;
-    if (doc) put(s.value(), Qvariable_documentation, *doc);
+    if (doc && !nilp(*doc)) put(s.value(), Qvariable_documentation, *doc);
+    loadhist_attach(s.value());
     return Qnil;
   });
   DEFUN("defvar-1", (Sym s, Value init, Opt<Value> doc) -> Value {
+    loadhist_attach(s.value());
     defvar_runtime(s, init, false);
     if (doc) put(s.value(), Qvariable_documentation, *doc);
     return s.value();
   });
   DEFUN("defconst-1", (Sym s, Value init, Opt<Value> doc) -> Value {
+    loadhist_attach(s.value());
     defvar_runtime(s, init, true);
     put(s.value(), Qrisky_local_variable, Qt);
     if (doc) put(s.value(), Qvariable_documentation, *doc);
@@ -653,6 +656,7 @@ EL_INIT(init_data) {
     n->val = base.value();
     n->trap = base->trap;
     // Even if docstring is nil: remove the old docstring.
+    loadhist_attach(n.value());
     put(n.value(), Qvariable_documentation, doc.value_or(Qnil));
     return base.value();
   });
