@@ -547,7 +547,7 @@ struct Compiler {
       node->args = nodes(c, args, &node->n);
       return node;
     }
-    if (consp(head) && XCAR(head) == Qclosure) {
+    if ((consp(head) && XCAR(head) == Qclosure) || closurep(head) || pvecp(head, PVec::Subr)) {
       auto* node = A(c).make<NFuncall>();
       node->ev = NFuncall::run;
       node->fn = konst(c, head);

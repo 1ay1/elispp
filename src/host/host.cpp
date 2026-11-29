@@ -123,8 +123,62 @@ static Value message_impl(Rest r) {
   return s;
 }
 
+// ------------------------------------------------------------ recent keys
+// keyboard.c's recent_keys ring, sized by `lossage-size'.
+static constexpr int64_t MIN_NUM_RECENT_KEYS = 100, MAX_NUM_RECENT_KEYS = INT32_MAX / 64;
+static Value recent_keys = Qnil;
+static int64_t recent_keys_index = 0, total_keys = 0, lossage_limit = 300;
+
+static void record_char(Value c) {
+  Vector* v = xvector(recent_keys);
+  v->items()[recent_keys_index] = c;
+  if (++recent_keys_index >= lossage_limit) recent_keys_index = 0;
+  if (total_keys < lossage_limit) ++total_keys;
+}
+
+static void update_recent_keys(int64_t new_size, int64_t kept_keys) {
+  int64_t osize = int64_t(xvector(recent_keys)->size);
+  Value v = make_vector(new_size, Qnil);
+  for (int64_t i = 0; i < kept_keys; ++i) {
+    int64_t idx = recent_keys_index - kept_keys + i;
+    while (idx < 0) idx += osize;
+    xvector(v)->items()[i] = xvector(recent_keys)->items()[idx];
+  }
+  recent_keys = v;
+  total_keys = kept_keys;
+  recent_keys_index = total_keys % new_size;
+  lossage_limit = new_size;
+}
+
+static void barf_if_interaction_inhibited() {
+  if (!nilp(find_symbol_value(Q<"inhibit-interaction">))) xsignal0(Q<"inhibited-interaction">);
+}
+
+// Pop the next event from unread-command-events, if any. (t . EV) means EV
+// is recorded as if typed; (no-record . EV) means it is not (read_char).
+static std::optional<Value> take_unread_event() {
+  Value unread = find_symbol_value(Q<"unread-command-events">);
+  if (!consp(unread)) return std::nullopt;
+  set_internal(Q<"unread-command-events">, XCDR(unread));
+  Value c = XCAR(unread);
+  if (consp(c) && XCAR(c) == Qt) {
+    c = XCDR(c);
+    record_char(c);
+  } else if (consp(c) && XCAR(c) == Q<"no-record">) {
+    c = XCDR(c);
+  }
+  set_internal(Q<"last-input-event">, c);
+  return c;
+}
+
+static bool timers_pending() {
+  return consp(find_symbol_value(Q<"timer-list">)) || consp(find_symbol_value(Q<"timer-idle-list">));
+}
+
 EL_INIT(init_host) {
   staticpro(&elispp::current_message);
+  staticpro(&recent_keys);
+  recent_keys = make_vector(lossage_limit, Qnil);
   defvar_lisp("redisplay-dont-pause", Qt);
   defvar_lisp("inhibit-redisplay", Qnil);
   defvar_lisp("unread-command-events", Qnil);
@@ -171,46 +225,88 @@ EL_INIT(init_host) {
   });
   DEFUN("sit-for-internal-placeholder", () -> Value { return Qnil; });
   DEFUN("read-event", (Opt<Value> prompt, Opt<Value> inherit, Opt<Value> timeout) -> Value {
-    Value unread = find_symbol_value(Q<"unread-command-events">);
-    if (consp(unread)) {
-      set_internal(Q<"unread-command-events">, XCDR(unread));
-      return XCAR(unread);
-    }
+    barf_if_interaction_inhibited();
+    if (std::optional<Value> ev = take_unread_event()) return *ev;
     if (prompt && stringp(*prompt)) host().message(xstring(*prompt)->sv());
     extern bool special_events_possible();
     extern bool handle_special_events();
-    if (special_events_possible()) {
-      // read_char: special events are run via special-event-map and do not
-      // terminate the read.
-      extern bool wait_events_for_sleep(double);
-      using clock = std::chrono::steady_clock;
-      double tmo = timeout ? seconds_arg(*timeout) : -1.0;
-      auto end = clock::now() + std::chrono::duration<double>(tmo < 0 ? 1e9 : tmo);
-      for (;;) {
-        handle_special_events();
-        if (std::optional<Value> ev = host().read_event(0)) {
-          set_internal(Q<"last-input-event">, *ev);
-          return *ev;
-        }
-        double rem = std::chrono::duration<double>(end - clock::now()).count();
-        if (rem <= 0) return Qnil;
-        wait_events_for_sleep(std::min(rem, 0.05));
-        if (!special_events_possible()) break;
+    extern bool wait_events_for_sleep(double);
+    using clock = std::chrono::steady_clock;
+    double tmo = timeout ? seconds_arg(*timeout) : -1.0;
+    auto end = clock::now() + std::chrono::duration<double>(tmo < 0 ? 1e9 : tmo);
+    // read_char: while waiting, timers and process filters run (and may push
+    // unread-command-events); special events go through special-event-map
+    // without ending the read.
+    while (special_events_possible() || timers_pending()) {
+      handle_special_events();
+      if (std::optional<Value> ev = take_unread_event()) return *ev;
+      if (std::optional<Value> ev = host().read_event(0)) {
+        record_char(*ev);
+        set_internal(Q<"last-input-event">, *ev);
+        return *ev;
       }
+      double rem = std::chrono::duration<double>(end - clock::now()).count();
+      if (rem <= 0) return Qnil;
+      wait_events_for_sleep(std::min(rem, 0.05));
+      if (std::optional<Value> ev = take_unread_event()) return *ev;
     }
-    std::optional<Value> ev = host().read_event(timeout ? seconds_arg(*timeout) : -1.0);
+    double rem = tmo < 0 ? -1.0 : std::max(0.0, std::chrono::duration<double>(end - clock::now()).count());
+    std::optional<Value> ev = host().read_event(rem);
     if (!ev) return Qnil;
+    record_char(*ev);
     set_internal(Q<"last-input-event">, *ev);
     return *ev;
   });
   DEFUN("read-char", (Opt<Value> prompt, Opt<Value> inherit, Opt<Value> timeout) -> Value {
+    barf_if_interaction_inhibited();
     return funcall_lisp(Q<"read-event">, {prompt.value_or(Qnil), inherit.value_or(Qnil), timeout.value_or(Qnil)});
   });
   DEFUN("read-char-exclusive", (Opt<Value> prompt, Opt<Value> inherit, Opt<Value> timeout) -> Value {
+    barf_if_interaction_inhibited();
     for (;;) {
       Value e = funcall_lisp(Q<"read-event">, {prompt.value_or(Qnil), inherit.value_or(Qnil), timeout.value_or(Qnil)});
       if (nilp(e) || fixnump(e)) return e;
     }
+  });
+  DEFUN("lossage-size", (Opt<Value> arg) -> Value {
+    if (!arg) return make_fixnum(lossage_limit);
+    if (!fixnump(*arg) || xfixnum(*arg) < 0) xsignal1(Quser_error, make_string_auto("Value must be a positive integer"));
+    int64_t osize = int64_t(xvector(recent_keys)->size);
+    int64_t new_size = xfixnum(*arg);
+    if (new_size == osize) return make_fixnum(lossage_limit);
+    if (new_size < MIN_NUM_RECENT_KEYS)
+      xsignal1(Quser_error, make_string_auto("Value must be >= " + std::to_string(MIN_NUM_RECENT_KEYS)));
+    if (new_size > MAX_NUM_RECENT_KEYS)
+      xsignal1(Quser_error, make_string_auto("Value must be <= " + std::to_string(MAX_NUM_RECENT_KEYS)));
+    int64_t kept_keys = new_size > osize ? total_keys : std::min(new_size, total_keys);
+    update_recent_keys(new_size, kept_keys);
+    return make_fixnum(lossage_limit);
+  });
+  DEFUN("recent-keys", (Opt<Value> include_cmds) -> Value {
+    bool cmds = bool(include_cmds);
+    if (total_keys == 0 || (cmds && total_keys < lossage_limit)) {
+      Value v = make_vector(total_keys, Qnil);
+      for (int64_t i = 0; i < total_keys; ++i) xvector(v)->items()[i] = xvector(recent_keys)->items()[i];
+      return v;
+    }
+    GcVec es;
+    int64_t i = total_keys < lossage_limit ? 0 : recent_keys_index;
+    do {
+      Value e = xvector(recent_keys)->items()[i];
+      if (cmds || !consp(e) || !nilp(XCAR(e))) es.push_back(e);
+      if (++i >= lossage_limit) i = 0;
+    } while (i != recent_keys_index);
+    Value v = make_vector(int64_t(es.size()), Qnil);
+    for (size_t k = 0; k < es.size(); ++k) xvector(v)->items()[k] = es[k];
+    return v;
+  });
+  DEFUN("clear-this-command-keys", (Opt<Value> keep_record) -> Value {
+    if (!keep_record) {
+      for (int64_t i = 0; i < int64_t(xvector(recent_keys)->size); ++i) xvector(recent_keys)->items()[i] = Qnil;
+      total_keys = 0;
+      recent_keys_index = 0;
+    }
+    return Qnil;
   });
   DEFUN("terminal-name", (Opt<Value> t) -> Value { return make_string_auto("initial_terminal"); });
   DEFUN("internal--before-save-selected-window", () -> Value {

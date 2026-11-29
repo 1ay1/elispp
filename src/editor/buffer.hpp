@@ -32,6 +32,7 @@ struct BufferObj final : NativeObj {
   Value syntax_table = Qnil;
   Value case_table = Qnil;
   Value category_table = Qnil;
+  Value keymap = Qnil;                // use-local-map
   Value mark = Qnil;                  // the mark marker, created on first use
   Value locals_case_table() const { return case_table; }
   bool live = true;
@@ -52,6 +53,7 @@ struct BufferObj final : NativeObj {
     t.mark(syntax_table);
     t.mark(case_table);
     t.mark(category_table);
+    t.mark(keymap);
     t.mark(mark);
     props.trace(t);
     t.mark_range(overlays.data(), overlays.size());

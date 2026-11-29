@@ -168,7 +168,6 @@ EL_INIT(init_fns_extra) {
     funcall_lisp(Q<"set-buffer">, {saved});
     return Qnil;
   });
-  DEFUN("describe-buffer-bindings", (Value buf, Opt<Value> prefix, Opt<Value> menus) -> Value { return Qnil; });
   DEFUN("bufferp", (Value b) -> bool { return pvecp(b, PVec::Buffer); });
   DEFUN("buffer-file-name", (Opt<Value> buf) -> Value {
     return funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, buf ? *buf : current_buffer_value()});
@@ -384,7 +383,6 @@ EL_INIT(init_fns_extra) {
   DEFUN("clear-buffer-auto-save-failure", () -> Value { return Qnil; });
   DEFUN("combine-after-change-execute", () -> Value { return Qnil; });
   DEFUN("debugger-trap", () -> Value { return Qnil; });
-  DEFUN("clear-this-command-keys", (Opt<Value> keep) -> Value { return Qnil; });
   DEFUN("command-modes", (Value cmd) -> Value { return get(cmd, Q<"command-modes">); });
   // keyboard.c input modes. In batch the selected frame is not a tty frame:
   // flow control and meta mode only apply to tty terminals, so the setters

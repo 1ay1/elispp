@@ -4,6 +4,7 @@
 // tab-width, control chars as ^X (2) or \NNN (4) depending on ctl-arrow,
 // wide chars per char-width-table. Display properties that replace text are
 // the display engine's business; a host may override current-column later.
+#include <algorithm>
 #include "editor/buffer.hpp"
 #include "editor/textprop.hpp"
 #include "prims/defun.hpp"
@@ -82,6 +83,38 @@ static void insert_spaces_to(int64_t from_col, int64_t to_col) {
   funcall_lisp(Q<"insert-and-inherit">, {make_string(s, false)});
 }
 
+// Without a display engine a character cell is one pixel: the size of text
+// is its widest line in columns by its number of lines (window_text_pixel_size
+// on a terminal frame).
+static Value text_pixel_size(BufferObj* b, int64_t from, int64_t to, Value xlim, Value ylim) {
+  int64_t tw = tab_width();
+  bool ctl = !nilp(find_symbol_value(Q<"ctl-arrow">));
+  bool props = has_props(b);
+  int64_t width = 0, col = 0, lines = 0;
+  bool line_open = false;
+  for (int64_t p = from; p < to;) {
+    if (props) {
+      int64_t q = skip_invisible(p, to);
+      if (q != p) { p = q; continue; }
+    }
+    char32_t c = b->text[size_t(p - 1)];
+    ++p;
+    if (c == U'\n') {
+      if (!line_open) ++lines;
+      line_open = false;
+      width = std::max(width, col);
+      col = 0;
+      continue;
+    }
+    if (!line_open) { ++lines; line_open = true; }
+    col = advance(col, int64_t(c), tw, ctl);
+  }
+  width = std::max(width, col);
+  if (fixnump(xlim)) width = std::min(width, xfixnum(xlim));
+  if (fixnump(ylim)) lines = std::min(lines, xfixnum(ylim));
+  return cons(make_fixnum(width), make_fixnum(lines));
+}
+
 EL_INIT(init_indent) {
   defvar_lisp("indent-tabs-mode", Qt);
 
@@ -153,6 +186,25 @@ EL_INIT(init_indent) {
     int64_t n = fixnump(lines) ? xfixnum(lines) : as<Fixnum>(car(cdr(lines))).get();
     Value r = funcall_lisp(Q<"forward-line">, {make_fixnum(n)});
     return n - xfixnum(r);
+  });
+  DEFUN("buffer-text-pixel-size", (Opt<Value> buffer, Opt<Value> window, Opt<Value> xlim, Opt<Value> ylim) -> Value {
+    Value bv = buffer ? funcall_lisp(Q<"get-buffer">, {*buffer}) : current_buffer_value();
+    if (!pvecp(bv, PVec::Buffer)) wrong_type(Q<"bufferp">, buffer.value_or(Qnil));
+    BufferObj* b = native_of<BufferObj>(bv);
+    return text_pixel_size(b, b->begv, b->zv, xlim.value_or(Qnil), ylim.value_or(Qnil));
+  });
+  DEFUN("window-text-pixel-size", (Rest r) -> Value {
+    Value window = r.n > 0 ? r[0] : Qnil;
+    Value bv = funcall_lisp(Q<"window-buffer">, {window});
+    BufferObj* b = native_of<BufferObj>(bv);
+    auto pos = [&](int i, int64_t dflt) {
+      Value v = r.n > i ? r[i] : Qnil;
+      if (nilp(v) || v == Qt) return dflt;
+      return std::clamp(position_arg(v), b->begv, b->zv);
+    };
+    int64_t from = pos(1, b->begv), to = pos(2, b->zv);
+    if (from > to) std::swap(from, to);
+    return text_pixel_size(b, from, to, r.n > 3 ? r[3] : Qnil, r.n > 4 ? r[4] : Qnil);
   });
 }
 

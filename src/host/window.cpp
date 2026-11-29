@@ -795,10 +795,6 @@ EL_INIT_PRIO(init_windows, 125) {
   });
   DEFUN("window-line-height", (Opt<Value> line, Opt<Value> w) -> Value { return Qnil; });
   DEFUN("window-lines-pixel-dimensions", (Rest r) -> Value { return Qnil; });
-  DEFUN("window-text-pixel-size", (Rest r) -> Value {
-    return cons(make_fixnum(0), make_fixnum(0));
-  });
-  DEFUN("buffer-text-pixel-size", (Rest r) -> Value { return cons(make_fixnum(0), make_fixnum(0)); });
   DEFUN("current-window-configuration", (Opt<Value> f) -> Value {
     Value frame = frame_value_or_selected(f.value_or(Qnil));
     FrameObj* fr = live_frame(frame);
