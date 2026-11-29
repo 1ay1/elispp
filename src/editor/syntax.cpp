@@ -1150,6 +1150,25 @@ EL_INIT(init_syntax) {
     Ctx c(current_buffer());
     return c.scan_lists(position_arg(from), count.get(), depth.get(), false);
   });
+  // syntax.c Fbackward_prefix_chars: back over chars of class ' or with
+  // the p flag that are not themselves quoted (syntax-table properties
+  // apply, as gl_state does).
+  DEFUN("backward-prefix-chars", () -> Value {
+    BufferObj* b = current_buffer();
+    Ctx c(b);
+    int64_t beg = b->begv, opoint = b->pt, pos = b->pt;
+    if (pos <= beg) return Qnil;
+    --pos;
+    while (!c.char_quoted(pos)) {
+      int swf = c.SWF(pos);
+      if ((swf & 0xff) != Squote && !PREFIX(swf)) break;
+      opoint = pos;
+      if (pos <= beg) break;
+      --pos;
+    }
+    b->pt = opoint;
+    return Qnil;
+  });
   DEFUN("scan-sexps", (Value from, Int64 count) -> Value {
     Ctx c(current_buffer());
     return c.scan_lists(position_arg(from), count.get(), 0, true);
