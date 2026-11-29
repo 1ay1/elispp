@@ -233,14 +233,21 @@ static void readevalloop_buffer(Value buf, Value sourcename, bool printflag, Val
             if (fixnump(end)) end = call(Q<"point-max-marker">, {});
           }
           if (first) whole_buffer = b->pt == 1 && b->zv == b->z();
-          // Skip whitespace and comments in BUF to detect the end.
+          // lread.c: skip whitespace and ;-comments to detect the end.
           {
-            Value cur = current_buffer_value();
-            GcRoot kc(cur);
-            call(Q<"set-buffer">, {buf});
-            call(Q<"forward-comment">, {make_fixnum(INT32_MAX)});
+            int64_t p = b->pt;
+            while (p < b->zv) {
+              char32_t ch = b->text[size_t(p - 1)];
+              if (ch == U';') {
+                while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p;
+              } else if (ch == U' ' || ch == U'\t' || ch == U'\n' || ch == U'\f' || ch == U'\r' || ch == 0xA0) {
+                ++p;
+              } else {
+                break;
+              }
+            }
+            b->pt = p;
             stop = b->pt >= b->zv;
-            call(Q<"set-buffer">, {cur});
           }
           if (!stop) {
             if (!nilp(readfun)) {
