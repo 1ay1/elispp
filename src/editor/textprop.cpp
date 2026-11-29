@@ -271,10 +271,19 @@ Value PropList::to_flat() const {
 PropList PropList::from_flat(Value flat, int64_t len) {
   PropList p;
   int64_t pos = 0;
+  struct Seg { int64_t s, e; Value pl; };
+  std::vector<Seg> segs;
+  bool sorted = true;
   for (Value l = flat; consp(l) && consp(XCDR(l)) && consp(XCDR(XCDR(l))); l = XCDR(XCDR(XCDR(l)))) {
-    int64_t s = xfixnum(XCAR(l)), e = xfixnum(XCAR(XCDR(l)));
+    Seg g{xfixnum(XCAR(l)), xfixnum(XCAR(XCDR(l))), XCAR(XCDR(XCDR(l)))};
+    if (!segs.empty() && g.s < segs.back().s) sorted = false;
+    segs.push_back(g);
+  }
+  if (!sorted) std::stable_sort(segs.begin(), segs.end(), [](const Seg& x, const Seg& y) { return x.s < y.s; });
+  for (const Seg& g : segs) {
+    int64_t s = std::max(g.s, pos), e = g.e;
     if (s > pos) p.runs.push_back({pos, s, Qnil});
-    if (e > s) p.runs.push_back({s, e, XCAR(XCDR(XCDR(l)))});
+    if (e > s) p.runs.push_back({s, e, g.pl});
     pos = std::max(pos, e);
   }
   if (!p.runs.empty() && pos < len) p.runs.push_back({pos, len, Qnil});

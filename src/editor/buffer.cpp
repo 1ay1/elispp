@@ -404,6 +404,7 @@ bool blv_set_in_buffer(Symbol* s, Value buf, Value v) {
 static void make_localized(Value sym, bool local_if_set);
 // Hook variables: buffer-local capable (add-hook LOCAL), not auto-local.
 void make_hook_buffer_local(Value sym) { make_localized(sym, false); }
+void make_variable_buffer_local(Value sym) { make_localized(sym, true); }
 
 static void make_localized(Value sym, bool local_if_set) {
   Symbol* s = xsymbol(indirect_variable(sym));

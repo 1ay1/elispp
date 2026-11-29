@@ -200,11 +200,18 @@ Value Fsubstring(Value s, Value from, Value to) {
   int64_t ba = string_char_to_byte(s, a), bb = string_char_to_byte(s, b);
   Value r = make_string({reinterpret_cast<char*>(str->data) + ba, size_t(bb - ba)}, str->multibyte());
   if (!nilp(str->plist)) {
-    Value out = Qnil;
+    // Keep the intervals in ascending order (text-property-any and friends
+    // walk them in order, as with an interval tree).
+    Value out = Qnil, tail = Qnil;
     for (Value l = str->plist; consp(l); l = XCDR(XCDR(XCDR(l)))) {
       int64_t st = xfixnum(XCAR(l)), en = xfixnum(XCAR(XCDR(l)));
       st = std::max(st, a); en = std::min(en, b);
-      if (st < en) out = cons(make_fixnum(st - a), cons(make_fixnum(en - a), cons(XCAR(XCDR(XCDR(l))), out)));
+      if (st < en) {
+        Value last = cons(XCAR(XCDR(XCDR(l))), Qnil);
+        Value seg = cons(make_fixnum(st - a), cons(make_fixnum(en - a), last));
+        if (nilp(tail)) out = seg; else xcons(tail)->cdr = seg;
+        tail = last;
+      }
     }
     xstring(r)->plist = out;
   }

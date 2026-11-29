@@ -298,7 +298,10 @@ bool Ctx::back_comment(int64_t from, int64_t stop, bool comnested, int comstyle,
         // Assume a defun-start point is outside of strings.
         {
           Value v = find_symbol_value(Q<"open-paren-in-column-0-is-defun-start">);
-          if (!nilp(v) && !(v == Qunbound) && (from == stop || FETCH(from - 1) == '\n')) goto done;
+          if (!nilp(v) && !(v == Qunbound) && (from == stop || FETCH(from - 1) == '\n')) {
+            defun_start = from;
+            from = stop;   // Break out of the loop.
+          }
         }
         break;
 
@@ -538,7 +541,6 @@ Value Ctx::scan_lists(int64_t from0, int64_t count, int64_t depth, bool sexpflag
           [[fallthrough]];
         case Sopen:
           if (!++depth) goto done;
-          mathexit = false;
           break;
 
         case Sclose:
@@ -1044,6 +1046,11 @@ EL_INIT(init_syntax) {
   defvar_lisp("open-paren-in-column-0-is-defun-start", Qt);
   defvar_lisp("words-include-escapes", Qnil);
   set_default(Q<"syntax-propertize--done">, make_fixnum(-1));
+  // syntax.c: Fmake_variable_buffer_local. Without it a buffer that never
+  // made it local (pp's temp buffer) sets the default, and every later
+  // buffer thinks it was already propertized up to that position.
+  extern void make_variable_buffer_local(Value);
+  make_variable_buffer_local(Q<"syntax-propertize--done">);
 
   DEFUN("scan-lists", (Value from, Int64 count, Int64 depth) -> Value {
     Ctx c(current_buffer());
