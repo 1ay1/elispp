@@ -243,7 +243,8 @@ Value Fformat(Value* args, int64_t n, bool message) {
   bool fmt_props = !nilp(fs->plist);
   bool want_props = fmt_props;
   std::vector<int64_t> pos_start, pos_end;
-  std::vector<std::pair<int64_t, Value>> arg_spans;
+  struct ArgSpan { int64_t off; Value s; int64_t rpad; };
+  std::vector<ArgSpan> arg_spans;
   auto mark = [&](size_t from, size_t to, int64_t s, int64_t e) {
     if (!fmt_props) return;
     if (pos_start.size() < to + 1) { pos_start.resize(to + 1, -1); pos_end.resize(to + 1, -1); }
@@ -329,9 +330,10 @@ Value Fformat(Value* args, int64_t n, bool message) {
         if (prec >= 0 && prec < xstring(s)->size) s = Fsubstring(s, make_fixnum(0), make_fixnum(prec));
         int64_t w = xstring(s)->size;
         if (width > w && !minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
-        if (!nilp(xstring(s)->plist)) { want_props = true; arg_spans.push_back({out_chars, s}); }
+        int64_t rpad = width > w && minus ? width - w : 0;
+        if (!nilp(xstring(s)->plist)) { want_props = true; arg_spans.push_back({out_chars, s, rpad}); }
         emit_str(s);
-        if (width > w && minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }
+        if (rpad) { out.append(size_t(rpad), ' '); out_chars += rpad; }
         continue;
       }
       case 'c': {
@@ -345,6 +347,8 @@ Value Fformat(Value* args, int64_t n, bool message) {
       case 'd':
       case 'i':
       case 'o':
+      case 'b':
+      case 'B':
       case 'x':
       case 'X': {
         extern bool markerp(Value);
@@ -352,17 +356,23 @@ Value Fformat(Value* args, int64_t n, bool message) {
         if (markerp(arg)) arg = marker_position_value(arg);
         if (floatp(arg)) arg = double_to_integer(xfloat(arg));
         if (!integerp(arg)) error("Format specifier doesn’t match argument type");
-        int base = conv == 'o' ? 8 : (conv == 'x' || conv == 'X') ? 16 : 10;
+        int base = conv == 'o' ? 8 : (conv == 'x' || conv == 'X') ? 16 : (conv == 'b' || conv == 'B') ? 2 : 10;
         std::string digits;
-        bool neg;
+        bool neg, is_zero, big = !fixnump(arg);
         if (fixnump(arg)) {
           int64_t v = xfixnum(arg);
           neg = v < 0;
+          is_zero = v == 0;
           uint64_t u = neg ? uint64_t(-v) : uint64_t(v);
-          char buf[32];
-          snprintf(buf, sizeof buf, base == 8 ? "%llo" : base == 16 ? "%llx" : "%llu", (unsigned long long)u);
-          digits = buf;
+          if (base == 2) {
+            do { digits.insert(digits.begin(), char('0' + (u & 1))); u >>= 1; } while (u);
+          } else {
+            char buf[32];
+            snprintf(buf, sizeof buf, base == 8 ? "%llo" : base == 16 ? "%llx" : "%llu", (unsigned long long)u);
+            digits = buf;
+          }
         } else {
+          is_zero = false;
           neg = mpz_sgn(xbignum(arg)->z) < 0;
           mpz_t a;
           mpz_init(a);
@@ -373,10 +383,25 @@ Value Fformat(Value* args, int64_t n, bool message) {
           mpz_clear(a);
         }
         if (conv == 'X') for (char& ch : digits) ch = char(std::toupper(ch));
-        if (prec >= 0 && int64_t(digits.size()) < prec) digits.insert(0, size_t(prec - int64_t(digits.size())), '0');
-        if (sharp && base != 10 && !(digits == "0")) digits.insert(0, base == 8 ? "0" : conv == 'X' ? "0X" : "0x");
-        body = (neg ? "-" : plus ? "+" : space ? " " : "") + digits;
-        break;
+        // C semantics: precision is a minimum digit count (zero with .0
+        // prints no digits); for bignums Emacs counts the minus sign too.
+        if (prec == 0 && is_zero) digits.clear();
+        int64_t want = prec - (big && neg ? 1 : 0);
+        if (prec >= 0 && int64_t(digits.size()) < want) digits.insert(0, size_t(want - int64_t(digits.size())), '0');
+        std::string prefix = neg ? "-" : plus ? "+" : space ? " " : "";
+        if (sharp && base != 10 && !is_zero)
+          prefix += base == 8 ? "0" : base == 2 ? (conv == 'B' ? "0B" : "0b") : conv == 'X' ? "0X" : "0x";
+        int64_t before = int64_t(out.size());
+        int64_t len = int64_t(prefix.size() + digits.size());
+        if (zero && !minus && prec < 0 && width > len) {
+          out += prefix;
+          out.append(size_t(width - len), '0');
+          out += digits;
+        } else {
+          pad_field(out, prefix + digits, len, width, minus, false);
+        }
+        out_chars += int64_t(out.size()) - before;
+        continue;
       }
       case 'e':
       case 'f':
@@ -415,9 +440,12 @@ Value Fformat(Value* args, int64_t n, bool message) {
     if (s < 0 || e > int64_t(fc.size()) || s >= e) continue;
     add(pos_start[size_t(s)], pos_end[size_t(e - 1)], XCAR(XCDR(XCDR(l))));
   }
-  for (auto& [off, s] : arg_spans)
-    for (Value l = xstring(s)->plist; consp(l); l = XCDR(XCDR(XCDR(l))))
-      add(off + xfixnum(XCAR(l)), off + xfixnum(XCAR(XCDR(l))), XCAR(XCDR(XCDR(l))));
+  // A range ending at the end of the argument also covers its right padding.
+  for (auto& [off, s, rpad] : arg_spans)
+    for (Value l = xstring(s)->plist; consp(l); l = XCDR(XCDR(XCDR(l)))) {
+      int64_t e = xfixnum(XCAR(XCDR(l)));
+      add(off + xfixnum(XCAR(l)), off + e + (e == xstring(s)->size ? rpad : 0), XCAR(XCDR(XCDR(l))));
+    }
   return result;
 }
 

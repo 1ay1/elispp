@@ -74,7 +74,11 @@ static Value call_interactively(Value function, Value record_flag, Value keys) {
   Value prefix_arg = find_symbol_value(Q<"current-prefix-arg">);
   GcRoot rp(prefix_arg);
   Value fun = indirect_function(function);
-
+  // An autoloaded command: load it now, so the real interactive spec is used.
+  if (consp(fun) && XCAR(fun) == Qautoload) {
+    funcall_lisp(Q<"autoload-do-load">, {fun, function, Qnil});
+    fun = indirect_function(function);
+  }
   // Keyboard macros.
   if (stringp(fun) || vectorp(fun)) return funcall_lisp(Q<"execute-kbd-macro">, {fun, prefix_arg});
 

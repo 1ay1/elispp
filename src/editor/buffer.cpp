@@ -153,7 +153,9 @@ static void insert_string(BufferObj* b, Value s, bool before_markers, bool inher
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   if (from > to) std::swap(from, to);
   if (from == to) return;
-  modify_begin(b, from, to);
+  int64_t range_length = to - from;
+  modify_begin(b, from, to, true, &from);
+  to = from + range_length;
   from = std::clamp(from, b->begv, b->zv);
   to = std::clamp(to, b->begv, b->zv);
   if (from >= to) return;
@@ -217,6 +219,56 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
   }
   for_each_sharer(b, [&](BufferObj* o) { o->modiff = b->modiff; o->chars_modiff = b->chars_modiff; });
   record_insert(b, from, newlen);
+  notify_change(b, from, to, from + newlen);
+  modify_end(b, from, from + newlen, oldlen);
+}
+
+// insdel.c replace_range with a buffer source: replace [FROM, TO) of B with
+// [SBEG, SEND) of SRC, including its text properties. Markers inside the
+// replaced text go to FROM, point inside it goes to the end of the new text.
+void replace_range_text(BufferObj* b, int64_t from, int64_t to, BufferObj* src, int64_t sbeg, int64_t send) {
+  modify_begin(b, from, to);
+  from = std::clamp(from, b->begv, b->zv);
+  to = std::clamp(to, b->begv, b->zv);
+  int64_t oldlen = to - from, newlen = send - sbeg;
+  if (oldlen <= 0 && newlen == 0) return;
+  Value ins_s = text_to_string(src, sbeg, send, true);
+  GcRoot keep_ins(ins_s);
+  if (oldlen > 0) {
+    Value text = text_to_string(b, from, to, true);
+    GcRoot keep(text);
+    record_delete(b, from, text);
+  }
+  std::u32string ins = src->text.substr(size_t(sbeg - 1), size_t(newlen));
+  if (b->multibyte != src->multibyte)
+    for (char32_t& c : ins) {
+      if (b->multibyte && c >= 0x80 && c < 0x100) c += 0x3FFF00;
+      else if (!b->multibyte) c = c >= 0x3FFF80 ? c - 0x3FFF00 : c & 0xff;
+    }
+  b->text.replace(size_t(from - 1), size_t(oldlen), ins);
+  int64_t d = newlen - oldlen;
+  auto mmap = [&](int64_t p) { return p >= to ? p + d : p > from ? from : p; };
+  for (MarkerObj* m : b->markers) m->pos = mmap(m->pos);
+  if (b->pt >= to) b->pt += d;
+  else if (b->pt > from) b->pt = from + newlen;
+  if (oldlen > 0) b->props.delete_range(from - 1, to - 1);
+  if (newlen > 0) b->props.insert_gap(from - 1, newlen, false);
+  if (!b->overlays.empty()) {
+    if (oldlen > 0) overlays_adjust_delete(b, from, to);
+    if (newlen > 0) overlays_adjust_insert(b, from, newlen, false);
+  }
+  b->zv += d;
+  for_each_sharer(b, [&](BufferObj* o) {
+    for (MarkerObj* m : o->markers) m->pos = mmap(m->pos);
+    o->pt = mmap(o->pt);
+    o->zv += d;
+    o->modiff = b->modiff;
+    o->chars_modiff = b->chars_modiff;
+  });
+  if (newlen > 0) {
+    record_insert(b, from, newlen);
+    insert_string_props(b, ins_s, from);
+  }
   notify_change(b, from, to, from + newlen);
   modify_end(b, from, from + newlen, oldlen);
 }

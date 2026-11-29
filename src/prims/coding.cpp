@@ -675,9 +675,12 @@ EL_INIT_PRIO(init_coding, 40) {
     Value r = decode_bytes(bytes_of(s), c, &used);
     set_internal(Q<"last-coding-system-used">, used);
     if (buffer && !nilp(*buffer)) {
+      // Insert at point of BUFFER; point stays before the inserted text.
       Value saved = current_buffer_value();
       if (!(*buffer == Qt)) funcall_lisp(Q<"set-buffer">, {*buffer});
+      Value pt = funcall_lisp(Q<"point">, {});
       funcall_lisp(Q<"insert">, {r});
+      funcall_lisp(Q<"goto-char">, {pt});
       funcall_lisp(Q<"set-buffer">, {saved});
       return make_fixnum(xstring(r)->size);
     }
@@ -685,29 +688,50 @@ EL_INIT_PRIO(init_coding, 40) {
   });
   DEFUN("encode-coding-string", (Value s, Value coding, Opt<Value> nocopy, Opt<Value> buffer) -> Value {
     check_string(s);
-    if (nilp(coding)) return s;
-    Coding& c = check_coding(coding);
-    Value used;
-    Value r = encode_chars(s, c, &used);
-    set_internal(Q<"last-coding-system-used">, used);
+    Value r = s;
+    if (!nilp(coding)) {
+      Coding& c = check_coding(coding);
+      Value used;
+      r = encode_chars(s, c, &used);
+      set_internal(Q<"last-coding-system-used">, used);
+    }
+    if (buffer && !nilp(*buffer)) {
+      Value saved = current_buffer_value();
+      if (!(*buffer == Qt)) funcall_lisp(Q<"set-buffer">, {*buffer});
+      Value pt = funcall_lisp(Q<"point">, {});
+      funcall_lisp(Q<"insert">, {r});
+      funcall_lisp(Q<"goto-char">, {pt});
+      funcall_lisp(Q<"set-buffer">, {saved});
+      return make_fixnum(xstring(r)->size);
+    }
     return r;
   });
+  // Replace [A, B) with the converted text R; point keeps its place relative
+  // to the unchanged text (code_conversion_restore).
+  auto replace_region = [](Value a, Value b, Value r) {
+    int64_t from = position_arg(a), to = position_arg(b);
+    if (from > to) std::swap(from, to);
+    int64_t pt = xfixnum(funcall_lisp(Q<"point">, {}));
+    funcall_lisp(Q<"delete-region">, {make_fixnum(from), make_fixnum(to)});
+    funcall_lisp(Q<"goto-char">, {make_fixnum(from)});
+    funcall_lisp(Q<"insert">, {r});
+    int64_t delta = xstring(r)->size - (to - from);
+    int64_t np = pt >= to ? pt + delta : pt > from ? from : pt;
+    funcall_lisp(Q<"goto-char">, {make_fixnum(np)});
+  };
+  static decltype(replace_region) replace_region_fn = replace_region;
   DEFUN("decode-coding-region", (Value a, Value b, Value coding, Opt<Value> dest) -> Value {
     Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    if (dest && !nilp(*dest)) return funcall_lisp(Q<"decode-coding-string">, {s, coding, Qnil, *dest == Qt ? Qnil : *dest});
     Value r = funcall_lisp(Q<"decode-coding-string">, {s, coding});
-    if (dest && !nilp(*dest)) return r;
-    funcall_lisp(Q<"delete-region">, {a, b});
-    funcall_lisp(Q<"goto-char">, {a});
-    funcall_lisp(Q<"insert">, {r});
+    replace_region_fn(a, b, r);
     return Qnil;
   });
   DEFUN("encode-coding-region", (Value a, Value b, Value coding, Opt<Value> dest) -> Value {
     Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    if (dest && !nilp(*dest)) return funcall_lisp(Q<"encode-coding-string">, {s, coding, Qnil, *dest == Qt ? Qnil : *dest});
     Value r = funcall_lisp(Q<"encode-coding-string">, {s, coding});
-    if (dest && !nilp(*dest)) return r;
-    funcall_lisp(Q<"delete-region">, {a, b});
-    funcall_lisp(Q<"goto-char">, {a});
-    funcall_lisp(Q<"insert">, {funcall_lisp(Q<"string-to-multibyte">, {r})});
+    replace_region_fn(a, b, funcall_lisp(Q<"string-to-multibyte">, {r}));
     return Qnil;
   });
   DEFUN("decode-sjis-char", (Value c) -> Value { return Qnil; });

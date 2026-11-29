@@ -9,7 +9,7 @@ struct MarkerObj;
 
 // Call around every change to [start, end) (1-based; start == end for
 // insertion). text_change=false for property-only changes.
-void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change = true);
+void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change = true, int64_t* preserve = nullptr);
 void modify_end(BufferObj* b, int64_t start, int64_t end, int64_t oldlen, bool text_change = true);
 
 void record_insert(BufferObj* b, int64_t beg, int64_t len);

@@ -130,8 +130,10 @@ void record_delete(BufferObj* b, int64_t beg, Value text) {
   if (b->pt == beg + len) record_point(b, beg + len);
   else record_point(b, beg);
   record_first_change(b);
-  // Marker adjustments for markers inside the deleted region.
-  for (MarkerObj* m : b->markers) {
+  // Marker adjustments for markers inside the deleted region, newest first
+  // like BUF_MARKERS.
+  for (auto it = b->markers.rbegin(); it != b->markers.rend(); ++it) {
+    MarkerObj* m = *it;
     if (m->pos < beg || m->pos > beg + len) continue;
     int64_t adj = m->insertion_type ? (beg + len) - m->pos : beg - m->pos;
     if (adj == 0) continue;
@@ -229,14 +231,36 @@ static void overlay_hooks_after(BufferObj* b, int64_t start, int64_t end, int64_
   call_ov_hooks(nreverse_list(live), {Qt, make_fixnum(start), make_fixnum(end), make_fixnum(oldlen)});
 }
 
-void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change) {
+void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change, int64_t* preserve) {
   CurrentBuffer cb(b);
   barf_if_read_only(b, start);
   check_text_read_only(b, start, end);
   if (hooks_inhibited()) return;
+  // signal_before_change: temporary markers track the region while hooks
+  // run, since they may change the buffer (they show up in undo entries).
+  Value pm = Qnil, sm = Qnil, em = Qnil;
+  GcRoot kpm(pm), ksm(sm), kem(em);
+  if (preserve) {
+    auto live = [](Value h) { Value v = find_symbol_value(h); return !nilp(v) && !(v == Qunbound); };
+    bool any = live(Q<"before-change-functions">) || (b->modiff <= b->save_modiff && live(Q<"first-change-hook">));
+    if (!any) preserve = nullptr;
+  }
+  if (preserve) {
+    pm = funcall_lisp(Q<"copy-marker">, {make_fixnum(*preserve)});
+    sm = funcall_lisp(Q<"copy-marker">, {make_fixnum(start)});
+    em = funcall_lisp(Q<"copy-marker">, {make_fixnum(end)});
+  }
+  struct Detach {
+    Value &p, &s, &e;
+    ~Detach() {
+      for (Value m : {p, s, e})
+        if (!nilp(m)) funcall_lisp(Q<"set-marker">, {m, Qnil});
+    }
+  } detach{pm, sm, em};
   if (b->modiff <= b->save_modiff) run_change_hook(Q<"first-change-hook">, {});
   run_change_hook(Q<"before-change-functions">, {make_fixnum(start), make_fixnum(end)});
   overlay_hooks_before(b, start, end);
+  if (preserve) *preserve = xfixnum(funcall_lisp(Q<"marker-position">, {pm}));
   (void)text_change;
 }
 

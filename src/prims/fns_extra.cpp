@@ -341,21 +341,6 @@ EL_INIT(init_fns_extra) {
     return bytes >= byte.get() ? make_fixnum(p) : Qnil;
   });
   DEFUN("get-pos-property-placeholder", () -> Value { return Qnil; });
-  DEFUN("field-beginning", (Opt<Value> pos, Opt<Value> esc, Opt<Value> lim) -> int64_t {
-    return lim ? position_arg(*lim) : current_buffer()->begv;
-  });
-  DEFUN("field-end", (Opt<Value> pos, Opt<Value> esc, Opt<Value> lim) -> int64_t {
-    return lim ? position_arg(*lim) : current_buffer()->zv;
-  });
-  DEFUN("field-string", (Opt<Value> pos) -> Value { return funcall_lisp(Q<"buffer-string">, {}); });
-  DEFUN("field-string-no-properties", (Opt<Value> pos) -> Value {
-    return funcall_lisp(Q<"buffer-substring-no-properties">, {funcall_lisp(Q<"point-min">, {}), funcall_lisp(Q<"point-max">, {})});
-  });
-  DEFUN("delete-field", (Opt<Value> pos) -> Value { return Qnil; });
-  DEFUN("constrain-to-field", (Value newpos, Value oldpos, Opt<Value> esc, Opt<Value> only, Opt<Value> inhibit) -> Value {
-    if (nilp(newpos)) return make_fixnum(current_buffer()->pt);
-    return newpos;
-  });
   DEFUN("ngettext", (Str a, Str b, Int64 n) -> Value { return n.get() == 1 ? a : b; });
   DEFUN("abort-recursive-edit", () -> Value { lisp_throw(Q<"exit">, Qt); });
   DEFUN("exit-recursive-edit", () -> Value { lisp_throw(Q<"exit">, Qnil); });

@@ -1,4 +1,6 @@
 // io/load.cpp — load/require, the read-eval loop, files, process environment.
+#include <grp.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -511,10 +513,44 @@ EL_INIT(init_load) {
   DEFUN("substitute-command-keys", (Value s, Opt<Value> nf, Opt<Value> nc) -> Value { return s; });
   DEFUN("internal--text-quoting-flag", () -> Value { return Qt; });
   DEFUN("set-buffer-major-mode", (Value b) -> Value { return Qnil; });
-  DEFUN("user-uid", () -> int64_t { return getuid(); });
-  DEFUN("user-real-uid", () -> int64_t { return getuid(); });
-  DEFUN("user-login-name", (Opt<Value> uid) -> Value { return find_symbol_value(Q<"user-login-name">); });
-  DEFUN("user-full-name", (Opt<Value> uid) -> Value { return find_symbol_value(Q<"user-full-name">); });
+  DEFUN("user-uid", () -> Value { return make_integer(int64_t(geteuid())); });
+  DEFUN("user-real-uid", () -> Value { return make_integer(int64_t(getuid())); });
+  DEFUN("group-gid", () -> Value { return make_integer(int64_t(getegid())); });
+  DEFUN("group-real-gid", () -> Value { return make_integer(int64_t(getgid())); });
+  DEFUN("group-name", (Value gid) -> Value {
+    if (!integerp(gid)) wrong_type(Qintegerp, gid);
+    if (!fixnump(gid) || xfixnum(gid) < 0 || xfixnum(gid) > int64_t(UINT32_MAX)) return Qnil;
+    struct group* gr = getgrgid(gid_t(xfixnum(gid)));
+    return gr ? make_string_auto(gr->gr_name) : Qnil;
+  });
+  DEFUN("user-login-name", (Opt<Value> uid) -> Value {
+    if (!uid) return find_symbol_value(Q<"user-login-name">);
+    if (!integerp(*uid)) wrong_type(Qintegerp, *uid);
+    if (!fixnump(*uid) || xfixnum(*uid) < 0) return Qnil;
+    struct passwd* pw = getpwuid(uid_t(xfixnum(*uid)));
+    return pw ? make_string_auto(pw->pw_name) : Qnil;
+  });
+  DEFUN("user-real-login-name", () -> Value {
+    struct passwd* pw = getpwuid(getuid());
+    return pw ? make_string_auto(pw->pw_name) : find_symbol_value(Q<"user-login-name">);
+  });
+  DEFUN("user-full-name", (Opt<Value> uid) -> Value {
+    if (!uid) return find_symbol_value(Q<"user-full-name">);
+    struct passwd* pw = nullptr;
+    if (fixnump(*uid) && xfixnum(*uid) >= 0) pw = getpwuid(uid_t(xfixnum(*uid)));
+    else if (stringp(*uid)) pw = getpwnam(std::string(xstring(*uid)->sv()).c_str());
+    else wrong_type(Qintegerp, *uid);
+    if (!pw) return Qnil;
+    std::string g = pw->pw_gecos ? pw->pw_gecos : "";
+    g = g.substr(0, g.find(','));
+    // A `&' in the GECOS field stands for the capitalized login name.
+    if (size_t amp = g.find('&'); amp != std::string::npos) {
+      std::string login = pw->pw_name;
+      if (!login.empty()) login[0] = char(std::toupper(uint8_t(login[0])));
+      g.replace(amp, 1, login);
+    }
+    return make_string_auto(g);
+  });
   DEFUN("system-name", () -> Value { return find_symbol_value(Q<"system-name">); });
 }
 
