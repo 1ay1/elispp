@@ -49,9 +49,13 @@ struct ProcObj final : NativeObj {
   int listen_watch = -1, connect_watch = -1;   // fd registrations (netproc.cpp)
   int backlog = 5;
   bool stopped_listener = false;
+  bool nonblocking_client = false;   // made with :nowait (process.c is_non_blocking_client)
+  Value tls_boot_parameters = Qnil;  // (TYPE . PROPLIST) for a :nowait TLS connection
+  struct TlsSession* tls = nullptr;  // libs/gnutls_tls.cpp
+  ~ProcObj() override;
   void trace(Tracer& t) override {
     for (Value v : {name, command, buffer, mark, filter, sentinel, plist, coding, stderr_target, contact, log,
-                    datagram_address, encode_coding})
+                    datagram_address, encode_coding, tls_boot_parameters})
       t.mark(v);
   }
 };
@@ -72,5 +76,24 @@ void setup_process_coding(ProcObj* p, Value coding_arg, Value op_args_list);
 
 // pty.cpp: open a pty master; returns master fd and sets SLAVE name, -1 on failure.
 int open_pty(std::string& slave);
+
+// libs/gnutls_tls.cpp: TLS on network processes (gnutls.c). All are no-ops
+// (tls_active false) for processes without a TLS session.
+bool tls_active(ProcObj* p);           // gnutls_p: reads/writes go through TLS
+bool tls_ready(ProcObj* p);            // handshake done (GNUTLS_STAGE_READY)
+ssize_t tls_read(ProcObj* p, char* buf, size_t n);         // emacs_gnutls_read
+ssize_t tls_write(ProcObj* p, const char* buf, size_t n);  // emacs_gnutls_write
+bool tls_pending(ProcObj* p);          // buffered decrypted records
+void tls_deinit(ProcObj* p);           // emacs_gnutls_deinit
+void tls_free(TlsSession* s);
+// A :nowait connection finished connecting: run gnutls-boot with the saved
+// :tls-parameters (process.c wait_reading_process_output / connect_network_socket).
+void tls_boot_after_connect(ProcObj* p);
+// Retry handshakes of non-blocking TLS clients; true if one is still pending.
+bool tls_continue_handshakes();
+// process.c finish_after_tls_connection: NSM check, then status open.
+void finish_after_tls_connection(ProcObj* p);
+// Run the event loop once (wait_reading_process_output with a short timeout).
+void process_wait_briefly(double seconds);
 
 }  // namespace el

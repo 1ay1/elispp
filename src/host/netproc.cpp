@@ -411,19 +411,25 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
         q->status = ProcObj::St::Failed;
         q->code = err;
         q->fail_msg = "failed with code " + std::to_string(err) + "\n";
+        tls_deinit(q);
         if (q->out_fd >= 0) { close(q->out_fd); q->out_fd = -1; }
         if (q->in_fd >= 0) { close(q->in_fd); q->in_fd = -1; }
         q->status_changed = true;
         run_sentinel_msg(q, make_string_auto(q->fail_msg));
         q->status_changed = false;
-      } else {
+      } else if (nilp(q->tls_boot_parameters) && !tls_active(q)) {
         q->status = ProcObj::St::Run;
         run_sentinel_msg(q, make_string_auto("open\n"));
       }
+      // Otherwise an incomplete TLS setup defers the sentinel until the
+      // handshake finishes (finish_after_tls_connection).
     });
   } else {
     p->status = ProcObj::St::Run;
   }
+  // process.c connect_network_socket: continue an asynchronous TLS
+  // connection with the :tls-parameters.
+  if (!nilp(p->tls_boot_parameters) && p->in_fd >= 0 && !p->server) tls_boot_after_connect(p);
 }
 
 static Value lookup_error_msg(Value host, const char* service, int ret) {
@@ -537,6 +543,12 @@ static Value make_network_process(Rest r) {
   p->reaped = true;
   p->server = !nilp(server);
   p->backlog = fixnump(server) ? int(xfixnum(server)) : 5;
+  p->nonblocking_client = nowait && nilp(server);
+  {
+    Value tp = pget(contact, Q<":tls-parameters">);
+    if (!nilp(tp) && !consp(tp)) wrong_type(Qlistp, tp);
+    p->tls_boot_parameters = tp;
+  }
   Value proc = register_process(p);
   GcRoot k4(proc);
   try {

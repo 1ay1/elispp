@@ -247,6 +247,23 @@ static ssize_t read_process(ProcObj* p) {
   if (p->out_fd < 0) return 0;
   char buf[65536];
   ssize_t n;
+  if (tls_active(p)) {
+    // process.c read_process_output: TLS records go through emacs_gnutls_read;
+    // nothing is readable until the handshake is done.
+    if (!tls_ready(p)) return -1;
+    n = tls_read(p, buf, sizeof buf);
+    if (n > 0) {
+      run_filter(p, decode_output(p, {buf, size_t(n)}));
+      return n;
+    }
+    if (n < 0 && errno == EAGAIN) return -1;
+    tls_deinit(p);
+    close(p->out_fd);
+    if (p->in_fd == p->out_fd) p->in_fd = -1;
+    p->out_fd = -1;
+    if (p->status == ProcObj::St::Run) { p->status = ProcObj::St::Exit; p->code = 256; p->status_changed = true; }
+    return 0;
+  }
   if (p->datagram) {
     extern ssize_t recv_datagram(ProcObj* p, char* buf, size_t len);
     n = recv_datagram(p, buf, sizeof buf);
@@ -382,6 +399,10 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     double next_timer = run_timers();
     reap_children();
     if (status_notify()) got = true;
+    // Continue non-blocking TLS handshakes (retry every 10ms while pending).
+    bool tls_retry = tls_continue_handshakes();
+    if (tls_retry && status_notify()) got = true;
+    bool tls_buffered = false;
     std::vector<pollfd> fds;
     std::vector<ProcObj*> owners;
     for (Value v : processes) {
@@ -390,6 +411,7 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
       // Listening and connecting sockets are watched by netproc.cpp.
       if (p->status == ProcObj::St::Listen || p->status == ProcObj::St::Connect) continue;
       if (just_this_one && wait_proc && p != wait_proc) continue;
+      if (tls_pending(p)) tls_buffered = true;
       fds.push_back({p->out_fd, POLLIN, 0});
       owners.push_back(p);
     }
@@ -413,10 +435,12 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     bool live_children = std::any_of(processes.begin(), processes.end(),
                                      [](Value v) { return native_of<ProcObj>(v)->pid > 0 && !native_of<ProcObj>(v)->reaped; });
     if (live_children) wait = std::min(wait, 0.02);
+    if (tls_retry) wait = std::min(wait, 0.01);
+    if (tls_buffered) wait = 0;
     if (fds.empty() && !live_children && !std::isfinite(next_timer) && !std::isfinite(deadline)) return got;
     int ms = std::isfinite(wait) ? int(std::ceil(wait * 1000)) : -1;
     int r = fds.empty() ? (ms > 0 ? (usleep(useconds_t(ms) * 1000), 0) : 0) : poll(fds.data(), fds.size(), ms);
-    if (r > 0) {
+    if (r > 0 || tls_buffered) {
       for (size_t i = nproc_fds; i < fds.size(); ++i) {
         if (!fds[i].revents) continue;
         int id = watch_ids[i - nproc_fds];
@@ -427,7 +451,7 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
         got = true;
       }
       for (size_t i = 0; i < nproc_fds; ++i) {
-        if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)) && !tls_pending(owners[i])) continue;
         ssize_t n = read_process(owners[i]);
         if (n != 0 || owners[i]->out_fd < 0) got = true;
         if (wait_proc && owners[i] == wait_proc && n > 0) {
@@ -624,6 +648,39 @@ Value register_process(ProcObj* p) {
   p->self = v;
   processes.push_back(v);
   return v;
+}
+
+ProcObj::~ProcObj() { tls_free(tls); }
+
+void process_wait_briefly(double seconds) { wait_events(seconds, nullptr, false); }
+
+// process.c finish_after_tls_connection: ask the NSM, then report `open'.
+void finish_after_tls_connection(ProcObj* p) {
+  Value proc = p->self;
+  GcRoot k(proc);
+  Value result = Qt;
+  if (!nilp(funcall_lisp(Q<"fboundp">, {Q<"nsm-verify-connection">})))
+    result = funcall_lisp(Q<"nsm-verify-connection">, {proc, funcall_lisp(Q<"plist-get">, {p->contact, Q<":host">}),
+                                                        funcall_lisp(Q<"plist-get">, {p->contact, Q<":service">})});
+  auto deactivate = [&] {
+    tls_deinit(p);
+    if (p->in_fd >= 0) close(p->in_fd);
+    if (p->out_fd >= 0 && p->out_fd != p->in_fd) close(p->out_fd);
+    p->in_fd = p->out_fd = -1;
+  };
+  if (nilp(result)) {
+    p->status = ProcObj::St::Failed;
+    p->fail_msg = "The Network Security Manager stopped the connections";
+    deactivate();
+  } else if (p->out_fd < 0) {
+    p->status = ProcObj::St::Failed;
+    p->fail_msg.clear();
+    deactivate();
+  } else if (p->status == ProcObj::St::Connect || p->connect_watch < 0) {
+    // The connection is up: say "open" now (before any output is read).
+    p->status = ProcObj::St::Run;
+    run_sentinel_msg(p, make_string_auto("open\n"));
+  }
 }
 
 static Value unique_name(Value name) {
@@ -1050,6 +1107,16 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("process-running-child-p", (Opt<Value> p) -> Value { return Qnil; });
   DEFUN("process-send-string", (Value p, Str s) -> Value {
     ProcObj* x = proc(p);
+    if (x->kind == ProcObj::Kind::Network) {
+      // send_process: wait_while_connecting, wait_for_tls_negotiation.
+      while (x->status == ProcObj::St::Connect) wait_events(0.02, nullptr, false);
+      while (tls_active(x) && !tls_ready(x) && x->status != ProcObj::St::Failed) {
+        funcall_lisp(Q<"add-to-log">, {make_string_auto("Waiting for TLS...")});
+        wait_events(0.02, nullptr, false);
+      }
+      if (x->status != ProcObj::St::Run && x->status != ProcObj::St::Open && x->status != ProcObj::St::Stop)
+        error("Process %s not running: %s", str(x->name).c_str(), status_message(x).c_str());
+    }
     if (x->in_fd < 0) error("Process %s not running", str(x->name).c_str());
     std::string data;
     Value ec = x->encode_coding;
@@ -1072,6 +1139,15 @@ EL_INIT_PRIO(init_process, 150) {
       // process.c send_process: a datagram goes to the current datagram address.
       extern ssize_t send_datagram(ProcObj* p, const std::string& data);
       if (send_datagram(x, data) < 0) error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+      return Qnil;
+    }
+    if (tls_active(x)) {
+      while (off < data.size()) {
+        ssize_t w = tls_write(x, data.data() + off, data.size() - off);
+        if (w > 0) { off += size_t(w); continue; }
+        if (errno == EAGAIN || errno == EINTR) { wait_events(0.01, nullptr, false); continue; }
+        error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+      }
       return Qnil;
     }
     while (off < data.size()) {
@@ -1176,6 +1252,7 @@ EL_INIT_PRIO(init_process, 150) {
     Value pv = p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()});
     if (nilp(pv)) return Qnil;
     ProcObj* x = proc(pv);
+    tls_deinit(x);   // process.c Fdelete_process: emacs_gnutls_deinit
     if (x->listen_watch >= 0) { unregister_fd(x->listen_watch); x->listen_watch = -1; }
     if (x->connect_watch >= 0) { unregister_fd(x->connect_watch); x->connect_watch = -1; }
     // A local-socket server removes its socket file.
@@ -1271,7 +1348,6 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("list-system-processes", () -> Value { return Qnil; });
   DEFUN("process-attributes", (Value pid) -> Value { return Qnil; });
   DEFUN("num-processors", (Opt<Value> query) -> int64_t { return sysconf(_SC_NPROCESSORS_ONLN); });
-  DEFUN("gnutls-available-p", () -> Value { return Qnil; });
   DEFUN("make-pipe-process", (Rest r) -> Value { return make_pipe_process(r); });
 }
 

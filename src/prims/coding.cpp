@@ -481,6 +481,60 @@ static std::string object_bytes(Value object, Value start, Value end) {
   return out;
 }
 
+// fns.c extract_data_from_object: SPEC is (OBJECT START END CODING-SYSTEM
+// NOERROR) with OBJECT a string, buffer or `iv-auto'; multibyte text is
+// encoded first. Used by the gnutls cryptography primitives.
+std::string extract_data_from_object(Value spec) {
+  auto nth = [&](int n) { Value l = spec; for (int i = 0; i < n && consp(l); ++i) l = XCDR(l); return consp(l) ? XCAR(l) : Qnil; };
+  Value object = nth(0), start = nth(1), end = nth(2), coding = nth(3), noerror = nth(4);
+  auto check_coding = [&] {
+    if (nilp(funcall_lisp(Q<"coding-system-p">, {coding}))) {
+      if (!nilp(noerror)) coding = Q<"raw-text">;
+      else xsignal1(Q<"coding-system-error">, coding);
+    }
+  };
+  auto encode = [&](Value s) { return funcall_lisp(Q<"encode-coding-string">, {s, coding, Qt}); };
+  if (stringp(object)) {
+    if (nilp(coding))
+      coding = xstring(object)->multibyte() ? funcall_lisp(Q<"coding-system-priority-list">, {Qt}) : Q<"raw-text">;
+    check_coding();
+    if (xstring(object)->multibyte()) object = encode(object);
+    if (!nilp(start) || !nilp(end)) object = Fsubstring(object, start, end);
+    return bytes_of(object);
+  }
+  if (pvecp(object, PVec::Buffer)) {
+    BufferObj* b = native_of<BufferObj>(object);
+    int64_t a = nilp(start) ? b->begv : position_arg(start), e = nilp(end) ? b->zv : position_arg(end);
+    if (a > e) std::swap(a, e);
+    if (!(b->begv <= a && e <= b->zv)) args_out_of_range(start, end);
+    if (nilp(coding)) {
+      Value v = find_symbol_value(Q<"coding-system-for-write">);
+      if (v != Qunbound && !nilp(v)) coding = v;
+      else {
+        Value bfcs = funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-coding-system">, object});
+        bool local = !nilp(funcall_lisp(Q<"local-variable-p">, {Q<"buffer-file-coding-system">, object}));
+        coding = !nilp(bfcs) && local ? bfcs : Qnil;
+        if (nilp(coding) && !b->multibyte) coding = Q<"raw-text">;
+        if (nilp(coding)) coding = bfcs;
+        if (nilp(coding)) coding = Q<"raw-text">;
+      }
+      check_coding();
+    }
+    Value saved = current_buffer_value();
+    auto setb = [](Value b) { funcall_lisp(Q<"set-buffer">, {b}); };
+    setb(object);
+    Value s;
+    try {
+      s = funcall_lisp(Q<"buffer-substring-no-properties">, {make_fixnum(a), make_fixnum(e)});
+    } catch (...) { setb(saved); throw; }
+    setb(saved);
+    if (xstring(s)->multibyte()) s = encode(s);
+    return bytes_of(s);
+  }
+  if (object == Q<"iv-auto">) return object_bytes(object, start, end);
+  xsignal2(Qerror, make_string_auto("Invalid object argument"), nilp(object) ? make_string_auto("nil") : object);
+}
+
 static std::string digest(Value alg, std::string_view data) {
   std::string d;
   // nettle >= 4 dropped the length argument of *_digest; support both.
