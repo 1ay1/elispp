@@ -64,6 +64,28 @@ static ProcObj* proc(Value p) {
 }
 ProcObj* proc_of(Value p) { return proc(p); }
 
+// process.c get_process: NAME may be a process, a process or buffer name,
+// a buffer, or nil (the current buffer); a buffer must have a process.
+static ProcObj* get_process(Value name) {
+  Value obj = name;
+  if (stringp(name)) {
+    obj = funcall_lisp(Q<"get-process">, {name});
+    if (nilp(obj)) obj = funcall_lisp(Q<"get-buffer">, {name});
+    if (nilp(obj)) error("Process %s does not exist", std::string(xstring(name)->sv()).c_str());
+  } else if (nilp(name)) {
+    obj = current_buffer_value();
+  }
+  if (pvecp(obj, PVec::Buffer)) {
+    BufferObj* b = native_of<BufferObj>(obj);
+    if (!b->live) error("Attempt to get process for a dead buffer");
+    Value p = funcall_lisp(Q<"get-buffer-process">, {obj});
+    if (nilp(p)) error("Buffer %s has no process", std::string(xstring(b->name)->sv()).c_str());
+    return native_of<ProcObj>(p);
+  }
+  if (!pvecp(obj, PVec::Process)) wrong_type(Q<"processp">, obj);
+  return native_of<ProcObj>(obj);
+}
+
 std::string process_print_desc(Value p) { return "#<process " + std::string(xstring(native_of<ProcObj>(p)->name)->sv()) + ">"; }
 
 // ------------------------------------------------------------ helpers
@@ -1028,7 +1050,7 @@ EL_INIT_PRIO(init_process, 150) {
       if (nilp(r)) return Qnil;
       p = r;
     }
-    ProcObj* x = proc(p);
+    ProcObj* x = get_process(p);
     reap_children();
     return status_symbol(x);
   });
@@ -1047,7 +1069,7 @@ EL_INIT_PRIO(init_process, 150) {
     return live ? cons(status_symbol(x), Qnil) : Qnil;
   });
   DEFUN("process-type", (Value p) -> Value {
-    switch (proc(p)->kind) {
+    switch (get_process(p)->kind) {
       case ProcObj::Kind::Real: return Q<"real">;
       case ProcObj::Kind::Pipe: return Q<"pipe">;
       case ProcObj::Kind::Network: return Q<"network">;
@@ -1106,7 +1128,7 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("set-process-window-size", (Value p, Value h, Value w) -> Value { return Qnil; });
   DEFUN("process-running-child-p", (Opt<Value> p) -> Value { return Qnil; });
   DEFUN("process-send-string", (Value p, Str s) -> Value {
-    ProcObj* x = proc(p);
+    ProcObj* x = get_process(p);
     if (x->kind == ProcObj::Kind::Network) {
       // send_process: wait_while_connecting, wait_for_tls_negotiation.
       while (x->status == ProcObj::St::Connect) wait_events(0.02, nullptr, false);
@@ -1163,7 +1185,7 @@ EL_INIT_PRIO(init_process, 150) {
     return funcall_lisp(Q<"process-send-string">, {p, funcall_lisp(Q<"buffer-substring-no-properties">, {a, b})});
   });
   DEFUN("process-send-eof", (Opt<Value> p) -> Value {
-    ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    ProcObj* x = get_process(p.value_or(Qnil));
     // process.c: a pty gets the VEOF char (canonical mode turns it into EOF);
     // pipes and sockets are closed for writing.
     if (!x->tty_in.empty()) {
@@ -1249,9 +1271,10 @@ EL_INIT_PRIO(init_process, 150) {
     return x->self;
   });
   DEFUN("delete-process", (Opt<Value> p) -> Value {
-    Value pv = p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()});
-    if (nilp(pv)) return Qnil;
-    ProcObj* x = proc(pv);
+    // process.c: (delete-process 'message) is the interactive form.
+    Value arg = p.value_or(Qnil);
+    if (arg == Q<"message">) arg = Qnil;
+    ProcObj* x = get_process(arg);
     tls_deinit(x);   // process.c Fdelete_process: emacs_gnutls_deinit
     if (x->listen_watch >= 0) { unregister_fd(x->listen_watch); x->listen_watch = -1; }
     if (x->connect_watch >= 0) { unregister_fd(x->connect_watch); x->connect_watch = -1; }

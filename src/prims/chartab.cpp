@@ -96,10 +96,15 @@ void CharTableObj::trace(Tracer& t) {
 Value make_char_table(Value purpose, Value init) {
   auto* ct = new CharTableObj;
   int64_t extra = 0;
-  if (symbolp(purpose) && !nilp(purpose)) {
+  if (!symbolp(purpose)) wrong_type(Qsymbolp, purpose);
+  if (!nilp(purpose)) {
     Value n = get(purpose, Q<"char-table-extra-slots">);
-    if (fixnump(n)) extra = xfixnum(n);
-    if (extra > 10) args_out_of_range(n, Qnil);
+    if (!nilp(n)) {
+      if (!fixnump(n) || xfixnum(n) < 0) wrong_type(Q<"wholenump">, n);
+      extra = xfixnum(n);
+      // chartab.c: the extra slots must fit in a pseudovector.
+      if (extra > 4095 - 68) args_out_of_range(n, Qnil);
+    }
   }
   ct->purpose = purpose;
   ct->extras.assign(size_t(extra), init);

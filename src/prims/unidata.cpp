@@ -179,7 +179,6 @@ static Value case_or_buffer_table(Value t) { return t; }
 EL_INIT_PRIO(init_unidata, 25) {
   // Extra-slot counts the C core gives char-table purposes (character.c, disptab.h).
   put(Q<"translation-table">, Q<"char-table-extra-slots">, make_fixnum(2));
-  put(Q<"display-table">, Q<"char-table-extra-slots">, make_fixnum(6));
   put(Q<"keyboard-translate-table">, Q<"char-table-extra-slots">, make_fixnum(0));
   staticpro(&std_case);
   staticpro(&std_syntax);
