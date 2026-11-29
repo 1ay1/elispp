@@ -804,7 +804,8 @@ EL_INIT_PRIO(init_buffers, 30) {
       GcRoot keeps(saved);
       current_buffer_v = buf;
       Value ok = funcall_lisp(Q<"run-hook-with-args-until-failure">, {Q<"kill-buffer-query-functions">});
-      if (nilp(ok)) { if (native_of<BufferObj>(saved)->live) current_buffer_v = saved; return Qnil; }
+      if (native_of<BufferObj>(saved)->live) current_buffer_v = saved;
+      if (nilp(ok)) return Qnil;
     }
     {
       Value saved = current_buffer_v;

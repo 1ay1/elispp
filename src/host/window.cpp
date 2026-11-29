@@ -551,7 +551,8 @@ EL_INIT_PRIO(init_windows, 125) {
     if (nilp(buf) || !native_of<BufferObj>(buf)->live) error("Attempt to display deleted buffer");
     if (!nilp(x->dedicated) && !(x->contents == buf)) error("Window is dedicated to `%s'", std::string(xstring(native_of<BufferObj>(x->contents)->name)->sv()).c_str());
     set_window_buffer(x, buf, bool(keep));
-    if (window_or_selected(w) == selected_win) funcall_lisp(Q<"set-buffer">, {buf});
+    // window.c set_window_buffer sets the buffer current only temporarily
+    // (record_unwind_current_buffer), so the caller's buffer stays current.
     notify_host(x->frame);
     return Qnil;
   });
