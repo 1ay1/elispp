@@ -280,16 +280,19 @@ static bool commandp(Value function, bool for_call_interactively) {
   return false;
 }
 
-static Value run_hook(Value hook, Value* args, int64_t n, int mode) {
-  // mode 0: run all; 1: until success; 2: until failure.
+static Value run_hook(Value hook, Value* args, int64_t n, int mode, Value wrap = Qnil) {
+  // mode 0: run all; 1: until success; 2: until failure. With WRAP,
+  // each FN is run as (WRAP FN ARGS...) until one returns non-nil.
   Value val = find_symbol_value(hook);
   if (val == Qunbound || nilp(val)) return mode == 2 ? Qt : Qnil;
   auto call = [&](Value fn) -> Value {
     Value* base = vm_sp;
-    vm_reserve(size_t(n));
-    for (int64_t i = 0; i < n; ++i) base[i] = args[i];
-    vm_sp = base + n;
-    Value r = funcall(fn, base, n);
+    int64_t w = nilp(wrap) ? 0 : 1;
+    vm_reserve(size_t(n + w));
+    if (w) base[0] = fn;
+    for (int64_t i = 0; i < n; ++i) base[i + w] = args[i];
+    vm_sp = base + n + w;
+    Value r = funcall(w ? wrap : fn, base, n + w);
     vm_sp = base;
     return r;
   };
@@ -480,23 +483,8 @@ EL_INIT_PRIO(init_control, 20) {
   DEFUN("run-hook-with-args-until-success", (Value h, Rest r) -> Value { return run_hook(h, r.p, r.n, 1); });
   DEFUN("run-hook-with-args-until-failure", (Value h, Rest r) -> Value { return run_hook(h, r.p, r.n, 2); });
   DEFUN("run-hook-wrapped", (Value h, Value wrap, Rest r) -> Value {
-    Value val = find_symbol_value(h);
-    if (val == Qunbound || nilp(val)) return Qnil;
-    if (functionp(val)) val = list1(val);
-    GcRoot keep(val);
-    for (Value l = val; consp(l); l = XCDR(l)) {
-      Value fn = XCAR(l);
-      if (fn == Qt) continue;
-      Value* base = vm_sp;
-      vm_reserve(size_t(r.n + 1));
-      base[0] = fn;
-      for (int64_t i = 0; i < r.n; ++i) base[i + 1] = r[i];
-      vm_sp = base + r.n + 1;
-      Value res = funcall(wrap, base, r.n + 1);
-      vm_sp = base;
-      if (!nilp(res)) return res;
-    }
-    return Qnil;
+    GcRoot keep(wrap);
+    return run_hook(h, r.p, r.n, 1, wrap);
   });
   DEFUN("autoload", (Sym fn, Value file, Opt<Value> doc, Opt<Value> inter, Opt<Value> type) -> Value {
     Value cur = fn->function;
