@@ -271,8 +271,6 @@ static Value merge_attr(Value attr, Value v1, Value v2) {
 EL_INIT_PRIO(init_faces, 130) {
   defvar_lisp("face--new-frame-defaults", funcall_lisp(Q<"make-hash-table">, {Qktest, Qeq}));
   defvar_lisp("face-remapping-alist", Qnil);
-  defvar_lisp("face-font-family-alternatives", Qnil);
-  defvar_lisp("face-font-registry-alternatives", Qnil);
   defvar_lisp("face-font-rescale-alist", Qnil);
   defvar_lisp("face-ignored-fonts", Qnil);
   defvar_lisp("face-default-stipple", make_string_auto("gray3"));
@@ -282,7 +280,6 @@ EL_INIT_PRIO(init_faces, 130) {
   defvar_lisp("tty-defined-color-alist", Qnil);
   defvar_lisp("face-change-count-placeholder", Qnil);
   defvar_lisp("face-filters-always-match", Qnil);
-  defvar_lisp("face-x-resources", Qnil);
 
   DEFUN("internal-lisp-face-p", (Value face, Opt<Value> frame) -> Value {
     Value f = frame.value_or(Qnil);

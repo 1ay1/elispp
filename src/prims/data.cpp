@@ -145,6 +145,17 @@ static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
               return symbol_with_pos_sym(a) == symbol_with_pos_sym(b) &&
                      equal_rec(symbol_with_pos_pos(a), symbol_with_pos_pos(b), depth + 1, memo);
             }
+            // PVEC_FONT is >= PVEC_CLOSURE: compared elementwise.
+            extern const Value* font_equal_slots(Value, size_t*);
+            size_t na, nb;
+            const Value* pa = font_equal_slots(a, &na);
+            const Value* pb = font_equal_slots(b, &nb);
+            if (pa && pb) {
+              if (na != nb) return false;
+              for (size_t i = 0; i < na; ++i)
+                if (!equal_rec(pa[i], pb[i], depth + 1, memo)) return false;
+              return true;
+            }
             return false;
           }
           default: return false;

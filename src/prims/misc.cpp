@@ -11,24 +11,59 @@
 
 namespace el {
 
-static int64_t line_edge(int64_t n, bool end) {
-  BufferObj* b = current_buffer();
-  int64_t p = b->pt;
+// search.c find_newline (from point): find |CNT| newlines forward (CNT > 0)
+// or backward (CNT < 0). Returns the position just past the last newline
+// found (for backward scans, the start of the line after it), or the
+// accessible limit if fewer were found; *COUNTED is how many were found.
+static int64_t find_newline(BufferObj* b, int64_t from, int64_t cnt, int64_t* counted) {
   auto at = [&](int64_t q) { return b->text[size_t(q - 1)]; };
-  if (!end) {
-    // Like forward-line (N-1) then to line start, but without moving point.
-    int64_t k = n - 1;
-    while (k > 0 && p < b->zv) { while (p < b->zv && at(p) != U'\n') ++p; if (p < b->zv) ++p; --k; }
-    while (k < 0 && p > b->begv) { while (p > b->begv && at(p - 1) != U'\n') --p; if (p > b->begv) --p; ++k; }
-    while (p > b->begv && at(p - 1) != U'\n') --p;
-    return p;
+  *counted = 0;
+  int64_t p = from;
+  if (cnt > 0) {
+    for (; p < b->zv; ++p)
+      if (at(p) == U'\n' && ++*counted == cnt) return p + 1;
+    return b->zv;
   }
-  int64_t k = n - 1;
-  while (k > 0 && p < b->zv) { while (p < b->zv && at(p) != U'\n') ++p; if (p < b->zv) ++p; --k; }
-  while (k < 0 && p > b->begv) { while (p > b->begv && at(p - 1) != U'\n') --p; if (p > b->begv) --p; ++k; }
-  while (p < b->zv && at(p) != U'\n') ++p;
-  return p;
+  for (; p > b->begv; --p)
+    if (at(p - 1) == U'\n' && ++*counted == -cnt) return p;
+  return b->begv;
 }
+
+static int64_t clip_count(Value n, int64_t dflt, int64_t adjust) {
+  if (nilp(n)) return dflt;
+  if (fixnump(n)) return xfixnum(n) + adjust;
+  if (!integerp(n)) wrong_type(Qintegerp, n);
+  return nilp(funcall_lisp(Q<"natnump">, {n})) ? INT64_MIN / 4 : INT64_MAX / 4;
+}
+
+// editfns.c bol: COUNT = N - 1; scan_newline_from_point.
+static int64_t bol(Value n, int64_t* out_count) {
+  BufferObj* b = current_buffer();
+  int64_t count = clip_count(n, 0, -1), counted;
+  if (out_count) *out_count = count;
+  return count <= 0 ? find_newline(b, b->pt, count - 1, &counted) : find_newline(b, b->pt, count, &counted);
+}
+
+// editfns.c eol: find_before_next_newline (PT, 0, count - (count <= 0)).
+static int64_t eol(Value n) {
+  BufferObj* b = current_buffer();
+  int64_t count = clip_count(n, 1, 0);
+  int64_t cnt = count - (count <= 0), counted;
+  int64_t pos = find_newline(b, b->pt, cnt, &counted);
+  if (counted == (cnt < 0 ? -cnt : cnt)) pos--;
+  return pos;
+}
+
+static Value line_beginning_position(Value n) {
+  int64_t count, pos = bol(n, &count);
+  return funcall_lisp(Q<"constrain-to-field">, {make_fixnum(pos), make_fixnum(current_buffer()->pt),
+                                                count != 0 ? Qt : Qnil, Qt, Qnil});
+}
+static Value line_end_position(Value n) {
+  return funcall_lisp(Q<"constrain-to-field">,
+                      {make_fixnum(eol(n)), make_fixnum(current_buffer()->pt), Qnil, Qt, Qnil});
+}
+
 
 static Value time_to_lisp(int64_t sec, int64_t ns) {
   return list({make_fixnum(sec >> 16), make_fixnum(sec & 0xFFFF), make_fixnum(ns / 1000), make_fixnum((ns % 1000) * 1000)});
@@ -48,15 +83,21 @@ EL_INIT(init_misc) {
   defvar_lisp("current-time-list", Qt);
 
   DEFUN("beginning-of-line", (Opt<Value> n) -> Value {
-    current_buffer()->pt = line_edge(n ? as<Fixnum>(*n).get() : 1, false);
+    Value v = n.value_or(Qnil);
+    if (!nilp(v) && !fixnump(v)) wrong_type(Qfixnump, v);
+    current_buffer()->pt = xfixnum(line_beginning_position(v));
     return Qnil;
   });
   DEFUN("end-of-line", (Opt<Value> n) -> Value {
-    current_buffer()->pt = line_edge(n ? as<Fixnum>(*n).get() : 1, true);
+    Value v = n.value_or(Qnil);
+    if (!nilp(v) && !fixnump(v)) wrong_type(Qfixnump, v);
+    current_buffer()->pt = xfixnum(line_end_position(v));
     return Qnil;
   });
-  DEFUN("pos-bol", (Opt<Value> n) -> int64_t { return line_edge(n ? as<Fixnum>(*n).get() : 1, false); });
-  DEFUN("pos-eol", (Opt<Value> n) -> int64_t { return line_edge(n ? as<Fixnum>(*n).get() : 1, true); });
+  DEFUN("pos-bol", (Opt<Value> n) -> int64_t { return bol(n.value_or(Qnil), nullptr); });
+  DEFUN("pos-eol", (Opt<Value> n) -> int64_t { return eol(n.value_or(Qnil)); });
+  DEFUN("line-beginning-position", (Opt<Value> n) -> Value { return line_beginning_position(n.value_or(Qnil)); });
+  DEFUN("line-end-position", (Opt<Value> n) -> Value { return line_end_position(n.value_or(Qnil)); });
   DEFUN("line-number-at-pos", (Opt<Value> pos, Opt<Value> absolute) -> int64_t {
     BufferObj* b = current_buffer();
     int64_t p = pos && !nilp(*pos) ? position_arg(*pos) : b->pt;

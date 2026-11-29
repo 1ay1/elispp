@@ -97,6 +97,96 @@ static void flush_delayed() {
     }
 }
 
+// xdisp.c message_dolog: append S and a newline to the messages buffer,
+// collapsing a repeat of the previous line into " [N times]" and trimming
+// to `message-log-max' lines. Point/narrowing of that buffer are kept.
+static void message_dolog(Value s) {
+  Value mlm = find_symbol_value(Q<"message-log-max">);
+  if (nilp(mlm) || mlm == Qunbound) return;
+  auto call = [](Value f, std::initializer_list<Value> a) { return funcall_lisp(f, a); };
+  Value name = find_symbol_value(Q<"messages-buffer-name">);
+  if (!stringp(name)) {
+    name = make_string_auto("*Messages*");
+    set_internal(Q<"messages-buffer-name">, name);
+  }
+  GcRoot ks(s), kn(name);
+  Value old = current_buffer_value();
+  GcRoot ko(old);
+  Value old_deactivate = find_symbol_value(Q<"deactivate-mark">);
+  GcRoot kd(old_deactivate);
+  bool newbuffer = nilp(call(Q<"get-buffer">, {name}));
+  call(Q<"set-buffer">, {call(Q<"get-buffer-create">, {name, Qnil})});
+  size_t cnt = specpdl.size();
+  try {
+    if (newbuffer && !nilp(call(Q<"fboundp">, {Q<"messages-buffer-mode">}))) call(Q<"messages-buffer-mode">, {});
+    set_internal(Q<"buffer-undo-list">, Qt);
+    specbind(Q<"inhibit-read-only">, Qt);
+    specbind(Q<"inhibit-modification-hooks">, Qt);
+    int64_t pt = xfixnum(call(Q<"point">, {})), z = xfixnum(call(Q<"buffer-size">, {})) + 1;
+    int64_t begv = xfixnum(call(Q<"point-min">, {})), zv = xfixnum(call(Q<"point-max">, {}));
+    bool point_at_end = pt == z, zv_at_end = zv == z;
+    Value mpt = call(Q<"copy-marker">, {make_fixnum(pt)}), mbeg = call(Q<"copy-marker">, {make_fixnum(begv)}),
+          mzv = call(Q<"copy-marker">, {make_fixnum(zv)});
+    GcRoot k1(mpt), k2(mbeg), k3(mzv);
+    call(Q<"widen">, {});
+    call(Q<"goto-char">, {call(Q<"point-max">, {})});
+    call(Q<"insert">, {s, make_string_auto("\n")});
+    // message_log_check_duplicate on the last two lines.
+    int64_t this_bol_c = xfixnum(call(Q<"line-beginning-position">, {make_fixnum(0)}));
+    int64_t prev_bol_c = xfixnum(call(Q<"line-beginning-position">, {make_fixnum(-1)}));
+    Value text = call(Q<"buffer-substring-no-properties">, {make_fixnum(prev_bol_c), call(Q<"point-max">, {})});
+    GcRoot kt(text);
+    std::string_view t = xstring(text)->sv();
+    size_t this_bol = t.size() - 1;
+    while (this_bol > 0 && t[this_bol - 1] != '\n') --this_bol;
+    if (this_bol_c > 1 && this_bol > 0) {
+      size_t prev_bol = 0;
+      std::string_view p1 = t.substr(prev_bol, this_bol - prev_bol), p2 = t.substr(this_bol);
+      size_t len = p2.size() - 1;
+      int64_t dups = -1;
+      bool seen_dots = false;
+      for (size_t i = 0; i < len; ++i) {
+        if (i >= 3 && p1[i - 3] == '.' && p1[i - 2] == '.' && p1[i - 1] == '.') seen_dots = true;
+        if (i >= p1.size() || p1[i] != p2[i]) { dups = seen_dots; break; }
+      }
+      if (dups < 0) {
+        std::string_view rest = len < p1.size() ? p1.substr(len) : std::string_view{};
+        dups = 0;
+        if (rest == "\n") dups = 2;
+        else if (rest.starts_with(" [")) {
+          char* end;
+          std::string r(rest.substr(2));
+          long long n = strtoll(r.c_str(), &end, 10);
+          if (n > 0 && std::string_view(end).starts_with(" times]\n")) dups = n + 1;
+        }
+      }
+      if (dups) {
+        call(Q<"delete-region">, {make_fixnum(prev_bol_c), make_fixnum(this_bol_c)});
+        if (dups > 1) {
+          call(Q<"goto-char">, {make_fixnum(xfixnum(call(Q<"point-max">, {})) - 1)});
+          call(Q<"insert">, {make_string_auto(" [" + std::to_string(dups) + " times]")});
+        }
+      }
+    }
+    if (fixnump(mlm) && xfixnum(mlm) >= 0) {
+      call(Q<"goto-char">, {call(Q<"point-max">, {})});
+      call(Q<"forward-line">, {make_fixnum(-xfixnum(mlm))});
+      call(Q<"delete-region">, {make_fixnum(1), call(Q<"point">, {})});
+    }
+    int64_t nz = xfixnum(call(Q<"point-max">, {}));
+    call(Q<"narrow-to-region">, {mbeg, zv_at_end ? make_fixnum(nz) : mzv});
+    call(Q<"goto-char">, {point_at_end ? make_fixnum(nz) : mpt});
+    for (Value m : {mpt, mbeg, mzv}) call(Q<"set-marker">, {m, Qnil});
+  } catch (...) {
+    unbind_to(cnt);
+    call(Q<"set-buffer">, {old});
+    throw;
+  }
+  unbind_to(cnt);
+  call(Q<"set-buffer">, {old});
+  set_internal(Q<"deactivate-mark">, old_deactivate);
+}
+
 static Value message_impl(Rest r) {
   flush_delayed();
   if (r.n == 0 || nilp(r[0])) {
@@ -106,24 +196,7 @@ static Value message_impl(Rest r) {
   }
   Value s = Fformat(r.p, r.n, true);
   elispp::current_message = s;
-  Value mlm = find_symbol_value(Q<"message-log-max">);
-  if (!nilp(mlm) && mlm != Qunbound) {
-    GcRoot ks(s);
-    Value mb = funcall_lisp(Q<"get-buffer">, {make_string_auto("*Messages*")});
-    if (!nilp(mb)) {
-      Value old = current_buffer_value();
-      GcRoot ko(old);
-      funcall_lisp(Q<"set-buffer">, {mb});
-      size_t cnt = specpdl.size();
-      specbind(Q<"inhibit-read-only">, Qt);
-      try {
-        funcall_lisp(Q<"goto-char">, {funcall_lisp(Q<"point-max">, {})});
-        funcall_lisp(Q<"insert">, {s, make_string_auto("\n")});
-      } catch (...) { unbind_to(cnt); funcall_lisp(Q<"set-buffer">, {old}); throw; }
-      unbind_to(cnt);
-      funcall_lisp(Q<"set-buffer">, {old});
-    }
-  }
+  message_dolog(s);
   Value inhibit = find_symbol_value(Q<"inhibit-message">);
   if (nilp(inhibit) || inhibit == Qunbound) host().message(xstring(s)->sv());
   return s;
@@ -296,7 +369,36 @@ Value read_char(bool commandflag, double timeout) {
   return c;
 }
 
+// xdisp.c find_display_property: SPEC's value in display property DISP (a
+// vector or list of specs, or a single spec).
+static Value find_display_property(Value disp, Value spec) {
+  auto match = [&](Value e) { return consp(e) && consp(XCDR(e)) && XCAR(e) == spec; };
+  Value elem = Qnil;
+  if (nilp(disp)) return Qnil;
+  if (vectorp(disp)) {
+    Value n = funcall_lisp(Q<"length">, {disp});
+    for (int64_t i = 0; i < xfixnum(n) && nilp(elem); ++i) {
+      Value e = funcall_lisp(Q<"aref">, {disp, make_fixnum(i)});
+      if (match(e)) elem = e;
+    }
+  } else if (consp(disp) && consp(XCAR(disp))) {
+    for (; consp(disp) && nilp(elem); disp = XCDR(disp))
+      if (match(XCAR(disp))) elem = XCAR(disp);
+  } else if (match(disp)) {
+    elem = disp;
+  }
+  if (nilp(elem)) return Qnil;
+  return nilp(XCDR(XCDR(elem))) ? XCAR(XCDR(elem)) : XCDR(elem);
+}
+
 EL_INIT(init_host) {
+  defvar_lisp("messages-buffer-name", make_string_auto("*Messages*"));
+  DEFUN("get-display-property", (Value pos, Value spec, Opt<Value> object, Opt<Value> properties) -> Value {
+    Value props = properties.value_or(Qnil);
+    if (nilp(props)) props = funcall_lisp(Q<"get-text-property">, {pos, Q<"display">, object.value_or(Qnil)});
+    else if (!listp(props)) wrong_type(Qlistp, props);
+    return find_display_property(props, spec);
+  });
   staticpro(&elispp::current_message);
   staticpro(&recent_keys);
   recent_keys = make_vector(lossage_limit, Qnil);
