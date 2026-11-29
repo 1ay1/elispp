@@ -122,12 +122,6 @@ EL_INIT_PRIO(init_frames, 120) {
     return Qnil;
   });
   DEFUN("frame--face-hash-table", (Opt<Value> f) -> Value { return live_frame(f.value_or(Qnil))->faces; });
-  DEFUN("frame-terminal", (Opt<Value> f) -> Value { live_frame(f.value_or(Qnil)); return Q<"initial-terminal">; });
-  DEFUN("terminal-live-p", (Value t) -> Value { return nilp(t) || t == Q<"initial-terminal"> ? Qt : Qnil; });
-  DEFUN("terminal-list", () -> Value { return list1(Q<"initial-terminal">); });
-  DEFUN("terminal-parameter", (Value t, Value p) -> Value { return Qnil; });
-  DEFUN("set-terminal-parameter", (Value t, Value p, Value v) -> Value { return Qnil; });
-  DEFUN("terminal-parameters", (Opt<Value> t) -> Value { return Qnil; });
   DEFUN("frame-visible-p", (Value f) -> Value { live_frame(f); return Qt; });
   DEFUN("frame-focus", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("redirect-frame-focus", (Value f, Opt<Value> focus) -> Value { return Qnil; });
@@ -139,11 +133,6 @@ EL_INIT_PRIO(init_frames, 120) {
   DEFUN("frame-char-width", (Opt<Value> f) -> int64_t { return 1; });
   DEFUN("frame-char-height", (Opt<Value> f) -> int64_t { return 1; });
   DEFUN("frame-pixel-width-placeholder", () -> Value { return Qnil; });
-  DEFUN("frame-initial-p", (Opt<Value> f) -> bool {
-    // The batch / initial terminal frame, before the host creates real frames.
-    Value fr = frame_value_or_selected(f.value_or(Qnil));
-    return fr == batch_frame();
-  });
   DEFUN("frame-parent", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("frame-ancestor-p", (Value a, Value d) -> Value { return Qnil; });
   DEFUN("tty-type", (Opt<Value> t) -> Value { return Qnil; });

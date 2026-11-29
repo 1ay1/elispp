@@ -19,10 +19,12 @@ struct FrameObj final : NativeObj {
   Value root_window = Qnil;
   Value minibuffer_window = Qnil;
   Value kind = Qt;              // what `framep' returns: t (tty), x, pgtk, ...
+  Value terminal = Qnil;        // terminal object (nil: the initial terminal)
   bool live = true;
   void* host_data = nullptr;    // owned by the host
   void trace(Tracer& t) override {
     t.mark(name);
+    t.mark(terminal);
     t.mark(params);
     t.mark(faces);
     t.mark(selected_window);

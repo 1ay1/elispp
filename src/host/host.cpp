@@ -527,7 +527,6 @@ EL_INIT(init_host) {
     queue_special_event(cons(XCAR(event), cdr(event)));
     return Qnil;
   });
-  DEFUN("terminal-name", (Opt<Value> t) -> Value { return make_string_auto("initial_terminal"); });
   DEFUN("internal--before-save-selected-window", () -> Value {
     // (SELECTED-WINDOW . ((FRAME . FRAME-SELECTED-WINDOW)...)) like window.c.
     Value alist = Qnil;

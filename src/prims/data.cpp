@@ -431,6 +431,9 @@ Value type_of(Value v) {
         case PVec::Obarray: return intern("obarray");
         case PVec::Overlay: return intern("overlay");
         case PVec::Finalizer: return intern("finalizer");
+        case PVec::Process: return intern("process");
+        case PVec::Frame: return intern("frame");
+        case PVec::Window: return intern("window");
         case PVec::Lib: return native_of<LibObj>(v)->type_symbol();
         default: return intern("compiled-code");
       }
