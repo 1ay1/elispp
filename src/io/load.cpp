@@ -64,42 +64,12 @@ static std::string host_name() {
   return buf;
 }
 
+std::string expand_file_name_emacs(std::string nm, std::string dir, bool dir_given);   // io/filenames.cpp
+
+// expand-file-name without handlers; DIR "" means default-directory.
 std::string expand_file_name(std::string name, std::string dir) {
-  if (name.starts_with("~")) {
-    const char* home = std::getenv("HOME");
-    name = std::string(home ? home : "") + name.substr(1);
-  }
-  if (!name.starts_with("/")) {
-    if (dir.empty()) {
-      Value dd = find_symbol_value(Q<"default-directory">);
-      dir = stringp(dd) ? str(dd) : cwd();
-    }
-    if (dir.starts_with("~")) {
-      const char* home = std::getenv("HOME");
-      dir = std::string(home ? home : "") + dir.substr(1);
-    }
-    if (!dir.starts_with("/")) dir = cwd() + dir;
-    if (!dir.ends_with("/")) dir += "/";
-    name = dir + name;
-  }
-  // Normalize . and .. and //
-  std::vector<std::string> parts;
-  bool trailing = name.ends_with("/") && name.size() > 1;
-  size_t i = 0;
-  while (i < name.size()) {
-    size_t j = name.find('/', i);
-    if (j == std::string::npos) j = name.size();
-    std::string seg = name.substr(i, j - i);
-    if (seg.empty() || seg == ".") {}
-    else if (seg == "..") { if (!parts.empty()) parts.pop_back(); }
-    else parts.push_back(seg);
-    i = j + 1;
-  }
-  std::string out;
-  for (auto& p : parts) out += "/" + p;
-  if (out.empty()) out = "/";
-  if (trailing && out != "/") out += "/";
-  return out;
+  if (dir.empty()) return expand_file_name_emacs(std::move(name), "", false);
+  return expand_file_name_emacs(std::move(name), std::move(dir), true);
 }
 
 // Locate FILE along load-path trying SUFFIXES; returns "" if not found.
@@ -457,9 +427,6 @@ EL_INIT(init_load) {
     }
     return Qnil;
   });
-  DEFUN("expand-file-name", (Str name, Opt<Value> dir) -> Value {
-    return make_string_auto(expand_file_name(str(name), dir && stringp(*dir) ? str(*dir) : ""));
-  });
   DEFUN("file-name-directory", (Str f) -> Value {
     std::string s = str(f);
     size_t p = s.rfind('/');
@@ -477,12 +444,6 @@ EL_INIT(init_load) {
     if (!s.ends_with("/")) s += "/";
     return make_string_auto(s);
   });
-  DEFUN("directory-file-name", (Str f) -> Value {
-    std::string s = str(f);
-    while (s.size() > 1 && s.ends_with("/")) s.pop_back();
-    return make_string_auto(s);
-  });
-  DEFUN("file-name-absolute-p", (Str f) -> bool { auto s = sv(f); return s.starts_with("/") || s.starts_with("~"); });
   DEFUN("file-exists-p", (Str f) -> bool {
     struct stat st;
     return stat(expand_file_name(str(f), "").c_str(), &st) == 0;
@@ -498,7 +459,6 @@ EL_INIT(init_load) {
   });
   DEFUN("file-directory-p", (Str f) -> bool { return dir_exists(expand_file_name(str(f), "")); });
   DEFUN("file-regular-p", (Str f) -> bool { return file_exists(expand_file_name(str(f), "")); });
-  DEFUN("find-file-name-handler", (Value f, Value op) -> Value { return Qnil; });
   DEFUN("file-newer-than-file-p", (Str a, Str b) -> bool {
     struct stat sa, sb;
     if (stat(expand_file_name(str(a), "").c_str(), &sa) != 0) return false;

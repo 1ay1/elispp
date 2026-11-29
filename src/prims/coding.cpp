@@ -310,9 +310,11 @@ static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
     if (nonascii) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
   }
   Coding* bc = find_coding(base);
-  *used = bc && vectorp(bc->subsidiaries) && cs.eol == EOL_DETECT && eol_used >= 0 && eol_used <= 2
-              ? xvector(bc->subsidiaries)->items()[eol_used]
-              : (base == c->base ? c->name : base);
+  int8_t eol_idx = cs.eol == EOL_DETECT ? eol_used : cs.eol;
+  bool changed = !(base == c->base);
+  *used = bc && vectorp(bc->subsidiaries) && (cs.eol == EOL_DETECT || changed) && eol_idx >= 0 && eol_idx <= 2
+              ? xvector(bc->subsidiaries)->items()[eol_idx]
+              : (changed ? base : c->name);
   Value r = make_string(out, true);
   if (latin_props) {
     // Like Emacs: decoded non-ASCII runs carry (charset iso-8859-1).
@@ -327,6 +329,58 @@ static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
     }
     set_string_props(r, pl);
   }
+  return r;
+}
+
+// Can coding C encode character CH? (coding.c's safe-charsets check.)
+static bool coding_can_encode(Coding& c, int64_t ch) {
+  if (ch < 0x80) return true;
+  switch (c.type) {
+    case CodingType::Utf8:
+    case CodingType::Other: return true;
+    case CodingType::Utf16: return !char_byte8_p(ch);
+    case CodingType::RawText:
+    case CodingType::Undecided: return char_byte8_p(ch);
+    case CodingType::Charset:
+      if (char_byte8_p(ch)) return false;
+      for (Value l = c.charset_list; consp(l); l = XCDR(l))
+        if (Charset* cs = find_charset(XCAR(l)); cs && fixnump(encode_char(*cs, ch))) return true;
+      return false;
+  }
+  return true;
+}
+
+static bool ascii_compatible(Coding& c) {
+  if (c.type == CodingType::Utf16) return false;
+  if (c.type != CodingType::Charset) return true;
+  for (Value l = c.charset_list; consp(l); l = XCDR(l))
+    if (Charset* cs = find_charset(XCAR(l))) {
+      Value code = encode_char(*cs, 'a');
+      return fixnump(code) && xfixnum(code) == 'a' && cs->dimension == 1;
+    }
+  return false;
+}
+
+// code_convert_string's fast path: ASCII-only text through an
+// ASCII-compatible coding with no EOL conversion needed is unchanged.
+static bool ascii_identity(Value s, Coding& c, bool encodep) {
+  String* st = xstring(s);
+  if (c.bom || !ascii_compatible(c)) return false;
+  std::string_view b = st->sv();
+  if (st->multibyte() ? st->size != st->size_byte
+                      : std::any_of(b.begin(), b.end(), [](char ch) { return uint8_t(ch) > 127; }))
+    return false;
+  Value iec = find_symbol_value(Q<"inhibit-eol-conversion">);
+  return c.eol == EOL_UNIX || (!nilp(iec) && !(iec == Qunbound)) || b.find(encodep ? '\n' : '\r') == std::string_view::npos;
+}
+
+// Decoding for insert-file-contents: always detects EOL and records the
+// precise coding used (decode_coding_object, never the string fast path).
+Value decode_coding_for_file(Value s, Value coding) {
+  Coding& c = check_coding(coding);
+  Value used;
+  Value r = decode_bytes(bytes_of(s), c, &used);
+  set_internal(Q<"last-coding-system-used">, used);
   return r;
 }
 
@@ -561,6 +615,12 @@ EL_INIT_PRIO(init_coding, 40) {
   defvar_lisp("file-coding-system-alist", Qnil);
   defvar_lisp("process-coding-system-alist", Qnil);
   defvar_lisp("network-coding-system-alist", Qnil);
+  put(Q<"insert-file-contents">, Q<"target-idx">, make_fixnum(0));
+  put(Q<"write-region">, Q<"target-idx">, make_fixnum(2));
+  put(Q<"call-process">, Q<"target-idx">, make_fixnum(0));
+  put(Q<"call-process-region">, Q<"target-idx">, make_fixnum(2));
+  put(Q<"start-process">, Q<"target-idx">, make_fixnum(2));
+  put(Q<"open-network-stream">, Q<"target-idx">, make_fixnum(3));
   defvar_lisp("locale-coding-system", Q<"utf-8-unix">);
   defvar_lisp("eol-mnemonic-unix", make_string_auto(":"));
   defvar_lisp("eol-mnemonic-dos", make_string_auto("\\"));
@@ -656,7 +716,44 @@ EL_INIT_PRIO(init_coding, 40) {
   DEFUN("set-keyboard-coding-system-internal", (Value c, Opt<Value> term) -> Value { return Qnil; });
   DEFUN("terminal-coding-system", (Opt<Value> term) -> Value { return Q<"utf-8-unix">; });
   DEFUN("keyboard-coding-system", (Opt<Value> term) -> Value { return Q<"utf-8-unix">; });
-  DEFUN("find-operation-coding-system", (Value op, Rest args) -> Value { return Qnil; });
+  DEFUN("find-operation-coding-system", (Value operation, Rest rest) -> Value {
+    Value target_idx = symbolp(operation) ? get(operation, Q<"target-idx">) : Qnil;
+    if (!fixnump(target_idx) || xfixnum(target_idx) < 0) error("Invalid first argument");
+    if (rest.n <= xfixnum(target_idx))
+      error("Too few arguments for operation `%s'", std::string(symbol_name(operation)).c_str());
+    Value target = rest[xfixnum(target_idx)];
+    bool ifc = operation == Q<"insert-file-contents">;
+    bool net = operation == Q<"open-network-stream">;
+    if (!(stringp(target) || (ifc && consp(target) && stringp(XCAR(target)) && pvecp(XCDR(target), PVec::Buffer)) ||
+          (net && (fixnump(target) || target == Qt))))
+      error("Invalid argument %lld of operation `%s'", (long long)(xfixnum(target_idx) + 1),
+            std::string(symbol_name(operation)).c_str());
+    if (consp(target)) target = XCAR(target);
+    Value chain = find_symbol_value(ifc || operation == Q<"write-region"> ? Q<"file-coding-system-alist">
+                                    : net ? Q<"network-coding-system-alist">
+                                          : Q<"process-coding-system-alist">);
+    for (; consp(chain); chain = XCDR(chain)) {
+      Value elt = XCAR(chain);
+      if (!consp(elt)) continue;
+      bool match = (stringp(target) && stringp(XCAR(elt)) &&
+                    !nilp(funcall_lisp(Q<"string-match">, {XCAR(elt), target, Qnil, Qt}))) ||
+                   (fixnump(target) && target == XCAR(elt));
+      if (!match) continue;
+      Value val = XCDR(elt);
+      if (consp(val)) return val;
+      if (!symbolp(val)) return Qnil;
+      if (find_coding(val)) return cons(val, val);
+      if (!nilp(funcall_lisp(Q<"fboundp">, {val}))) {
+        Value all = Qnil;
+        for (int64_t i = rest.n; i-- > 0;) all = cons(rest[i], all);
+        val = funcall_lisp(val, {cons(operation, all)});
+        if (consp(val)) return val;
+        if (symbolp(val) && find_coding(val)) return cons(val, val);
+      }
+      return Qnil;
+    }
+    return Qnil;
+  });
   DEFUN("detect-coding-string", (Str s, Opt<Value> highest) -> Value {
     Value r = valid_utf8(bytes_of(s)) ? (string_to_chars(s).empty() || std::all_of(s->data, s->data + s->nbytes(), [](uint8_t b) { return b < 0x80; }) ? Q<"undecided"> : Q<"utf-8">) : Q<"raw-text">;
     return highest ? r : list1(r);
@@ -666,11 +763,68 @@ EL_INIT_PRIO(init_coding, 40) {
     return funcall_lisp(Q<"detect-coding-string">, {s, highest.value_or(Qnil)});
   });
   DEFUN("find-coding-systems-region-internal", (Value a, Value b, Opt<Value> exclude) -> Value { return Qt; });
-  DEFUN("check-coding-systems-region", (Value a, Value b, Value cs) -> Value { return Qnil; });
-  DEFUN("unencodable-char-position", (Value a, Value b, Value cs, Opt<Value> count, Opt<Value> str) -> Value { return Qnil; });
+  DEFUN("check-coding-systems-region", (Value a, Value b, Value cs) -> Value {
+    // Per coding system, the positions of characters it can't encode.
+    std::vector<int64_t> chars;
+    int64_t base;
+    if (stringp(a)) {
+      chars = string_to_chars(a);
+      base = 0;
+    } else {
+      Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+      chars = string_to_chars(s);
+      int64_t from = position_arg(a), to = position_arg(b);
+      base = std::min(from, to);
+    }
+    Value result = Qnil;
+    for (Value l = cs; consp(l); l = XCDR(l)) {
+      Coding& c = check_coding(XCAR(l));
+      Value positions = Qnil;
+      for (size_t i = chars.size(); i-- > 0;)
+        if (!coding_can_encode(c, chars[i])) positions = cons(make_fixnum(base + int64_t(i)), positions);
+      if (!nilp(positions)) result = cons(cons(XCAR(l), positions), result);
+    }
+    return nreverse_list(result);
+  });
+  DEFUN("unencodable-char-position", (Value a, Value b, Value cs, Opt<Value> count, Opt<Value> str) -> Value {
+    Coding& c = check_coding(cs);
+    std::vector<int64_t> chars;
+    int64_t base;
+    if (str && stringp(*str)) {
+      chars = string_to_chars(*str);
+      int64_t from = position_arg(a), to = position_arg(b);
+      if (to > int64_t(chars.size())) to = int64_t(chars.size());
+      chars = std::vector<int64_t>(chars.begin() + from, chars.begin() + std::max(from, to));
+      base = from;
+    } else {
+      int64_t from = position_arg(a), to = position_arg(b);
+      if (from > to) std::swap(from, to);
+      chars = string_to_chars(funcall_lisp(Q<"buffer-substring-no-properties">, {make_fixnum(from), make_fixnum(to)}));
+      base = from;
+    }
+    int64_t want = count && fixnump(*count) ? xfixnum(*count) : 0;
+    Value out = Qnil;
+    int64_t n = 0;
+    for (size_t i = 0; i < chars.size(); ++i)
+      if (!coding_can_encode(c, chars[i])) {
+        if (want == 0) return make_fixnum(base + int64_t(i));
+        out = cons(make_fixnum(base + int64_t(i)), out);
+        if (++n >= want) break;
+      }
+    return nreverse_list(out);
+  });
   DEFUN("decode-coding-string", (Value s, Value coding, Opt<Value> nocopy, Opt<Value> buffer) -> Value {
     check_string(s);
+    bool to_buffer = buffer && !nilp(*buffer);
+    if (nilp(coding) && !to_buffer) {
+      set_internal(Q<"last-coding-system-used">, Q<"no-conversion">);
+      return nocopy ? s : funcall_lisp(Q<"copy-sequence">, {s});
+    }
     Coding& c = check_coding(coding);
+    if (!to_buffer && ascii_identity(s, c, false)) {
+      set_internal(Q<"last-coding-system-used">, nilp(coding) ? Q<"no-conversion"> : coding);
+      return nocopy ? s : make_string(xstring(s)->sv(), true);
+    }
     Value used;
     Value r = decode_bytes(bytes_of(s), c, &used);
     set_internal(Q<"last-coding-system-used">, used);
@@ -688,7 +842,16 @@ EL_INIT_PRIO(init_coding, 40) {
   });
   DEFUN("encode-coding-string", (Value s, Value coding, Opt<Value> nocopy, Opt<Value> buffer) -> Value {
     check_string(s);
+    bool to_buffer = buffer && !nilp(*buffer);
+    if (nilp(coding) && !to_buffer) {
+      set_internal(Q<"last-coding-system-used">, Q<"no-conversion">);
+      return nocopy ? s : funcall_lisp(Q<"copy-sequence">, {s});
+    }
     Value r = s;
+    if (!nilp(coding) && !to_buffer && ascii_identity(s, check_coding(coding), true)) {
+      set_internal(Q<"last-coding-system-used">, coding);
+      return nocopy ? s : make_string(xstring(s)->sv(), false);
+    }
     if (!nilp(coding)) {
       Coding& c = check_coding(coding);
       Value used;

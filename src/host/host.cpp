@@ -308,6 +308,27 @@ EL_INIT(init_host) {
     }
     return Qnil;
   });
+  DEFUN("discard-input", () -> Value {
+    Value dkm = find_symbol_value(Q<"defining-kbd-macro">);
+    if (!nilp(dkm) && !(dkm == Qunbound) && !nilp(funcall_lisp(Q<"fboundp">, {Q<"end-kbd-macro">})))
+      funcall_lisp(Q<"end-kbd-macro">, {});
+    set_internal(Q<"unread-command-events">, Qnil);
+    while (host().read_event(0)) {}
+    return Qnil;
+  });
+  DEFUN("insert-special-event", (Value event) -> Value {
+    if (!consp(event)) wrong_type(Qconsp, event);
+    static const char* const kinds[] = {"delete-frame", "iconify-frame", "make-frame-visible", "save-session",
+                                        "dbus-event", "thread-event", "file-notify", "config-changed-event",
+                                        "focus-in", "focus-out", "move-frame", "sleep-event"};
+    bool ok = false;
+    for (const char* k : kinds) if (XCAR(event) == intern(k)) ok = true;
+    if (!ok) xsignal2(Qerror, make_string_auto("Invalid special event kind"), XCAR(event));
+    // keyboard.c stores only KIND and ARG: the event read back is (KIND . ARG).
+    extern void queue_special_event(Value ev);
+    queue_special_event(cons(XCAR(event), cdr(event)));
+    return Qnil;
+  });
   DEFUN("terminal-name", (Opt<Value> t) -> Value { return make_string_auto("initial_terminal"); });
   DEFUN("internal--before-save-selected-window", () -> Value {
     // (SELECTED-WINDOW . ((FRAME . FRAME-SELECTED-WINDOW)...)) like window.c.

@@ -148,9 +148,6 @@ EL_INIT(init_fns_extra) {
     }
     return Qnil;
   });
-  DEFUN("lock-buffer", (Opt<Value> f) -> Value { return Qnil; });
-  DEFUN("unlock-buffer", () -> Value { return Qnil; });
-  DEFUN("set-buffer-auto-saved", () -> Value { current_buffer()->autosave_modiff = current_buffer()->modiff; return Qnil; });
   // eval.c: the value outside all let-bindings of SYMBOL's local binding in BUFFER.
   DEFUN("set-buffer-local-toplevel-value", (Sym s, Value v, Opt<Value> buf) -> Value {
     extern SpecBinding* local_toplevel_binding(Value sym, Value buf);

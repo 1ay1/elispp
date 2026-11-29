@@ -20,4 +20,8 @@ Value buffer_value_of(BufferObj* b);
 Value marker_value_of(MarkerObj* m);
 void make_hook_buffer_local(Value sym);
 
+// io/filelock.cpp
+void lock_buffer_file_if_unmodified(BufferObj* b);
+void unlock_buffer_file(BufferObj* b, Value bv);
+
 }  // namespace el

@@ -387,8 +387,10 @@ Value save_state(int which) {
     b->markers.push_back(m);
     return cons(current_buffer_v, marker_object(m));
   }
-  // save-restriction: (BUFFER BEGV-MARKER . ZV-MARKER), or BUFFER if not narrowed
-  if (b->begv == 1 && b->zv == b->z()) return current_buffer_v;
+  // save-restriction: ((BUFFER BEGV-MARKER . ZV-MARKER) or BUFFER) . LABELS
+  extern Value labeled_restrictions_save();
+  Value labels = labeled_restrictions_save();
+  if (b->begv == 1 && b->zv == b->z()) return cons(current_buffer_v, labels);
   auto mk = [&](int64_t pos, bool ins) {
     auto* m = new MarkerObj;
     m->buf = b;
@@ -398,7 +400,8 @@ Value save_state(int which) {
     b->markers.push_back(m);
     return marker_object(m);
   };
-  return cons(current_buffer_v, cons(mk(b->begv, false), mk(b->zv, true)));
+  GcRoot keep(labels);
+  return cons(cons(current_buffer_v, cons(mk(b->begv, false), mk(b->zv, true))), labels);
 }
 
 void restore_state(int which, Value st) {
@@ -417,6 +420,9 @@ void restore_state(int which, Value st) {
     if (m->buf) { std::erase(m->buf->markers, m); m->buf = nullptr; }
     return;
   }
+  extern void labeled_restrictions_restore(Value);
+  labeled_restrictions_restore(XCDR(st));
+  st = XCAR(st);
   if (bufferp(st)) {
     BufferObj* b = native_of<BufferObj>(st);
     b->begv = 1;
@@ -752,8 +758,30 @@ EL_INIT_PRIO(init_buffers, 30) {
       current_buffer_v = buf;
       Value ok = funcall_lisp(Q<"run-hook-with-args-until-failure">, {Q<"kill-buffer-query-functions">});
       if (nilp(ok)) { if (native_of<BufferObj>(saved)->live) current_buffer_v = saved; return Qnil; }
-      funcall_lisp(Q<"run-hooks">, {Q<"kill-buffer-hook">});
-      if (native_of<BufferObj>(saved)->live) current_buffer_v = saved;
+    }
+    {
+      Value saved = current_buffer_v;
+      GcRoot keeps(saved);
+      current_buffer_v = buf;
+      auto restore = [&] { if (native_of<BufferObj>(saved)->live) current_buffer_v = saved; };
+      auto var = [](const char* n) { Value v = find_symbol_value(intern(n)); return v == Qunbound ? Qnil : v; };
+      bool modified = stringp(var("buffer-file-name")) && bo->modiff > bo->save_modiff;
+      // Interactive kills of a modified file buffer ask first.
+      if (modified && !nilp(funcall_lisp(Q<"called-interactively-p">, {Q<"interactive">}))) {
+        if (nilp(funcall_lisp(intern("kill-buffer--possibly-save"), {buf}))) { restore(); return Qnil; }
+        modified = bo->modiff > bo->save_modiff;
+      }
+      Value asfn = var("buffer-auto-save-file-name");
+      if (modified && !nilp(var("kill-buffer-delete-auto-save-files")) && !nilp(var("delete-auto-save-files")) &&
+          bo->save_modiff < bo->autosave_modiff && stringp(asfn) &&
+          !nilp(funcall_lisp(Q<"file-exists-p">, {asfn})) &&
+          nilp(funcall_lisp(Q<"string-equal">, {asfn, var("buffer-file-name")}))) {
+        Value tem = funcall_lisp(Q<"yes-or-no-p">, {make_string_auto("Delete auto-save file? ")});
+        if (!nilp(tem)) funcall_lisp(intern("delete-auto-save-file-if-necessary"), {});
+      }
+      if (!bo->live) { restore(); return Qt; }
+      if (!bo->inhibit_hooks) funcall_lisp(Q<"run-hooks">, {Q<"kill-buffer-hook">});
+      restore();
       if (!bo->live) return Qnil;
     }
     // Killing a base buffer kills its indirect buffers.
@@ -764,6 +792,11 @@ EL_INIT_PRIO(init_buffers, 30) {
     }
     if (!bo->live) return Qnil;
     if (buffer_current_in_thread(buf, true)) return Qnil;
+    {
+      // Unlock this buffer's file, if it is locked.
+      extern void unlock_buffer_file(BufferObj* b, Value bv);
+      unlock_buffer_file(bo, buf);
+    }
     threads_buffer_killed(buf);
     bo->live = false;
     bo->last_name = bo->name;
@@ -953,16 +986,6 @@ EL_INIT_PRIO(init_buffers, 30) {
     delete_range(b, 1, b->z());
     return Qnil;
   });
-  DEFUN("narrow-to-region", (Value a, Value b) -> Value {
-    BufferObj* bo = cur();
-    int64_t x = std::clamp<int64_t>(pos_arg(a), 1, bo->z()), y = std::clamp<int64_t>(pos_arg(b), 1, bo->z());
-    if (x > y) std::swap(x, y);
-    bo->begv = x;
-    bo->zv = y;
-    bo->pt = std::clamp(bo->pt, x, y);
-    return Qnil;
-  });
-  DEFUN("widen", () -> Value { cur()->begv = 1; cur()->zv = cur()->z(); return Qnil; });
   DEFUN("buffer-narrowed-p", () -> bool { return cur()->begv != 1 || cur()->zv != cur()->z(); });
   DEFUN("forward-char", (Opt<Value> n) -> Value {
     BufferObj* b = cur();

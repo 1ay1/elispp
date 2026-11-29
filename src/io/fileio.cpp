@@ -210,6 +210,68 @@ static std::string target_name(Value file, Value newname) {
   return n;
 }
 
+// coding.c coding_inherit_eol_type: if CODING has undecided EOL, use
+// PARENT's EOL type (or unix).
+static Value coding_inherit_eol_type(Value coding, Value parent) {
+  if (nilp(coding)) coding = Q<"raw-text">;
+  Value eol = funcall_lisp(Q<"coding-system-eol-type">, {coding});
+  if (!vectorp(eol)) return coding;
+  int64_t idx = 0;
+  if (!nilp(parent)) {
+    Value pe = funcall_lisp(Q<"coding-system-eol-type">, {parent});
+    if (fixnump(pe)) idx = xfixnum(pe);
+  }
+  return idx >= 0 && idx < int64_t(xvector(eol)->size) ? xvector(eol)->items()[idx] : coding;
+}
+
+static Value raw_text_coding_system(Value coding) {
+  if (nilp(coding)) return Q<"raw-text">;
+  if (funcall_lisp(Q<"coding-system-type">, {coding}) == Q<"raw-text">) return coding;
+  Value eol = funcall_lisp(Q<"coding-system-eol-type">, {coding});
+  if (vectorp(eol)) return Q<"raw-text">;
+  Value rt = funcall_lisp(Q<"coding-system-eol-type">, {Q<"raw-text">});
+  int64_t i = fixnump(eol) ? xfixnum(eol) : 0;
+  return vectorp(rt) && i >= 0 && i < 3 ? xvector(rt)->items()[i] : Q<"raw-text">;
+}
+
+// fileio.c choose_write_coding_system.
+static Value choose_write_coding_system(Value start, Value end, Value filename, Value append, Value visit,
+                                        Value lockname) {
+  auto var = [](Value s) { Value v = find_symbol_value(s); return v == Qunbound ? Qnil : v; };
+  Value sscf = var(Q<"select-safe-coding-system-function">);
+  bool have_sscf = !nilp(sscf) && !nilp(funcall_lisp(Q<"fboundp">, {sscf}));
+  Value val = var(Q<"coding-system-for-write">);
+  if (!nilp(val)) {
+    if (!nilp(var(Q<"coding-system-require-warning">)) && have_sscf)
+      val = funcall_lisp(sscf, {start, end, list2(Qt, val), Qnil, filename});
+    return coding_inherit_eol_type(val, Qnil);
+  }
+  bool using_default_coding = false, force_raw_text = false;
+  val = var(Q<"buffer-file-coding-system">);
+  if (nilp(val) || nilp(funcall_lisp(Q<"local-variable-p">, {Q<"buffer-file-coding-system">, Qnil}))) {
+    val = Qnil;
+    if (nilp(var(Q<"enable-multibyte-characters">))) force_raw_text = true;
+  }
+  if (nilp(val)) {
+    Value args[7] = {Q<"write-region">, start, end, filename, append, visit, lockname};
+    Value cs = funcall(Q<"find-operation-coding-system">, args, 7);
+    if (consp(cs) && !nilp(XCDR(cs))) val = XCDR(cs);
+  }
+  if (nilp(val)) {
+    val = var(Q<"buffer-file-coding-system">);
+    using_default_coding = true;
+  }
+  if (!nilp(val) && !force_raw_text && funcall_lisp(Q<"coding-system-type">, {val}) == Q<"raw-text">)
+    force_raw_text = true;
+  if (!force_raw_text && have_sscf) val = funcall_lisp(sscf, {start, end, val, Qnil, filename});
+  if (!using_default_coding) {
+    Value dflt = default_value(Q<"buffer-file-coding-system">);
+    if (!nilp(dflt) && !(dflt == Qunbound)) val = coding_inherit_eol_type(val, dflt);
+  }
+  if (force_raw_text) val = raw_text_coding_system(val);
+  return coding_inherit_eol_type(val, Qnil);
+}
+
 EL_INIT(init_fileio) {
   defvar_lisp("completion-ignored-extensions",
               list({make_string_auto(".o"), make_string_auto("~"), make_string_auto(".elc"), make_string_auto(".a")}));
@@ -235,19 +297,6 @@ EL_INIT(init_fileio) {
   });
   DEFUN("file-name-all-completions", (Str f, Str d) -> Value { return file_completions(f, d, true, Qnil); });
   DEFUN("file-name-completion", (Str f, Str d, Opt<Value> pred) -> Value { return file_completions(f, d, false, pred.value_or(Qnil)); });
-  DEFUN("file-name-concat", (Value dir, Rest comps) -> Value {
-    std::string out;
-    auto add = [&](Value c) {
-      if (nilp(c)) return;
-      std::string s = str(as<String>(c));
-      if (s.empty()) return;
-      if (!out.empty() && !out.ends_with("/")) out.push_back('/');
-      out += s;
-    };
-    add(dir);
-    for (Value c : comps) add(c);
-    return make_string_auto(out);
-  });
   DEFUN("directory-name-p", (Str f) -> bool { return sv(f).ends_with("/"); });
   DEFUN("unhandled-file-name-directory", (Str f) -> Value {
     return funcall_lisp(Q<"file-name-as-directory">, {make_string_auto(expand(f))});
@@ -350,9 +399,6 @@ EL_INIT(init_fileio) {
   DEFUN("set-file-selinux-context", (Str f, Value c) -> Value { return Qnil; });
   DEFUN("file-acl", (Str f) -> Value { return Qnil; });
   DEFUN("set-file-acl", (Str f, Value a) -> Value { return Qnil; });
-  DEFUN("file-locked-p", (Str f) -> Value { return Qnil; });
-  DEFUN("lock-file", (Str f) -> Value { return Qnil; });
-  DEFUN("unlock-file", (Str f) -> Value { return Qnil; });
   DEFUN("visited-file-modtime", () -> Value {
     BufferObj* b = current_buffer();
     return b->visited_modtime_sec == 0 ? make_fixnum(0)
@@ -383,8 +429,6 @@ EL_INIT(init_fileio) {
     if (stat(expand(f).c_str(), &st) != 0) return b->visited_modtime_sec == -1;
     return st.st_mtim.tv_sec == b->visited_modtime_sec && st.st_mtim.tv_nsec == b->visited_modtime_nsec;
   });
-  DEFUN("recent-auto-save-p", () -> bool { return false; });
-  DEFUN("do-auto-save", (Opt<Value> nomsg, Opt<Value> current_only) -> Value { return Qnil; });
   DEFUN("next-read-file-uses-dialog-p", () -> bool { return false; });
   DEFUN("invocation-directory", () -> Value { return find_symbol_value(Q<"invocation-directory">); });
   DEFUN("substitute-in-file-name", (Str f) -> Value {
@@ -422,7 +466,7 @@ EL_INIT(init_fileio) {
     std::string p = expand(f);
     struct stat st;
     bool exists = stat(p.c_str(), &st) == 0;
-    if (exists && S_ISDIR(st.st_mode)) xsignal2(Qfile_error, make_string_auto("Read error"), make_string_auto("Is a directory"));
+    if (exists && S_ISDIR(st.st_mode)) xsignal3(Qfile_error, make_string_auto("Read error"), make_string_auto("Is a directory"), make_string_auto(p));
     bool regular = exists && S_ISREG(st.st_mode);
     bool ranged = beg || end;
     if (exists && !regular) {
@@ -453,10 +497,46 @@ EL_INIT(init_fileio) {
       e = std::clamp<int64_t>(e, b, int64_t(text.size()));
       text = text.substr(size_t(b), size_t(e - b));
     }
-    // Decode with coding-system-for-read, else detect (utf-8 / raw bytes, EOL).
+    // Decode with coding-system-for-read; else ask set-auto-coding-function
+    // (coding: tags, auto-coding-alist...) about the head and tail of the
+    // file, then file-coding-system-alist; else detect.
     Value coding = find_symbol_value(Q<"coding-system-for-read">);
-    if (nilp(coding) || coding == Qunbound) coding = Q<"undecided">;
-    Value s = funcall_lisp(Q<"decode-coding-string">, {make_string(text, false), coding});
+    if (nilp(coding) || coding == Qunbound) {
+      coding = Qnil;
+      Value sacf = find_symbol_value(Q<"set-auto-coding-function">);
+      if (regular && !nilp(sacf) && !(sacf == Qunbound) && !text.empty()) {
+        std::string probe = text.size() <= 4096 ? text : text.substr(0, 1024) + text.substr(text.size() - 3072);
+        Value saved = current_buffer_value();
+        Value work = funcall_lisp(Q<"get-buffer-create">, {make_string_auto(" *code-converting-work*"), Qt});
+        funcall_lisp(Q<"set-buffer">, {work});
+        try {
+          size_t depth = specpdl.size();
+          specbind(Q<"inhibit-read-only">, Qt);
+          funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, Qt});
+          funcall_lisp(Q<"erase-buffer">, {});
+          funcall_lisp(Q<"set-buffer-multibyte">, {Qnil});
+          funcall_lisp(Q<"insert">, {make_string(probe, false)});
+          funcall_lisp(Q<"goto-char">, {make_fixnum(1)});
+          unbind_to(depth);
+          coding = funcall_lisp(sacf, {make_string_auto(p), make_fixnum(int64_t(probe.size()))});
+        } catch (...) {
+          funcall_lisp(Q<"set-buffer">, {saved});
+          throw;
+        }
+        funcall_lisp(Q<"set-buffer">, {saved});
+      }
+      if (nilp(coding)) {
+        Value ops[6] = {Q<"insert-file-contents">, make_string_auto(p), visit.value_or(Qnil), beg.value_or(Qnil),
+                        end.value_or(Qnil), replace.value_or(Qnil)};
+        coding = funcall(Q<"find-operation-coding-system">, ops, 6);
+        if (consp(coding)) coding = XCAR(coding);
+      }
+      if (nilp(coding)) coding = Q<"undecided">;
+    }
+    if (nilp(find_symbol_value(Q<"enable-multibyte-characters">)))
+      coding = funcall_lisp(Q<"coding-system-change-text-conversion">, {coding, Q<"raw-text">});
+    extern Value decode_coding_for_file(Value s, Value coding);
+    Value s = decode_coding_for_file(make_string(text, false), coding);
     GcRoot keep(s);
     Value used = find_symbol_value(Q<"last-coding-system-used">);
     if (replace) funcall_lisp(Q<"erase-buffer">, {});
@@ -496,10 +576,16 @@ EL_INIT(init_fileio) {
         if (nilp(q)) xsignal2(Q<"file-already-exists">, make_string_auto("File already exists"), file);
       }
     }
-    Value coding = find_symbol_value(Q<"coding-system-for-write">);
-    if (nilp(coding) || coding == Qunbound) coding = find_symbol_value(Q<"buffer-file-coding-system">);
-    if (nilp(coding) || coding == Qunbound) coding = Q<"utf-8-unix">;
+    Value cstart = start, cend = end;
+    if (nilp(cstart)) {
+      cstart = make_fixnum(current_buffer()->begv);
+      cend = make_fixnum(current_buffer()->zv);
+    }
+    Value coding = choose_write_coding_system(cstart, cend, file, append.value_or(Qnil), visit.value_or(Qnil),
+                                              lockname.value_or(Qnil));
+    GcRoot keepc(coding);
     Value enc = funcall_lisp(Q<"encode-coding-string">, {s, coding});
+    set_internal(Q<"last-coding-system-used">, coding);
     std::string out(xstring(enc)->sv());
     int64_t seek = append && fixnump(*append) ? xfixnum(*append) : -1;
     FILE* fp = fopen(p.c_str(), seek >= 0 ? "r+b" : append && !nilp(*append) ? "ab" : "wb");
