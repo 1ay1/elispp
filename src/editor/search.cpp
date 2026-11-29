@@ -93,6 +93,7 @@ static Value buffer_search(Value re, Value bound, Value noerror, Value count, bo
   auto rx = Regex::compile(pattern, case_fold());
   std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
   Subject s{view, b->pt - b->begv, true};
+  subject_lookup_props(s, b, b->begv);
   int64_t origin = b->begv;
   std::vector<int64_t> g;
   int64_t pt = b->pt;
@@ -301,11 +302,13 @@ static SkipSet parse_skip(Value spec) {
 static int64_t skip_chars(Value spec, Value lim, bool forward, bool syntax) {
   BufferObj* b = current_buffer();
   int64_t limit = nilp(lim) ? (forward ? b->zv : b->begv) : std::clamp(position_arg(lim), b->begv, b->zv);
-  auto ok = [&](int64_t c) {
+  Subject lp{};
+  if (syntax) subject_lookup_props(lp, b, 1);
+  auto ok = [&](int64_t c, int64_t pos) {
     if (!syntax) return false;
     std::vector<int64_t> s = string_to_chars(spec);
     bool neg = !s.empty() && s[0] == '^';
-    int cls = syntax_class_of(c);
+    int cls = lp.prop_buf ? syntax_class_at(b, pos, c, &lp.done) : syntax_class_of(c);
     bool in = false;
     for (size_t i = neg ? 1 : 0; i < s.size(); ++i) {
       const char* p = std::strchr(kClassChars, int(s[i] == '-' ? ' ' : s[i]));
@@ -317,9 +320,9 @@ static int64_t skip_chars(Value spec, Value lim, bool forward, bool syntax) {
   if (!syntax) set = parse_skip(spec);
   int64_t start = b->pt, p = b->pt;
   if (forward) {
-    while (p < limit && (syntax ? ok(int64_t(b->text[size_t(p - 1)])) : set.test(int64_t(b->text[size_t(p - 1)])))) ++p;
+    while (p < limit && (syntax ? ok(int64_t(b->text[size_t(p - 1)]), p) : set.test(int64_t(b->text[size_t(p - 1)])))) ++p;
   } else {
-    while (p > limit && (syntax ? ok(int64_t(b->text[size_t(p - 2)])) : set.test(int64_t(b->text[size_t(p - 2)])))) --p;
+    while (p > limit && (syntax ? ok(int64_t(b->text[size_t(p - 2)]), p - 1) : set.test(int64_t(b->text[size_t(p - 2)])))) --p;
   }
   b->pt = p;
   return p - start;
@@ -346,6 +349,7 @@ EL_INIT(init_search) {
     auto rx = Regex::compile(re, case_fold());
     std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
     Subject s{view, b->pt - b->begv, true};
+    subject_lookup_props(s, b, b->begv);
     std::vector<int64_t> g;
     if (!rx->match_at(s, b->pt - b->begv, b->zv - b->begv, g)) return Qnil;
     if (!inhibit) set_match(g, b->begv, current_buffer_value());

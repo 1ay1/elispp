@@ -432,12 +432,17 @@ std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
 }
 
 // ------------------------------------------------------------ matcher
+static inline int syn_at(const Subject& s, int64_t i) {
+  int64_t c = s.text[size_t(i)];
+  if (s.prop_buf) [[unlikely]] return syntax_class_at(s.prop_buf, s.origin + i, c, &s.done);
+  return syntax_class_of(c);
+}
 static bool word_at(const Subject& s, int64_t i) {
-  return i >= 0 && i < int64_t(s.text.size()) && syntax_class_of(s.text[size_t(i)]) == 2;
+  return i >= 0 && i < int64_t(s.text.size()) && syn_at(s, i) == 2;
 }
 static bool symc_at(const Subject& s, int64_t i) {
   if (i < 0 || i >= int64_t(s.text.size())) return false;
-  int k = syntax_class_of(s.text[size_t(i)]);
+  int k = syn_at(s, i);
   return k == 2 || k == 3;
 }
 
@@ -535,10 +540,10 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
           if (symc_at(s, pos - 1) && !symc_at(s, pos)) ++pc; else ok = false;
           break;
         case SYNTAX:
-          if (pos < limit && syntax_class_of(text[size_t(pos)]) == in.a) { ++pos; ++pc; } else ok = false;
+          if (pos < limit && syn_at(s, pos) == in.a) { ++pos; ++pc; } else ok = false;
           break;
         case NSYNTAX:
-          if (pos < limit && syntax_class_of(text[size_t(pos)]) != in.a) { ++pos; ++pc; } else ok = false;
+          if (pos < limit && syn_at(s, pos) != in.a) { ++pos; ++pc; } else ok = false;
           break;
         case CATEGORY:
         case NCATEGORY: {

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <vector>
 #include "editor/buffer.hpp"
+#include "editor/regex.hpp"
 #include "editor/textprop.hpp"
 #include "prims/defun.hpp"
 
@@ -1066,6 +1067,32 @@ static void internalize_parse_state(Value external, lisp_parse_state* state) {
 }
 
 }  // namespace
+
+// regex-emacs.c / skip_syntaxes with gl_state: a `syntax-table' property
+// (a cons or a syntax table) overrides the char's class, and positions not
+// yet propertized are first handed to internal--syntax-propertize.
+int syntax_class_of(int64_t c);
+int syntax_class_at(BufferObj* b, int64_t pos, int64_t c, int64_t* done) {
+  if (pos >= *done) [[unlikely]] {
+    Ctx ctx(b);
+    ctx.propertize(pos);
+    *done = ctx.done;
+  }
+  if (!b->props.empty()) {
+    Value p = textget(b->props.plist_at(pos - 1), Q<"syntax-table">);
+    if (pvecp(p, PVec::CharTable)) p = funcall_lisp(Q<"aref">, {p, make_fixnum(c)});
+    if (consp(p) && fixnump(XCAR(p))) return int(xfixnum(XCAR(p)) & 0xFFFF);
+  }
+  return syntax_class_of(c);
+}
+void subject_lookup_props(Subject& s, BufferObj* b, int64_t origin) {
+  Value v = find_symbol_value(Q<"parse-sexp-lookup-properties">);
+  if (nilp(v) || v == Qunbound) return;
+  s.prop_buf = b;
+  s.origin = origin;
+  Value d = find_symbol_value(Q<"syntax-propertize--done">);
+  s.done = fixnump(d) ? xfixnum(d) : INT64_MAX;
+}
 
 EL_INIT(init_syntax) {
   defvar_lisp("parse-sexp-ignore-comments", Qnil);
