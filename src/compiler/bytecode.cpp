@@ -92,6 +92,16 @@ static Subr* subr_list = nullptr;
 static Subr* subr_concat = nullptr;
 static Subr* subr_insert = nullptr;
 
+// bytecode.c record_in_backtrace: an inlined byte op that is about to signal
+// shows up in the backtrace as a call of its function. Off the hot path: the
+// fast checks fail first, then the primitive runs under a frame (and signals,
+// or handles the rare non-error case such as aref on a string).
+[[gnu::cold, gnu::noinline]] static Value op_slow(Value sym, Value* args, int64_t n) {
+  Subr* s = xsubr(xsymbol(sym)->function);
+  SubrFrame bt(sym, args, n);
+  return s->fn(args, n);
+}
+
 static void init_prim_table() {
   for (auto& x : prim_index_of_op) x = -1;
   for (size_t i = 0; i < N_PRIMS; ++i) {
@@ -438,7 +448,12 @@ op_pushcatch: {
   handlers.push_back({is_catch ? Handler::Catch : Handler::CondCase, tag, Qnil});
   NEXT;
 }
-op_nth: { Value l = POP; TOP = nth_value(TOP, l); NEXT; }
+op_nth: {
+  Value l = POP;
+  if (fixnump(TOP) && consp(l)) TOP = nth_value(TOP, l);
+  else TOP = op_slow(Q<"nth">, sp, 2);
+  NEXT;
+}
 op_symbolp: { TOP = boolv(lisp_symbolp(TOP)); NEXT; }
 op_consp: { TOP = boolv(consp(TOP)); NEXT; }
 op_stringp: { TOP = boolv(stringp(TOP)); NEXT; }
@@ -446,15 +461,30 @@ op_listp: { TOP = boolv(listp(TOP)); NEXT; }
 op_eq: { Value b = POP; TOP = inl::eq(TOP, b); NEXT; }
 op_memq: { Value l = POP; TOP = memq_value(TOP, l); NEXT; }
 op_not: { TOP = boolv(nilp(TOP)); NEXT; }
-op_car: { TOP = inl::car(TOP); NEXT; }
-op_cdr: { TOP = inl::cdr(TOP); NEXT; }
+op_car: { TOP = consp(TOP) ? XCAR(TOP) : nilp(TOP) ? Qnil : op_slow(Q<"car">, sp, 1); NEXT; }
+op_cdr: { TOP = consp(TOP) ? XCDR(TOP) : nilp(TOP) ? Qnil : op_slow(Q<"cdr">, sp, 1); NEXT; }
 op_cons: { Value d = POP; TOP = cons(TOP, d); NEXT; }
 op_list1: { TOP = cons(TOP, Qnil); NEXT; }
 op_list2: { Value b = POP; TOP = list2(TOP, b); NEXT; }
 op_list3: { sp -= 2; TOP = list3(sp[0], sp[1], sp[2]); NEXT; }
 op_list4: { sp -= 3; TOP = cons(sp[0], list3(sp[1], sp[2], sp[3])); NEXT; }
-op_aref: { Value i = POP; TOP = inl::aref(TOP, i); NEXT; }
-op_aset: { sp -= 2; TOP = inl::aset(sp[0], sp[1], sp[2]); NEXT; }
+op_aref: {
+  Value i = POP;
+  if (vectorp(TOP) && fixnump(i) && xfixnum(i) >= 0 && uint64_t(xfixnum(i)) < xvector(TOP)->size) [[likely]]
+    TOP = xvector(TOP)->items()[xfixnum(i)];
+  else
+    TOP = op_slow(Q<"aref">, sp, 2);
+  NEXT;
+}
+op_aset: {
+  sp -= 2;
+  if (vectorp(sp[0]) && fixnump(sp[1]) && xfixnum(sp[1]) >= 0 && uint64_t(xfixnum(sp[1])) < xvector(sp[0])->size)
+      [[likely]]
+    TOP = xvector(sp[0])->items()[xfixnum(sp[1])] = sp[2];
+  else
+    TOP = op_slow(Q<"aset">, sp, 3);
+  NEXT;
+}
 op_sub1: { TOP = fast_sub1(check_number(TOP)); NEXT; }
 op_add1: { TOP = fast_add1(check_number(TOP)); NEXT; }
 op_eqlsign: { Value b = POP; TOP = boolv(fast_numeq(TOP, b)); NEXT; }
@@ -566,8 +596,8 @@ op_discard: { --sp; NEXT; }
 op_dup: { Value v = TOP; PUSH(v); NEXT; }
 op_equal: { Value b = POP; TOP = boolv(TOP == b || equal(TOP, b)); NEXT; }
 op_assq: { Value l = POP; TOP = assq_value(TOP, l); NEXT; }
-op_setcar: { Value v = POP; TOP = inl::setcar(TOP, v); NEXT; }
-op_setcdr: { Value v = POP; TOP = inl::setcdr(TOP, v); NEXT; }
+op_setcar: { Value v = POP; TOP = consp(TOP) ? (xcons(TOP)->car = v) : op_slow(Q<"setcar">, sp, 2); NEXT; }
+op_setcdr: { Value v = POP; TOP = consp(TOP) ? (xcons(TOP)->cdr = v) : op_slow(Q<"setcdr">, sp, 2); NEXT; }
 op_car_safe: { TOP = consp(TOP) ? XCAR(TOP) : Qnil; NEXT; }
 op_cdr_safe: { TOP = consp(TOP) ? XCDR(TOP) : Qnil; NEXT; }
 op_numberp: { TOP = boolv(numberp(TOP)); NEXT; }

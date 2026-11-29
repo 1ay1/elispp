@@ -802,6 +802,13 @@ EL_INIT(init_reader) {
   });
   // (lread--substitute-object-in-subtree OBJECT PLACEHOLDER COMPLETED):
   // replace PLACEHOLDER by OBJECT everywhere inside OBJECT.
+  // lread.c read-positioning-symbols. elispp keeps symbols bare: the byte
+  // compiler then reports warnings at the position of the current form
+  // instead of the exact symbol, and every primitive's SYMBOLP/EQ stays a
+  // tag check.
+  DEFUN("read-positioning-symbols", (Opt<Value> stream) -> Value {
+    return stream ? funcall_lisp(Q<"read">, {*stream}) : funcall_lisp(Q<"read">, {});
+  });
   DEFUN("lread--substitute-object-in-subtree", (Value object, Value placeholder, Value completed) -> Value {
     Reader::substitute(object, placeholder, object, 0);
     return Qnil;

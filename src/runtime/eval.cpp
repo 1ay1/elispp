@@ -231,8 +231,19 @@ void vm_stack_overflow() { xsignal1(Qexcessive_lisp_nesting, make_fixnum(lisp_ev
 void c_stack_overflow() { xsignal1(Qexcessive_lisp_nesting, make_fixnum(lisp_eval_depth)); }
 
 // ---------------------------------------------------------------- plists
+// fns.c Fget: the byte compiler's `overriding-plist-environment' (an alist
+// of (SYMBOL . PLIST)) shadows real plists while a file is being compiled.
+static Value Voverriding_plist_environment = Qnil;
 Value get(Value sym, Value prop) {
   if (!symbolp(sym)) wrong_type(Qsymbolp, sym);
+  if (!nilp(Voverriding_plist_environment)) [[unlikely]] {
+    for (Value l = Voverriding_plist_environment; consp(l); l = XCDR(l))
+      if (consp(XCAR(l)) && XCAR(XCAR(l)) == sym) {
+        for (Value p = XCDR(XCAR(l)); consp(p) && consp(XCDR(p)); p = XCDR(XCDR(p)))
+          if (XCAR(p) == prop) return XCAR(XCDR(p));
+        break;
+      }
+  }
   for (Value l = xsymbol(sym)->plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
     if (XCAR(l) == prop) return XCAR(XCDR(l));
   return Qnil;
@@ -565,6 +576,7 @@ static void defvar_fwd(const char* name, void* p, FwdKind k) {
   s->fwdkind = k;
 }
 void defvar_forward(const char* name, Value* storage) { staticpro(storage); defvar_fwd(name, storage, FwdKind::Obj); }
+EL_INIT(init_plist_env) { defvar_forward("overriding-plist-environment", &Voverriding_plist_environment); }
 void defvar_int(const char* name, int64_t* storage) { defvar_fwd(name, storage, FwdKind::Int); }
 void defvar_bool(const char* name, bool* storage) { defvar_fwd(name, storage, FwdKind::Bool); }
 
