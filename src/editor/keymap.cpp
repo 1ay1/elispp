@@ -1385,9 +1385,7 @@ EL_INIT(init_keymap) {
       m = cons(cons(intern(k), intern(f)), m);
     defvar_lisp("special-event-map", cons(Q<"keymap">, m));
   }
-  for (const char* v : {"minibuffer-local-ns-map", "minibuffer-local-completion-map",
-                        "minibuffer-local-must-match-map", "function-key-map", "local-function-key-map",
-                        "input-decode-map", "key-translation-map"})
+  for (const char* v : {"function-key-map", "local-function-key-map", "input-decode-map", "key-translation-map"})
     defvar_lisp(v, list1(Q<"keymap">));
 
   DEFUN("make-sparse-keymap", (Opt<Value> prompt) -> Value {

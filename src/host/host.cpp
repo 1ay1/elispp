@@ -262,16 +262,18 @@ Value read_char(bool commandflag, double timeout) {
     extern bool special_events_possible();
     extern bool handle_special_events();
     extern bool wait_events_for_sleep(double);
+    extern bool any_process_io();
     using clock = std::chrono::steady_clock;
     auto end = clock::now() + std::chrono::duration<double>(timeout < 0 ? 1e9 : timeout);
     std::optional<Value> ev;
     // While waiting, timers and process filters run (and may push
     // unread-command-events); special events go through special-event-map.
-    while (special_events_possible() || timers_pending()) {
+    while (special_events_possible() || timers_pending() || any_process_io() || elispp::host_input_eof()) {
       handle_special_events();
       if (consp(find_symbol_value(Q<"unread-command-events">))) return read_char(commandflag, timeout);
       if ((ev = host().read_event(0))) break;
-      if (timeout < 0 && elispp::host_input_eof())
+      if (timeout < 0 && elispp::host_input_eof() && !special_events_possible() && !timers_pending() &&
+          !any_process_io())
         xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));
       double rem = std::chrono::duration<double>(end - clock::now()).count();
       if (rem <= 0) return Qnil;

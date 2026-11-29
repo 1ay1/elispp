@@ -391,7 +391,7 @@ static void safe_run_hooks(Value hook) {
         Value fn = XCAR(l);
         if (fn == Qt) {
           Value g = default_value(hook);
-          if (g == Qunbound) continue;
+          if (g == Qunbound || nilp(g)) continue;
           if (!consp(g) || XCAR(g) == Q<"lambda">) g = list1(g);
           for (Value gl = g; consp(gl); gl = XCDR(gl))
             if (!(XCAR(gl) == Qt)) try { call(XCAR(gl), {}); } catch (LispSignal& e) {
@@ -493,6 +493,52 @@ static void command_loop_2_macro() {
     } catch (LispSignal& e) {
       Value conds = get(e.sym, Qerror_conditions);
       if (nilp(memq_value(Q<"minibuffer-quit">, conds))) throw;
+    }
+  }
+}
+
+// keyboard.c cmd_error: report the error (command-error-function) and go
+// back to reading commands. An error ends any executing keyboard macro.
+static void cmd_error(Value data) {
+  Value conds = get(car(data), Qerror_conditions);
+  std::string macroerror;
+  if (!nilp(var(Q<"executing-kbd-macro">))) {
+    macroerror = executing_kbd_macro_iterations == 1
+                     ? "After 1 kbd macro iteration: "
+                     : "After " + std::to_string(executing_kbd_macro_iterations) + " kbd macro iterations: ";
+  }
+  if (nilp(memq_value(Q<"minibuffer-quit">, conds))) set_internal(Q<"executing-kbd-macro">, Qnil);
+  else if (!nilp(var(Q<"defining-kbd-macro">))) finalize_kbd_macro_chars();
+  size_t depth = specpdl_depth();
+  specbind(Q<"standard-output">, Qt);
+  specbind(Q<"standard-input">, Qt);
+  Value cef = var(Q<"command-error-function">);
+  try {
+    if (!nilp(cef)) call(cef, {data, make_string_auto(macroerror), Qnil});
+  } catch (...) {
+    unbind_to(depth);
+    throw;
+  }
+  unbind_to(depth);
+  set_internal(Q<"prefix-arg">, Qnil);
+  set_internal(Q<"last-prefix-arg">, Qnil);
+}
+
+// The command loop of a recursive edit: runs until a throw to `exit'.
+void command_loop_level_run() {
+  for (;;) {
+    try {
+      command_loop_1();
+      // command_loop_1 returns at the end of a keyboard macro or EOF.
+      return;
+    } catch (LispSignal& e) {
+      Value conds = get(e.sym, Qerror_conditions);
+      if (nilp(memq_value(Qerror, conds)) && nilp(memq_value(Qquit, conds))) throw;
+      Value err = e.err();
+      GcRoot ke(err);
+      // EOF on batch stdin can never recover: leave the loop.
+      if (e.sym == Q<"end-of-file">) throw;
+      cmd_error(err);
     }
   }
 }

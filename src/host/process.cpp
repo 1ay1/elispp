@@ -788,6 +788,11 @@ double Runtime::next_timer_delay() {
 namespace el {
 
 bool wait_events_for_sleep(double seconds) { return wait_events(seconds, nullptr, false); }
+bool any_process_io() {
+  for (Value v : processes)
+    if (native_of<ProcObj>(v)->out_fd >= 0) return true;
+  return false;
+}
 
 EL_INIT_PRIO(init_process, 150) {
   signal(SIGPIPE, SIG_IGN);

@@ -208,29 +208,6 @@ bool valid_descriptor(Value wd) {
 
 EL_INIT(init_inotify) {
   staticpro(&special_queue);
-  // Batch recursive-edit: pump events (timers, processes, special events)
-  // until something throws to `exit' or nothing can happen any more.
-  DEFUN("recursive-edit", () -> Value {
-    extern bool wait_events_for_sleep(double);
-    Value tag = Q<"exit">;
-    HandlerState st;
-    handlers.push_back({Handler::Catch, tag, Qnil});
-    Value v = Qnil;
-    try {
-      do {
-        handle_special_events();
-        wait_events_for_sleep(0.05);
-        handle_special_events();
-      } while (special_events_possible());
-      handlers.resize(st.hand);
-    } catch (LispThrow& t) {
-      if (!(t.tag == tag)) throw;
-      st.restore();
-      v = t.value;
-    }
-    if (v == Qt) xsignal0(Q<"quit">);
-    return Qnil;
-  });
 #if ELISPP_HAVE_INOTIFY
   staticpro(&watch_list);
   DEFUN("inotify-add-watch", (Value filename, Value aspect, Value cb) -> Value {

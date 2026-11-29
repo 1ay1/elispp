@@ -339,10 +339,7 @@ EL_INIT(init_fns_extra) {
   });
   DEFUN("get-pos-property-placeholder", () -> Value { return Qnil; });
   DEFUN("ngettext", (Str a, Str b, Int64 n) -> Value { return n.get() == 1 ? a : b; });
-  DEFUN("abort-recursive-edit", () -> Value { lisp_throw(Q<"exit">, Qt); });
-  DEFUN("exit-recursive-edit", () -> Value { lisp_throw(Q<"exit">, Qnil); });
   DEFUN("top-level", () -> Value { lisp_throw(Q<"top-level">, Qnil); });
-  DEFUN("recursion-depth", () -> int64_t { return 0; });
   DEFUN("command-error-default-function", (Value data, Value ctx, Value caller) -> Value {
     extern Value error_message_string(Value);
     Value msg = error_message_string(data);
