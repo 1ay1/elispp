@@ -105,6 +105,9 @@ struct Options {
   std::vector<std::string> command_line_args;
   size_t lisp_stack_bytes = size_t(1) << 30;               // C stack of the Lisp thread
   bool noninteractive = true;
+  // The embedder will call startup.el's normal-top-level after bootstrap()
+  // (as `emacs' does); it then builds load-path from subdirs.el itself.
+  bool run_startup = false;
 };
 
 class Runtime {

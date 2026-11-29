@@ -113,6 +113,7 @@ int main(int argc, char** argv) {
       args.push_back(a);
     }
     opt.noninteractive = noninteractive;
+    opt.run_startup = true;
     elispp::Runtime rt(opt);
     return rt.run([&] {
       rt.bootstrap();

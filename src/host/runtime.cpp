@@ -4,6 +4,8 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <cstdio>
+#include <functional>
+#include <string>
 #include "compiler/compiler.hpp"
 #include "editor/buffer.hpp"
 #include "host/frame.hpp"
@@ -13,6 +15,7 @@
 #include "prims/defun.hpp"
 
 namespace el {
+bool read_file(const std::string& path, std::string* out);   // io/load.cpp
 extern Value uncaught_backtrace;
 void flush_output();
 Value error_message_string(Value err);
@@ -63,27 +66,14 @@ static void init_engine(Runtime& rt, const Options& opt) {
     // The initial terminal frame and its windows exist before any Lisp runs.
     el::batch_frame();
   }
-  // load-path: extra dirs, then Emacs's lisp/ tree and its subdirectories
-  // (every directory except obsolete/ and data dirs, like subdirs.el).
+  // load-path: lread.c load_path_default gives the installed lisp dir;
+  // normal-top-level (startup.el) then expands it through the subdirs.el
+  // files. Native --bootstrap runs skip startup.el, so Runtime::bootstrap
+  // performs that expansion itself (expand_subdirs_load_path).
   Value lp = Qnil;
+  lp = cons(make_string_auto(opt.lisp_dir), lp);
   for (auto it = opt.extra_load_path.rbegin(); it != opt.extra_load_path.rend(); ++it)
     lp = cons(make_string_auto(*it), lp);
-  lp = nconc_append(lp, make_string_auto(opt.lisp_dir));
-  std::vector<std::string> subs;
-  if (DIR* d = opendir(opt.lisp_dir.c_str())) {
-    while (dirent* e = readdir(d)) {
-      std::string n = e->d_name;
-      if (n.empty() || n[0] == '.' || n == "obsolete" || n == "term" || n == "COPYING" || n == "README") continue;
-      struct stat sb;
-      if (stat((opt.lisp_dir + "/" + n).c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) subs.push_back(n);
-    }
-    closedir(d);
-  }
-  std::sort(subs.begin(), subs.end());
-  for (auto& s : subs) lp = nconc_append(lp, make_string_auto(opt.lisp_dir + "/" + s));
-  // cedet has nested package dirs.
-  for (const char* s : {"/cedet/semantic", "/cedet/ede", "/cedet/srecode"})
-    lp = nconc_append(lp, make_string_auto(opt.lisp_dir + s));
   set_default(Qload_path, lp);
   Value args = Qnil;
   for (auto it = opt.command_line_args.rbegin(); it != opt.command_line_args.rend(); ++it)
@@ -157,10 +147,44 @@ int Runtime::run(const std::function<int()>& body) {
 }
 
 std::vector<std::string> Runtime::bootstrap() {
+  // normal-top-level's subdirs.el pass (startup.el), which native runs skip:
+  // each subdirs.el adds its subdirectories right after its own directory.
+  Value dumped_load_path = el::default_value(el::Qload_path);
+  GcRoot kdl(dumped_load_path);
+  {
+    std::vector<std::string> dirs;
+    std::function<void(const std::string&)> add_tree = [&](const std::string& dir) {
+      dirs.push_back(dir);
+      std::string text;
+      if (!el::read_file(dir + "/subdirs.el", &text)) return;
+      size_t k = text.find("(normal-top-level-add-to-load-path");
+      if (k == std::string::npos) return;
+      size_t open = text.find("'(", k);
+      if (open == std::string::npos) return;
+      size_t close = text.find(')', open);
+      if (close == std::string::npos) return;
+      std::string body = text.substr(open + 2, close - open - 2);
+      for (size_t p = 0; (p = body.find('"', p)) != std::string::npos;) {
+        size_t q = body.find('"', p + 1);
+        if (q == std::string::npos) break;
+        add_tree(dir + "/" + body.substr(p + 1, q - p - 1));
+        p = q + 1;
+      }
+    };
+    for (Value l = el::default_value(el::Qload_path); el::consp(l); l = el::XCDR(l))
+      if (el::stringp(el::XCAR(l))) add_tree(std::string(el::xstring(el::XCAR(l))->sv()));
+    Value lp = Qnil;
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) lp = el::cons(el::make_string_auto(*it), lp);
+    el::set_default(el::Qload_path, lp);
+  }
   // The first four files must succeed: everything else builds on them.
   for (const char* f : {"emacs-lisp/debug-early", "emacs-lisp/byte-run", "emacs-lisp/backquote", "subr"})
     funcall_lisp(Q<"load">, {make_string_auto(f), Qnil, Qt});
   funcall_lisp(Q<"load">, {make_string_auto(std::string(ELISPP_LISP_DIR) + "/elispp-loadup.el"), Qnil, Qt});
+  // A dumped Emacs starts with load_path_default (lisp/ only) and lets
+  // normal-top-level add the subdirs; keep the expanded path only when
+  // startup.el won't run (native --bootstrap mode).
+  if (opt_.run_startup) el::set_default(el::Qload_path, dumped_load_path);
   std::vector<std::string> failures;
   Value f = find_symbol_value(Q<"elispp-loadup-failures">);
   for (Value l = f; consp(l); l = XCDR(l)) {
