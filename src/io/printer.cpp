@@ -716,6 +716,9 @@ void print_object_full(std::string& out, Value obj, bool escape, bool to_multiby
   p.plevel = sv(Q<"print-level">);
   p.unreadable_fn = sv(Q<"print-unreadable-function">);
   p.to_multibyte_buffer = to_multibyte_buffer;
+  // print_prepare: printing into a multibyte buffer binds
+  // print-escape-nonascii, so unibyte strings show raw bytes as \ooo.
+  if (to_multibyte_buffer) p.escape_nonascii = true;
   p.callback_buffer = current_buffer_value();
   GcRoot k1(p.unreadable_fn);
   Value cont = sv(Q<"print-continuous-numbering">);

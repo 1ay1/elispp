@@ -34,6 +34,7 @@ void unregister_fd(int id);
 struct ProcObj final : NativeObj {
   Value name = Qnil, command = Qnil, buffer = Qnil, mark = Qnil, filter = Qnil, sentinel = Qnil;
   Value plist = Qnil, self = Qnil, coding = Qnil, stderr_target = Qnil, contact = Qnil, log = Qnil;
+  Value encode_coding = Qnil;   // `coding' is the decoding coding system
   Value datagram_address = Qnil;
   enum class Kind { Real, Pipe, Network, Serial } kind = Kind::Real;
   pid_t pid = -1;
@@ -45,9 +46,12 @@ struct ProcObj final : NativeObj {
   std::string pending;          // undecoded bytes (partial UTF-8 sequences)
   std::string tty_in, tty_out, tty_err;   // pty slave names per stream (process-tty-name)
   std::string fail_msg;         // status message for Failed / network close
+  int listen_watch = -1, connect_watch = -1;   // fd registrations (netproc.cpp)
+  int backlog = 5;
+  bool stopped_listener = false;
   void trace(Tracer& t) override {
     for (Value v : {name, command, buffer, mark, filter, sentinel, plist, coding, stderr_target, contact, log,
-                    datagram_address})
+                    datagram_address, encode_coding})
       t.mark(v);
   }
 };
@@ -62,6 +66,9 @@ void run_sentinel_msg(ProcObj* p, Value msg);
 void init_process_mark(ProcObj* p);
 void set_nonblock(int fd);
 std::vector<Value>& process_table();
+// Choose decode/encode coding systems like process.c (OP is the operation
+// for find-operation-coding-system: start-process / open-network-stream).
+void setup_process_coding(ProcObj* p, Value coding_arg, Value op_args_list);
 
 // pty.cpp: open a pty master; returns master fd and sets SLAVE name, -1 on failure.
 int open_pty(std::string& slave);

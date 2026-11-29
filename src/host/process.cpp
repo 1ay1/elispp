@@ -107,8 +107,13 @@ static std::vector<std::string> env_strings() {
 }
 
 static std::string working_dir() {
+  // callproc.c get_current_directory: ask file handlers for a local dir.
   Value dd = find_symbol_value(Q<"default-directory">);
-  std::string d = stringp(dd) ? expand_file_name(str(dd), "") : "/";
+  Value dir = stringp(dd) ? funcall_lisp(Q<"unhandled-file-name-directory">, {dd}) : Qnil;
+  if (nilp(dir)) dir = make_string_auto("~");
+  std::string d = expand_file_name(str(dir), "");
+  // remove_slash_colon: strip a leading "/:" quoting prefix.
+  if (d.size() >= 2 && d[0] == '/' && d[1] == ':') d = d.size() == 2 ? "/" : d.substr(2);
   struct stat sb;
   if (stat(d.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
     xsignal3(Qfile_missing, make_string_auto("Setting current directory"), make_string_auto("No such file or directory"), dd);
@@ -133,10 +138,13 @@ static Value decode_output(ProcObj* p, std::string_view bytes) {
   }
   if (keep) { p->pending = all.substr(all.size() - keep); all.resize(all.size() - keep); }
   Value coding = p->coding;
-  if (symbolp(coding) && !nilp(coding) && !(coding == Q<"utf-8">) && !(coding == Q<"utf-8-unix">) &&
-      !(coding == Q<"undecided">)) {
+  bool utf8 = symbolp(coding) && (coding == Q<"utf-8"> || coding == Q<"utf-8-unix"> || coding == Q<"undecided"> ||
+                                  coding == Q<"prefer-utf-8"> || coding == Q<"utf-8-emacs-unix">);
+  if (!utf8) {
+    // Any other coding system (nil means no-conversion: raw bytes).
+    if (!keep) {} else { all += p->pending; p->pending.clear(); }
     Value raw = make_string(all, false);
-    return funcall_lisp(Q<"decode-coding-string">, {raw, coding});
+    return funcall_lisp(Q<"decode-coding-string">, {raw, nilp(coding) ? Q<"no-conversion"> : coding});
   }
   bool na;
   std::string m = bytes_to_multibyte(all, &na);
@@ -238,7 +246,17 @@ void run_sentinel_msg(ProcObj* p, Value msg) {
 static ssize_t read_process(ProcObj* p) {
   if (p->out_fd < 0) return 0;
   char buf[65536];
-  ssize_t n = ::read(p->out_fd, buf, sizeof buf);
+  ssize_t n;
+  if (p->datagram) {
+    extern ssize_t recv_datagram(ProcObj* p, char* buf, size_t len);
+    n = recv_datagram(p, buf, sizeof buf);
+    if (n >= 0) {
+      run_filter(p, decode_output(p, {buf, size_t(n)}));
+      return n > 0 ? n : -1;
+    }
+    return -1;
+  }
+  n = ::read(p->out_fd, buf, sizeof buf);
   if (n > 0) {
     Value text = decode_output(p, {buf, size_t(n)});
     run_filter(p, text);
@@ -247,6 +265,7 @@ static ssize_t read_process(ProcObj* p) {
   if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
     // EOF (or EIO on a pty master once the slave side is closed).
     close(p->out_fd);
+    if (p->in_fd == p->out_fd) p->in_fd = -1;  // sockets/serial ports share one fd
     p->out_fd = -1;
     if (p->kind != ProcObj::Kind::Real && p->status == ProcObj::St::Run) {
       // process.c: a pipe/network connection closing exits with code 0/256.
@@ -368,6 +387,8 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     for (Value v : processes) {
       ProcObj* p = native_of<ProcObj>(v);
       if (p->out_fd < 0 || p->filter == Qt || p->status == ProcObj::St::Stop) continue;
+      // Listening and connecting sockets are watched by netproc.cpp.
+      if (p->status == ProcObj::St::Listen || p->status == ProcObj::St::Connect) continue;
       if (just_this_one && wait_proc && p != wait_proc) continue;
       fds.push_back({p->out_fd, POLLIN, 0});
       owners.push_back(p);
@@ -624,6 +645,50 @@ Value plist_get_kw(const Value* a, int64_t n, const char* kw) {
 static Value plist_get_kw(Rest r, const char* kw) { return plist_get_kw(r.p, r.n, kw); }
 
 // Give P a process mark at the end of its buffer.
+void setup_process_coding(ProcObj* p, Value coding_arg, Value op_args) {
+  auto var = [](const char* n) { Value v = find_symbol_value(intern(n)); return v == Qunbound ? Qnil : v; };
+  Value coding_systems = Qt;
+  GcRoot kc(coding_systems);
+  auto find = [&] {
+    if (coding_systems == Qt) {
+      coding_systems = Qnil;
+      if (consp(op_args)) {
+        GcVec args;
+        for (Value l = op_args; consp(l); l = XCDR(l)) args.push_back(XCAR(l));
+        coding_systems = funcall(Q<"find-operation-coding-system">, args.data(), int64_t(args.size()));
+      }
+    }
+  };
+  auto unibyte_buffer = [&] {
+    if (pvecp(p->buffer, PVec::Buffer))
+      return nilp(funcall_lisp(Q<"buffer-local-value">, {Q<"enable-multibyte-characters">, p->buffer}));
+    return nilp(default_value(Q<"enable-multibyte-characters">));
+  };
+  Value val;
+  bool real = p->kind == ProcObj::Kind::Real;
+  if (!nilp(coding_arg)) val = consp(coding_arg) ? XCAR(coding_arg) : coding_arg;
+  else if (!nilp(var("coding-system-for-read"))) val = var("coding-system-for-read");
+  else if (!real && unibyte_buffer()) val = Qnil;
+  else {
+    find();
+    if (consp(coding_systems)) val = XCAR(coding_systems);
+    else if (consp(var("default-process-coding-system"))) val = XCAR(var("default-process-coding-system"));
+    else val = Qnil;
+  }
+  p->coding = val;
+  if (!nilp(coding_arg)) val = consp(coding_arg) ? XCDR(coding_arg) : coding_arg;
+  else if (!nilp(var("coding-system-for-write"))) val = var("coding-system-for-write");
+  else if (!real && nilp(var("enable-multibyte-characters"))) val = Qnil;
+  else {
+    find();
+    if (consp(coding_systems)) val = XCDR(coding_systems);
+    else if (consp(var("default-process-coding-system"))) val = XCDR(var("default-process-coding-system"));
+    else val = Qnil;
+  }
+  p->encode_coding = val;
+}
+
+// Give P a process mark at the end of its buffer.
 void init_process_mark(ProcObj* p) {
   Value m = funcall_lisp(Q<"make-marker">, {});
   GcRoot keep(m);
@@ -661,8 +726,8 @@ static Value make_pipe_process(Rest r) {
   p->filter = get(":filter");
   p->sentinel = get(":sentinel");
   p->query_on_exit = nilp(get(":noquery"));
-  p->coding = get(":coding");
-  if (consp(p->coding)) p->coding = XCAR(p->coding);
+  // make-pipe-process: like a network stream without host/service.
+  setup_process_coding(p, get(":coding"), Qnil);
   p->contact = Qt;
   if (!nilp(get(":stop"))) p->status = ProcObj::St::Stop;
   Value v = register_process(p);
@@ -732,8 +797,11 @@ static Value make_process(Rest r) {
   p->sentinel = plist_get_kw(r, ":sentinel") == Qunbound ? Qnil : get(":sentinel");
   Value noquery = get(":noquery");
   p->query_on_exit = nilp(noquery);
-  p->coding = get(":coding");
-  if (consp(p->coding)) p->coding = XCAR(p->coding);
+  {
+    Value op = cons(Q<"start-process">, cons(p->name, cons(p->buffer, command)));
+    GcRoot kop(op);
+    setup_process_coding(p, get(":coding"), op);
+  }
   if (!nilp(get(":stop"))) error(":stop flag is not supported for make-process");
   Value v = register_process(p);
   GcRoot keep(v);
@@ -753,6 +821,7 @@ static Value make_process(Rest r) {
       e->contact = Qt;
       e->query_on_exit = p->query_on_exit;
       e->coding = p->coding;
+      e->encode_coding = p->encode_coding;
       set_nonblock(e->out_fd);
       Value ev = register_process(e);
       GcRoot keepe(ev);
@@ -838,7 +907,20 @@ EL_INIT_PRIO(init_process, 150) {
     }
     return call_process(program, Qnil, dest.value_or(Qnil), display.value_or(Qnil), args, text);
   });
-  DEFUN("make-process", (Rest r) -> Value { return make_process(r); });
+  DEFUN("make-process", (Rest r) -> Value {
+    if (r.n == 0) return Qnil;
+    if (!nilp(plist_get_kw(r, ":file-handler")) && !(plist_get_kw(r, ":file-handler") == Qunbound)) {
+      Value dd = find_symbol_value(Q<"default-directory">);
+      Value fh = stringp(dd) ? funcall_lisp(Q<"find-file-name-handler">, {dd, Q<"make-process">}) : Qnil;
+      if (!nilp(fh)) {
+        GcVec args;
+        args.push_back(Q<"make-process">);
+        for (Value v : r) args.push_back(v);
+        return funcall(fh, args.data(), int64_t(args.size()));
+      }
+    }
+    return make_process(r);
+  });
   DEFUN("processp", (Value p) -> bool { return pvecp(p, PVec::Process); });
   DEFUN("process-list", () -> Value {
     Value l = Qnil;
@@ -927,11 +1009,16 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("process-query-on-exit-flag", (Value p) -> bool { return proc(p)->query_on_exit; });
   DEFUN("set-process-query-on-exit-flag", (Value p, Value f) -> Value { proc(p)->query_on_exit = !nilp(f); return f; });
   DEFUN("process-coding-system", (Value p) -> Value {
-    Value c = nilp(proc(p)->coding) ? Q<"utf-8-unix"> : proc(p)->coding;
-    return cons(c, c);
+    ProcObj* x = proc(p);
+    return cons(x->coding, x->encode_coding);
   });
   DEFUN("set-process-coding-system", (Value p, Opt<Value> dec, Opt<Value> enc) -> Value {
-    proc(p)->coding = dec.value_or(Qnil);
+    ProcObj* x = proc(p);
+    Value d = dec.value_or(Qnil), e = enc.value_or(Qnil);
+    if (!nilp(d)) funcall_lisp(Q<"check-coding-system">, {d});
+    if (!nilp(e)) funcall_lisp(Q<"check-coding-system">, {e});
+    x->coding = d;
+    x->encode_coding = e;
     return Qnil;
   });
   DEFUN("process-tty-name", (Value p, Opt<Value> stream) -> Value {
@@ -965,11 +1052,28 @@ EL_INIT_PRIO(init_process, 150) {
     ProcObj* x = proc(p);
     if (x->in_fd < 0) error("Process %s not running", str(x->name).c_str());
     std::string data;
-    for (int64_t c : string_to_chars(s)) {
-      if (char_byte8_p(c)) data.push_back(char(char_to_byte8(c)));
-      else append_char(data, c);
+    Value ec = x->encode_coding;
+    bool utf8 = nilp(ec) || ec == Q<"utf-8"> || ec == Q<"utf-8-unix"> || ec == Q<"undecided"> ||
+                ec == Q<"prefer-utf-8"> || ec == Q<"utf-8-emacs-unix"> || ec == Q<"binary"> || ec == Q<"no-conversion">;
+    if (!xstring(s.value())->multibyte()) {
+      // send_process: a unibyte source is raw bytes (src_multibyte = 0).
+      data.assign(xstring(s.value())->sv());
+    } else if (!utf8) {
+      Value enc = funcall_lisp(Q<"encode-coding-string">, {s.value(), ec, Qt});
+      data.assign(xstring(enc)->sv());
+    } else {
+      for (int64_t c : string_to_chars(s)) {
+        if (char_byte8_p(c)) data.push_back(char(char_to_byte8(c)));
+        else append_char(data, c);
+      }
     }
     size_t off = 0;
+    if (x->datagram) {
+      // process.c send_process: a datagram goes to the current datagram address.
+      extern ssize_t send_datagram(ProcObj* p, const std::string& data);
+      if (send_datagram(x, data) < 0) error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+      return Qnil;
+    }
     while (off < data.size()) {
       ssize_t w = ::write(x->in_fd, data.data() + off, data.size() - off);
       if (w < 0 && errno == EINTR) continue;
@@ -1046,11 +1150,24 @@ EL_INIT_PRIO(init_process, 150) {
   });
   DEFUN("stop-process", (Opt<Value> p, Opt<Value> group) -> Value {
     ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->kind == ProcObj::Kind::Network || x->kind == ProcObj::Kind::Serial || x->kind == ProcObj::Kind::Pipe) {
+      // process.c: stopping a connection just stops reading from it.
+      x->contact = funcall_lisp(Q<"plist-put">, {x->contact, Q<":stop">, Qt});
+      if (x->status == ProcObj::St::Listen) x->stopped_listener = true;
+      else if (x->status == ProcObj::St::Run) x->status = ProcObj::St::Stop;
+      return x->self;
+    }
     if (x->pid > 0 && !x->reaped) kill(x->pid, SIGSTOP);
     return x->self;
   });
   DEFUN("continue-process", (Opt<Value> p, Opt<Value> group) -> Value {
     ProcObj* x = proc(p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()}));
+    if (x->kind == ProcObj::Kind::Network || x->kind == ProcObj::Kind::Serial || x->kind == ProcObj::Kind::Pipe) {
+      x->contact = funcall_lisp(Q<"plist-put">, {x->contact, Q<":stop">, Qnil});
+      x->stopped_listener = false;
+      if (x->status == ProcObj::St::Stop) x->status = ProcObj::St::Run;
+      return x->self;
+    }
     if (x->pid > 0 && !x->reaped) kill(x->pid, SIGCONT);
     x->status = ProcObj::St::Run;
     return x->self;
@@ -1059,6 +1176,13 @@ EL_INIT_PRIO(init_process, 150) {
     Value pv = p ? *p : funcall_lisp(Q<"get-buffer-process">, {current_buffer_value()});
     if (nilp(pv)) return Qnil;
     ProcObj* x = proc(pv);
+    if (x->listen_watch >= 0) { unregister_fd(x->listen_watch); x->listen_watch = -1; }
+    if (x->connect_watch >= 0) { unregister_fd(x->connect_watch); x->connect_watch = -1; }
+    // A local-socket server removes its socket file.
+    if (x->kind == ProcObj::Kind::Network && x->server) {
+      Value local = funcall_lisp(Q<"plist-get">, {x->contact, Q<":local">});
+      if (stringp(local)) unlink(std::string(xstring(local)->sv()).c_str());
+    }
     if (x->pid > 0 && !x->reaped) {
       kill(x->pid, SIGKILL);
       int st;
@@ -1068,7 +1192,7 @@ EL_INIT_PRIO(init_process, 150) {
       x->code = SIGKILL;
     }
     if (x->in_fd >= 0) close(x->in_fd);
-    if (x->out_fd >= 0) close(x->out_fd);
+    if (x->out_fd >= 0 && x->out_fd != x->in_fd) close(x->out_fd);
     if (x->err_fd >= 0) close(x->err_fd);
     x->in_fd = x->out_fd = x->err_fd = -1;
     bool was_running = !x->status_changed;
@@ -1121,18 +1245,25 @@ EL_INIT_PRIO(init_process, 150) {
   });
   DEFUN("internal-default-process-sentinel", (Value p, Str msg) -> Value {
     ProcObj* x = proc(p);
+    // Nothing for a running process (e.g. a network connection opening).
+    if (x->status == ProcObj::St::Run) return Qnil;
     if (!pvecp(x->buffer, PVec::Buffer) || nilp(funcall_lisp(Q<"buffer-live-p">, {x->buffer}))) return Qnil;
     Value saved = current_buffer_value();
+    GcRoot ks(saved);
     funcall_lisp(Q<"set-buffer">, {x->buffer});
     BufferObj* b = current_buffer();
     int64_t opoint = b->pt;
+    // Insert at the end-of-output marker, keeping output order.
+    Value mp = funcall_lisp(Q<"marker-position">, {x->mark});
+    b->pt = fixnump(mp) ? std::clamp(xfixnum(mp), b->begv, b->zv) : b->zv;
+    int64_t before = b->pt;
     size_t depth = specpdl.size();
-    specbind(Q<"inhibit-read-only">, Qt);
-    b->pt = b->zv;
-    std::string m = "\nProcess " + str(x->name) + " " + std::string(msg->sv());
-    funcall_lisp(Q<"insert-before-markers">, {make_string_auto(m)});
-    b->pt = opoint;
+    specbind(Q<"buffer-read-only">, Qnil);
+    funcall_lisp(Q<"insert">, {make_string_auto("\nProcess "), x->name, make_string_auto(" "), msg.value()});
     unbind_to(depth);
+    funcall_lisp(Q<"set-marker">, {x->mark, make_fixnum(b->pt), x->buffer});
+    if (opoint >= before) b->pt = opoint + (b->pt - before);
+    else b->pt = opoint;
     funcall_lisp(Q<"set-buffer">, {saved});
     return Qnil;
   });
@@ -1141,10 +1272,7 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("process-attributes", (Value pid) -> Value { return Qnil; });
   DEFUN("num-processors", (Opt<Value> query) -> int64_t { return sysconf(_SC_NPROCESSORS_ONLN); });
   DEFUN("gnutls-available-p", () -> Value { return Qnil; });
-  DEFUN("network-interface-list", (Opt<Value> full, Opt<Value> family) -> Value { return Qnil; });
   DEFUN("make-pipe-process", (Rest r) -> Value { return make_pipe_process(r); });
-  DEFUN("make-network-process", (Rest r) -> Value { error("Network processes are not supported yet"); });
-  DEFUN("make-serial-process", (Rest r) -> Value { error("Serial processes are not supported"); });
 }
 
 }  // namespace el
