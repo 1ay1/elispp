@@ -51,6 +51,28 @@ static void record_history(Value function, Value values) {
   funcall_lisp(Q<"add-to-history">, {Q<"command-history">, cons(function, values), Qnil, Qt});
 }
 
+// callint.c fix_command: apply FUNCTION's `interactive-args' replacements
+// to the recorded VALUES and drop trailing nil optional arguments.
+static void fix_command(Value function, Value values) {
+  if (!consp(values) || !symbolp(function)) return;
+  Value reps = funcall_lisp(Q<"get">, {function, Q<"interactive-args">});
+  if (consp(reps)) {
+    int64_t i = 0;
+    for (Value vals = values; consp(vals); vals = XCDR(vals), ++i) {
+      Value rep = funcall_lisp(Q<"assq">, {make_fixnum(i), reps});
+      if (!nilp(rep)) xcons(vals)->car = XCDR(rep);
+    }
+  }
+  Value arity = funcall_lisp(Q<"func-arity">, {function});
+  if (fixnump(XCAR(arity)) && fixnump(XCDR(arity))) {
+    Value final = Qnil;
+    int64_t final_i = 0, i = 0;
+    for (Value tail = values; consp(tail); tail = XCDR(tail), ++i)
+      if (!nilp(XCAR(tail))) { final = tail; final_i = i; }
+    if (final_i > 0 && final_i >= xfixnum(XCAR(arity)) - 1) xcons(final)->cdr = Qnil;
+  }
+}
+
 static int64_t marker_pos_or_error(bool for_region) {
   BufferObj* b = native_of<BufferObj>(current_buffer_value());
   Value m = b->mark;
@@ -103,7 +125,9 @@ static Value call_interactively(Value function, Value record_flag, Value keys) {
     if (!nilp(record_flag) || find_symbol_value(Q<"num-input-keys">) != events_before) {
       Value values = Qnil;
       for (Value l = args; consp(l); l = XCDR(l)) values = cons(quotify(XCAR(l)), values);
-      record_history(function, nreverse_list(values));
+      values = nreverse_list(values);
+      fix_command(function, values);
+      record_history(function, values);
     }
     restore_commands();
     std::vector<Value> v;
@@ -143,6 +167,7 @@ static Value call_interactively(Value function, Value record_flag, Value keys) {
   Value up_event = Qnil;
   GcRoot rup(up_event);
   while (p < spec.size()) {
+    size_t p0 = p;
     char code = spec[p];
     size_t nl = spec.find('\n', p + 1);
     std::string prompt_text = spec.substr(p + 1, nl == std::string::npos ? std::string::npos : nl - p - 1);
@@ -294,9 +319,20 @@ static Value call_interactively(Value function, Value record_flag, Value keys) {
         arg = nilp(prefix_arg) ? Qnil : funcall_lisp(Q<"read-non-nil-coding-system">, {prompt});
         break;
       default: {
-        unsigned char uc = static_cast<unsigned char>(code);
-        error("Invalid control letter `%c' (#o%03o, #x%04x) in interactive calling string",
-              uc >= 0x20 && uc < 0x7f ? uc : '?', uc, uc);
+        // callint.c: show the character at this point (a whole multibyte
+        // sequence if there are enough bytes left, else its first byte).
+        size_t at = p0;
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(spec.data()) + at;
+        int64_t letter = bytes[0];
+        if (xstring(specs)->multibyte() && letter >= 0x80) {
+          int len;
+          size_t head = letter >= 0xF8 ? 5 : letter >= 0xF0 ? 4 : letter >= 0xE0 ? 3 : 2;
+          if (spec.size() - at >= head) letter = string_char(bytes, &len);
+        }
+        std::string ch;
+        append_char(ch, letter);
+        error("Invalid control letter `%s' (#o%03llo, #x%04llx) in interactive calling string", ch.c_str(),
+              (unsigned long long)letter, (unsigned long long)letter);
       }
     }
     if (nilp(vis) && stringp(arg)) vis = arg;

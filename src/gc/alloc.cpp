@@ -3,6 +3,7 @@
 #include "core/chars.hpp"
 #include "gc/heap.hpp"
 #include "runtime/runtime.hpp"
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 
@@ -120,9 +121,28 @@ void integer_to_mpz(Value v, mpz_t out) {
   else mpz_set(out, xbignum(v)->z);
 }
 
+// bignum.c mpz_get_d_rounded: convert to the nearest double (ties to even);
+// mpz_get_d truncates.
+double mpz_get_d_rounded(const mpz_t num) {
+  size_t nlimbs = mpz_size(num);
+  if (nlimbs == 0) return 0;
+  size_t nbits = mpz_sizeinbase(num, 2);
+  if (nbits > size_t(DBL_MAX_EXP)) return mpz_sgn(num) < 0 ? -HUGE_VAL : HUGE_VAL;
+  double d = mpz_get_d(num);
+  long ulp_idx = long(nbits) - DBL_MANT_DIG, roundbit_idx = ulp_idx - 1;
+  // mpz_tstbit works on two's complement for negatives; use |num|.
+  mpz_t a;
+  mpz_init(a);
+  mpz_abs(a, num);
+  bool up = roundbit_idx >= 0 && mpz_tstbit(a, mp_bitcnt_t(roundbit_idx)) &&
+            (mpz_tstbit(a, mp_bitcnt_t(ulp_idx)) || long(mpz_scan1(a, 0)) < roundbit_idx);
+  mpz_clear(a);
+  return up ? d + std::ldexp(d < 0 ? -1 : 1, int(ulp_idx)) : d;
+}
+
 double integer_to_double(Value v) {
   if (fixnump(v)) return double(xfixnum(v));
-  return mpz_get_d(xbignum(v)->z);
+  return mpz_get_d_rounded(xbignum(v)->z);
 }
 
 Value double_to_integer(double d) {

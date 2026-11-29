@@ -1,4 +1,6 @@
 // arith.cpp — numeric tower: fixnum → bignum (GMP) → float contagion.
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <ctime>
 #include <limits>
@@ -32,7 +34,7 @@ static Value check_integer(Value a) {
 static double to_double(Value a) {
   if (fixnump(a)) return double(xfixnum(a));
   if (floatp(a)) return xfloat(a);
-  return mpz_get_d(xbignum(a)->z);
+  return mpz_get_d_rounded(xbignum(a)->z);
 }
 
 struct Mpz {
@@ -206,14 +208,35 @@ static Value rounding(Value arg, Value divisor, RoundMode m) {
     return double_to_integer(r);
   }
   divisor = check_number(divisor);
+  // floatfns.c rounding_driver: with a float operand, scale both operands
+  // to exact integers (double_integer_scale) and divide exactly.
+  auto scale_of = [](double d) -> int {
+    int e = std::ilogb(d);
+    return DBL_MIN_EXP - 1 <= e && e < INT_MAX ? DBL_MANT_DIG - 1 - e
+                                               : DBL_MANT_DIG - DBL_MIN_EXP + (std::isnan(d) ? 2 : e == INT_MAX);
+  };
+  int dscale = 0, nscale = 0;
+  if (floatp(divisor)) {
+    if (xfloat(divisor) == 0) xsignal0(Qarith_error);
+    dscale = scale_of(xfloat(divisor));
+  }
+  if (floatp(arg)) nscale = scale_of(xfloat(arg));
+  if (dscale == DBL_MANT_DIG - DBL_MIN_EXP + 1 && nscale < dscale) return make_fixnum(0);
+  auto rescale = [&](Value n, Mpz& t, int ns, int ds) {
+    if (floatp(n)) {
+      if (DBL_MANT_DIG - DBL_MIN_EXP < ns) xsignal0(Qoverflow_error);
+      mpz_set_d(t.z, std::scalbn(xfloat(n), ns));
+    } else {
+      integer_to_mpz(n, t.z);
+    }
+    if (ns < ds) mpz_mul_2exp(t.z, t.z, mp_bitcnt_t(ds - ns));
+  };
   if (floatp(arg) || floatp(divisor)) {
-    double y = to_double(divisor);
-    if (y == 0) xsignal0(Qarith_error);
-    double q = to_double(arg) / y;
-    double r = m == R_FLOOR ? std::floor(q) : m == R_CEIL ? std::ceil(q) : m == R_TRUNC ? std::trunc(q)
-                                                                                        : std::nearbyint(q);
-    if (!std::isfinite(r)) xsignal1(Qoverflow_error, arg);
-    return double_to_integer(r);
+    Mpz x, y;
+    rescale(arg, x, nscale, dscale);
+    rescale(divisor, y, dscale, nscale);
+    arg = x.value();
+    divisor = y.value();
   }
   Mpz x(arg), y(divisor), q;
   if (mpz_sgn(y.z) == 0) xsignal0(Qarith_error);

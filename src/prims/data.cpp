@@ -5,6 +5,7 @@
 #include "core/bignum.hpp"
 #include "core/chars.hpp"
 #include "compiler/compiler.hpp"
+#include "compiler/nodes.hpp"
 #include "editor/buffer.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
@@ -458,7 +459,7 @@ EL_INIT(init_data) {
   DEFUN("atom", (Value a) -> bool { return !consp(a); });
   DEFUN("listp", (Value a) -> bool { return listp(a); });
   DEFUN("nlistp", (Value a) -> bool { return !listp(a); });
-  DEFUN("symbolp", (Value a) -> bool { return symbolp(a); });
+  DEFUN("symbolp", (Value a) -> bool { return lisp_symbolp(a); });
   DEFUN("bare-symbol-p", (Value a) -> bool { return symbolp(a); });
 
   DEFUN("keywordp", (Value a) -> bool {

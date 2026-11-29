@@ -621,6 +621,49 @@ EL_INIT_PRIO(init_minibuf, 300) {
                  inherit_input_method.value_or(Qnil)});
     return funcall(var(Q<"completing-read-function">), args.data(), int64_t(args.size()));
   });
+
+  // fns.c Fyes_or_no_p.
+  defvar_lisp("yes-or-no-prompt", make_string_auto("(yes or no) "));
+  defvar_lisp("use-short-answers", Qnil);
+  defvar_lisp("use-dialog-box", Qt);
+  DEFUN("yes-or-no-p", (Value prompt) -> Value {
+    if (!stringp(prompt)) wrong_type(Qstringp, prompt);
+    Value lie = var(Q<"last-input-event">), lne = var(Q<"last-nonmenu-event">);
+    if (!nilp(lie) && (consp(lne) || (nilp(lne) && consp(lie)) || !nilp(var(Q<"from--tty-menu-p">))) &&
+        !nilp(var(Q<"use-dialog-box">)) && !nilp(call(Q<"fboundp">, {Q<"x-popup-dialog">}))) {
+      Value pane = list2(cons(make_string_auto("Yes"), Qt), cons(make_string_auto("No"), Qnil));
+      return call(Q<"x-popup-dialog">, {Qt, cons(prompt, pane), Qnil});
+    }
+    if (!nilp(var(Q<"use-short-answers">))) return call(Q<"y-or-n-p">, {prompt});
+    int64_t len = xfixnum(call(Q<"length">, {prompt}));
+    bool nonspace = false;
+    if (len > 0) {
+      int64_t c = xfixnum(call(Q<"aref">, {prompt, make_fixnum(len - 1)}));
+      nonspace = !(c == ' ' || c == '\t' || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+                   c == 0x202f || c == 0x205f || c == 0x3000);
+    }
+    Value full = call(Q<"concat">, {prompt, make_string_auto(nonspace ? " " : ""), var(Q<"yes-or-no-prompt">)});
+    GcRoot k(full);
+    size_t depth = specpdl.size();
+    specbind(Q<"enable-recursive-minibuffers">, Qt);
+    specbind(Q<"real-this-command">, var(Q<"real-this-command">));
+    try {
+      for (;;) {
+        Value ans = call(Q<"downcase">, {call(Q<"read-from-minibuffer">,
+                                             {full, Qnil, Qnil, Qnil, Q<"yes-or-no-p-history">, Qnil, Qnil})});
+        std::string_view a = xstring(ans)->sv();
+        if (a == "yes") { unbind_to(depth); return Qt; }
+        if (a == "no") { unbind_to(depth); return Qnil; }
+        call(Q<"ding">, {});
+        call(Q<"discard-input">, {});
+        call(Q<"message">, {make_string_auto("Please answer yes or no.")});
+        call(Q<"sleep-for">, {make_fixnum(2)});
+      }
+    } catch (...) {
+      unbind_to(depth);
+      throw;
+    }
+  });
 }
 
 }  // namespace el

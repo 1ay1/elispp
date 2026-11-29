@@ -58,8 +58,10 @@ std::string encode_string(Value s) {
 }
 
 Value decode_utf8(const char* p, int n) {
+  // sqlite.c: code_convert_string_norecord (..., Qutf_8, false) — no NOCOPY,
+  // so even ASCII text comes back multibyte.
   return funcall_lisp(Q<"decode-coding-string">,
-                      {make_unibyte_string(std::string_view(p ? p : "", size_t(n))), Q<"utf-8">, Qt});
+                      {make_unibyte_string(std::string_view(p ? p : "", size_t(n))), Q<"utf-8">, Qnil});
 }
 
 SqliteObj* check_sqlite(Value db, bool is_statement) {

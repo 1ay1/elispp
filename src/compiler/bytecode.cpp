@@ -436,7 +436,7 @@ op_pushcatch: {
   NEXT;
 }
 op_nth: { Value l = POP; TOP = nth_value(TOP, l); NEXT; }
-op_symbolp: { TOP = boolv(symbolp(TOP)); NEXT; }
+op_symbolp: { TOP = boolv(lisp_symbolp(TOP)); NEXT; }
 op_consp: { TOP = boolv(consp(TOP)); NEXT; }
 op_stringp: { TOP = boolv(stringp(TOP)); NEXT; }
 op_listp: { TOP = boolv(listp(TOP)); NEXT; }

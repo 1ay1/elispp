@@ -557,6 +557,12 @@ struct NP3 : Node {
 
 extern bool symbols_with_pos_enabled_flag;   // runtime/symwithpos.cpp
 bool symbols_with_pos_eq(Value a, Value b);
+bool symbol_with_pos_p(Value v);
+// lisp.h SYMBOLP: with symbols-with-pos-enabled, a symbol with position
+// counts as a symbol.
+inline bool lisp_symbolp(Value v) {
+  return symbolp(v) || (symbols_with_pos_enabled_flag && symbol_with_pos_p(v));
+}
 
 namespace inl {
 inline Value car(Value x) {
@@ -585,7 +591,7 @@ inline Value not_(Value a) { return boolv(nilp(a)); }
 inline Value consp_(Value a) { return boolv(consp(a)); }
 inline Value atom_(Value a) { return boolv(!consp(a)); }
 inline Value listp_(Value a) { return boolv(listp(a)); }
-inline Value symbolp_(Value a) { return boolv(symbolp(a)); }
+inline Value symbolp_(Value a) { return boolv(lisp_symbolp(a)); }
 inline Value stringp_(Value a) { return boolv(stringp(a)); }
 inline Value integerp_(Value a) { return boolv(integerp(a)); }
 inline Value numberp_(Value a) { return boolv(numberp(a)); }
