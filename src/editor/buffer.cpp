@@ -578,6 +578,7 @@ Value read_from_buffer(Value stream) {
   std::string text;
   for (int64_t i = start; i < b->zv; ++i) append_char(text, int64_t(b->text[size_t(i - 1)]));
   Reader r(text, true);
+  r.set_pos_base(start);
   auto advance = [&] {
     int64_t consumed = count_chars(reinterpret_cast<const uint8_t*>(text.data()), int64_t(std::min(r.pos(), text.size())));
     if (m) m->pos = start + consumed;

@@ -55,6 +55,16 @@ using Num = Ref<Number>;
 template <class T> struct FromLisp;
 template <> struct FromLisp<Value> { static Value from(Value v) { return v; } };
 template <LispType T> struct FromLisp<Ref<T>> { static Ref<T> from(Value v) { return as<T>(v); } };
+// lisp.h CHECK_SYMBOL / XSYMBOL: with symbols-with-pos-enabled a symbol
+// with position stands for its bare symbol (cold path: only after the tag
+// check failed).
+[[gnu::cold]] Value bare_symbol_or_signal(Value v);
+template <> struct FromLisp<Ref<Symbol>> {
+  [[gnu::always_inline]] static Ref<Symbol> from(Value v) {
+    if (is<Symbol>(v)) [[likely]] return Ref<Symbol>::unchecked(v);
+    return Ref<Symbol>::unchecked(bare_symbol_or_signal(v));
+  }
+};
 template <class T> struct FromLisp<Opt<T>> {
   static Opt<T> from(Value v) {
     if (nilp(v)) return {};

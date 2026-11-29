@@ -7,6 +7,11 @@
 
 namespace el {
 
+extern bool symbols_with_pos_enabled_flag;
+bool symbols_with_pos_eq(Value a, Value b);
+bool symbol_with_pos_p(Value v);
+Value symbol_with_pos_sym(Value v);
+
 // ------------------------------------------------------------ hash tables
 struct HashTest {
   Value name;
@@ -73,8 +78,12 @@ struct HashTable final : NativeObj, WeakHolder {
 
   uint64_t hash(Value k) const {
     switch (test.kind) {
-      case 0: return sxhash_eq(k);
-      case 1: return sxhash_eql(k);
+      case 0:
+      case 1:
+        // fns.c sxhash_eq: with symbols-with-pos-enabled a symbol with
+        // position hashes (and compares, see same) as its bare symbol.
+        if (symbols_with_pos_enabled_flag && symbol_with_pos_p(k)) [[unlikely]] k = symbol_with_pos_sym(k);
+        return test.kind == 0 ? sxhash_eq(k) : sxhash_eql(k);
       case 2: return sxhash_equal(k);
       default: {
         // fns.c: a user hash function runs with the table immutable.
@@ -89,8 +98,8 @@ struct HashTable final : NativeObj, WeakHolder {
   }
   bool same(Value a, Value b) const {
     switch (test.kind) {
-      case 0: return a == b;
-      case 1: return eql(a, b);
+      case 0: return a == b || (symbols_with_pos_enabled_flag && symbols_with_pos_eq(a, b));
+      case 1: return eql(a, b) || (symbols_with_pos_enabled_flag && symbols_with_pos_eq(a, b));
       case 2: return a == b || equal(a, b);
       default: {
         bool saved = is_mutable;

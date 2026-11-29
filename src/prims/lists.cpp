@@ -9,6 +9,13 @@
 
 namespace el {
 
+extern bool symbols_with_pos_enabled_flag;
+bool symbols_with_pos_eq(Value a, Value b);
+// lisp.h EQ: identity, plus symbols-with-pos equality when enabled.
+[[gnu::always_inline]] static inline bool pos_eq(Value a, Value b) {
+  return a == b || (symbols_with_pos_enabled_flag && symbols_with_pos_eq(a, b));
+}
+
 bool bool_vector_p(Value v);
 bool markerp_ext(Value v);
 int64_t bool_vector_size(Value v);
@@ -278,7 +285,7 @@ static int64_t length_internal(Value s, int64_t len) {
 static Value plist_get(Value plist, Value prop, Value pred) {
   TailCheck tc(plist);
   for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
-    bool hit = nilp(pred) ? XCAR(l) == prop : !nilp(funcall_lisp(pred, {XCAR(l), prop}));
+    bool hit = nilp(pred) ? pos_eq(XCAR(l), prop) : !nilp(funcall_lisp(pred, {XCAR(l), prop}));
     if (hit) return XCAR(XCDR(l));
     if (tc.cycle(XCDR(XCDR(l)))) break;
   }
@@ -290,7 +297,7 @@ static Value plist_put(Value plist, Value prop, Value val, Value pred) {
   TailCheck tc(plist);
   Value l = plist;
   for (; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
-    bool hit = nilp(pred) ? XCAR(l) == prop : !nilp(funcall_lisp(pred, {XCAR(l), prop}));
+    bool hit = nilp(pred) ? pos_eq(XCAR(l), prop) : !nilp(funcall_lisp(pred, {XCAR(l), prop}));
     if (hit) { xcons(XCDR(l))->car = val; return plist; }
     prev = XCDR(l);
     tc.step(XCDR(XCDR(l)));
@@ -491,7 +498,7 @@ EL_INIT(init_lists) {
   DEFUN("rassq", (Value k, Value l) -> Value {
     TailCheck tc(l); Value t = l;
     for (; consp(t); t = XCDR(t)) {
-      if (consp(XCAR(t)) && XCDR(XCAR(t)) == k) return XCAR(t);
+      if (consp(XCAR(t)) && pos_eq(XCDR(XCAR(t)), k)) return XCAR(t);
       tc.step(XCDR(t));
     }
     tc.end(t); return Qnil;
@@ -508,7 +515,7 @@ EL_INIT(init_lists) {
     Value head = l, prev = Qnil;
     TailCheck tc(l); Value t = l;
     for (; consp(t); t = XCDR(t)) {
-      if (XCAR(t) == x) {
+      if (pos_eq(XCAR(t), x)) {
         if (nilp(prev)) head = XCDR(t);
         else xcons(prev)->cdr = XCDR(t);
       } else prev = t;
@@ -544,10 +551,10 @@ EL_INIT(init_lists) {
   });
   DEFUN("remq", (Value x, Value l) -> Value {
     bool any = false;
-    for (Value t = l; consp(t); t = XCDR(t)) if (XCAR(t) == x) { any = true; break; }
+    for (Value t = l; consp(t); t = XCDR(t)) if (pos_eq(XCAR(t), x)) { any = true; break; }
     if (!any) return l;
     GcVec keep;
-    for (Value t = l; consp(t); t = XCDR(t)) if (!(XCAR(t) == x)) keep.push_back(XCAR(t));
+    for (Value t = l; consp(t); t = XCDR(t)) if (!pos_eq(XCAR(t), x)) keep.push_back(XCAR(t));
     Value r = Qnil;
     for (size_t i = keep.size(); i-- > 0;) r = cons(keep[i], r);
     return r;
@@ -670,7 +677,7 @@ EL_INIT(init_lists) {
   DEFUN("plist-member", (Value pl, Value prop, Opt<Value> pred) -> Value {
     TailCheck tc(pl); Value l = pl;
     for (; consp(l); l = XCDR(XCDR(l))) {
-      bool hit = pred ? !nilp(funcall_lisp(*pred, {XCAR(l), prop})) : XCAR(l) == prop;
+      bool hit = pred ? !nilp(funcall_lisp(*pred, {XCAR(l), prop})) : pos_eq(XCAR(l), prop);
       if (hit) return l;
       if (!consp(XCDR(l))) { l = XCDR(l); break; }
       tc.step(XCDR(XCDR(l)));

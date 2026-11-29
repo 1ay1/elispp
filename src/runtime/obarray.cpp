@@ -166,6 +166,11 @@ EL_INIT_PRIO(init_obarray_subrs, 10) {
     Obarray* o = obarray_arg(ob.value_or(Qnil));
     std::string_view n;
     std::string longhand;
+    if (!symbolp(name) && !stringp(name)) {
+      extern bool symbols_with_pos_enabled_flag;
+      extern bool symbol_with_pos_p(Value);
+      if (symbols_with_pos_enabled_flag && symbol_with_pos_p(name)) name = bare_symbol_or_signal(name);
+    }
     if (symbolp(name)) n = symbol_name(name);
     else if (stringp(name)) n = xstring(name)->sv();
     else wrong_type(Qstringp, name);

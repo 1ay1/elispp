@@ -27,6 +27,12 @@ struct SymPosObj final : LibObj {
 
 static SymPosObj* sympos(Value v) { return lib_cast<SymPosObj>(v); }
 bool symbol_with_pos_p(Value v) { return sympos(v) != nullptr; }
+extern bool symbols_with_pos_enabled_flag;
+Value bare_symbol_or_signal(Value v) {
+  if (symbols_with_pos_enabled_flag)
+    if (SymPosObj* o = sympos(v)) return o->sym;
+  wrong_type(Qsymbolp, v);
+}
 Value symbol_with_pos_sym(Value v) { return sympos(v)->sym; }
 Value symbol_with_pos_pos(Value v) { return sympos(v)->pos; }
 Value make_symbol_with_pos(Value sym, Value pos) {

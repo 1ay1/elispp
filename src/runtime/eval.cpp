@@ -235,12 +235,17 @@ void c_stack_overflow() { xsignal1(Qexcessive_lisp_nesting, make_fixnum(lisp_eva
 // of (SYMBOL . PLIST)) shadows real plists while a file is being compiled.
 static Value Voverriding_plist_environment = Qnil;
 Value get(Value sym, Value prop) {
-  if (!symbolp(sym)) wrong_type(Qsymbolp, sym);
+  if (!symbolp(sym)) [[unlikely]] {
+    extern Value bare_symbol_or_signal(Value);
+    sym = bare_symbol_or_signal(sym);
+  }
   if (!nilp(Voverriding_plist_environment)) [[unlikely]] {
+    extern bool symbols_with_pos_eq(Value, Value);
+    auto eqp = [](Value a, Value b) { return a == b || symbols_with_pos_eq(a, b); };
     for (Value l = Voverriding_plist_environment; consp(l); l = XCDR(l))
-      if (consp(XCAR(l)) && XCAR(XCAR(l)) == sym) {
+      if (consp(XCAR(l)) && eqp(XCAR(XCAR(l)), sym)) {
         for (Value p = XCDR(XCAR(l)); consp(p) && consp(XCDR(p)); p = XCDR(XCDR(p)))
-          if (XCAR(p) == prop) return XCAR(XCDR(p));
+          if (eqp(XCAR(p), prop)) return XCAR(XCDR(p));
         break;
       }
   }
@@ -582,6 +587,11 @@ void defvar_bool(const char* name, bool* storage) { defvar_fwd(name, storage, Fw
 
 // ---------------------------------------------------------------- functions
 Value indirect_function(Value f) {
+  {
+    extern bool symbols_with_pos_enabled_flag;
+    extern bool symbol_with_pos_p(Value);
+    if (symbols_with_pos_enabled_flag && !symbolp(f) && symbol_with_pos_p(f)) [[unlikely]] f = bare_symbol_or_signal(f);
+  }
   for (int guard = 0; symbolp(f) && !nilp(f); ++guard) {
     if (guard > 100) xsignal1(Qcyclic_function_indirection, f);
     f = xsymbol(f)->function;
@@ -631,6 +641,16 @@ Value funcall(Value fn, Value* args, int64_t n) {
       VecLike* v = xvec(fn);
       if (v->type == PVec::Closure) return call_closure(fn, args, n);
       if (v->type == PVec::Subr) return call_subr(static_cast<Subr*>(v), args, n);
+      {
+        // eval.c funcall_general: SYMBOLP is true of a symbol with position
+        // when symbols-with-pos-enabled.
+        extern bool symbols_with_pos_enabled_flag;
+        extern bool symbol_with_pos_p(Value);
+        if (symbols_with_pos_enabled_flag && symbol_with_pos_p(fn)) {
+          fn = bare_symbol_or_signal(fn);
+          continue;
+        }
+      }
       xsignal1(Qinvalid_function, orig);
     }
     if (symbolp(fn)) {

@@ -8,7 +8,15 @@ namespace el {
 // Reads Lisp objects from text in Emacs internal encoding.
 class Reader {
  public:
-  Reader(std::string_view text, bool multibyte, size_t pos = 0) : s_(text), pos_(pos), multibyte_(multibyte) {}
+  Reader(std::string_view text, bool multibyte, size_t pos = 0) : s_(text), pos_(pos), multibyte_(multibyte) {
+    // read-positioning-symbols arms the next Reader constructed.
+    if (locate_next) { locate_syms_ = true; locate_next = false; }
+  }
+  // lread.c locate_syms: read symbols as symbols-with-position. Set just
+  // before constructing the Reader that should do it; POS_BASE is the
+  // position of text index 0 (a buffer position, or 0 for strings).
+  static inline bool locate_next = false;
+  void set_pos_base(int64_t base) { pos_base_ = base; }
   // Returns false at end of input (after skipping whitespace/comments).
   bool next(Value* out);
   Value read_one();        // signals end-of-file if empty
@@ -25,6 +33,11 @@ class Reader {
   size_t pos_;
   bool multibyte_;
   bool skip_shorthand_ = false;   // next symbol was read with #_
+  bool locate_syms_ = false;
+  int64_t pos_base_ = 0;
+  size_t cp_byte_ = 0;    // incremental byte -> char index cache
+  int64_t cp_char_ = 0;
+  int64_t char_index_at(size_t byte);
   struct Label { int64_t n; Value placeholder; Value obj; bool done; };
   std::vector<Label>* labels_ = nullptr;
 

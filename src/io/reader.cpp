@@ -121,6 +121,16 @@ int64_t Reader::char_pos() const {
   return count_chars(reinterpret_cast<const uint8_t*>(s_.data()), int64_t(pos_));
 }
 
+// Char index of BYTE, advancing a cache: symbol positions are asked for in
+// increasing order while reading, so the whole read stays linear.
+int64_t Reader::char_index_at(size_t byte) {
+  if (!multibyte_) return int64_t(byte);
+  if (byte < cp_byte_) { cp_byte_ = 0; cp_char_ = 0; }
+  cp_char_ += count_chars(reinterpret_cast<const uint8_t*>(s_.data()) + cp_byte_, int64_t(byte - cp_byte_));
+  cp_byte_ = byte;
+  return cp_char_;
+}
+
 void Reader::skip_ws() {
   for (;;) {
     int c = peek();
@@ -485,6 +495,7 @@ Value Reader::read_atom(int first) {
   std::string tok;
   bool escaped = false;
   pos_--;
+  size_t start_byte = pos_;
   for (;;) {
     int c = peek();
     if (delimiter(c)) break;
@@ -519,7 +530,12 @@ Value Reader::read_atom(int first) {
     if (expand_shorthand(tok, &longhand)) tok = std::move(longhand);
   }
   skip_shorthand_ = false;
-  return intern(tok);
+  Value sym = intern(tok);
+  if (locate_syms_ && !nilp(sym)) [[unlikely]] {
+    extern Value make_symbol_with_pos(Value sym, Value pos);
+    return make_symbol_with_pos(sym, make_fixnum(pos_base_ + char_index_at(start_byte)));
+  }
+  return sym;
 }
 
 Value Reader::read_radix(int base) {
@@ -572,7 +588,10 @@ Value Reader::read_hash() {
     case '\'': return list2(Qfunction, read0());
     case '(': {
       // Propertized string #("str" START END PROPS ...)
+      bool saved = locate_syms_;
+      locate_syms_ = false;
       Value l = read_list(')');
+      locate_syms_ = saved;
       Value s = car(l);
       check_string(s);
       Value copy = make_string(xstring(s)->sv(), xstring(s)->multibyte());
@@ -580,7 +599,10 @@ Value Reader::read_hash() {
       return copy;
     }
     case '[': {
+      bool saved = locate_syms_;
+      locate_syms_ = false;
       Value v = read_vector_items(']');
+      locate_syms_ = saved;
       Vector* vv = xvector(v);
       {
         // lread.c bytecode_from_rev_list: ARGLIST, CODE, CONSTANTS, DEPTH...
@@ -605,7 +627,10 @@ Value Reader::read_hash() {
     }
     case 's': {
       if (get() != '(') invalid("#s");
+      bool saved = locate_syms_;
+      locate_syms_ = false;
       Value l = read_list(')');
+      locate_syms_ = saved;
       if (car(l) == Qhash_table) return make_hash_table_from_read(cdr(l));
       int64_t n = list_length(l);
       if (n == 0) invalid("#s");
@@ -631,7 +656,11 @@ Value Reader::read_hash() {
       bool sub = false;
       if (peek() == '^') { ++pos_; sub = true; }
       if (get() != '[') invalid("#^");
-      return make_char_table_from_vector(read_vector_items(']'), sub);
+      bool saved = locate_syms_;
+      locate_syms_ = false;
+      Value items = read_vector_items(']');
+      locate_syms_ = saved;
+      return make_char_table_from_vector(items, sub);
     }
     case ':': {
       std::string tok;
@@ -802,11 +831,12 @@ EL_INIT(init_reader) {
   });
   // (lread--substitute-object-in-subtree OBJECT PLACEHOLDER COMPLETED):
   // replace PLACEHOLDER by OBJECT everywhere inside OBJECT.
-  // lread.c read-positioning-symbols. elispp keeps symbols bare: the byte
-  // compiler then reports warnings at the position of the current form
-  // instead of the exact symbol, and every primitive's SYMBOLP/EQ stays a
-  // tag check.
+  // lread.c read-positioning-symbols: like `read', but symbols other than
+  // nil come back as symbols with position (offset in a string, buffer
+  // position in a buffer).
   DEFUN("read-positioning-symbols", (Opt<Value> stream) -> Value {
+    Reader::locate_next = true;
+    struct Reset { ~Reset() { Reader::locate_next = false; } } reset;
     return stream ? funcall_lisp(Q<"read">, {*stream}) : funcall_lisp(Q<"read">, {});
   });
   DEFUN("lread--substitute-object-in-subtree", (Value object, Value placeholder, Value completed) -> Value {

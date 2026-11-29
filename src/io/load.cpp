@@ -425,6 +425,9 @@ EL_INIT(init_load) {
   defvar_lisp("load-source-file-function", Qnil);
   defvar_lisp("byte-boolean-vars", Qnil);
   defvar_lisp("values", Qnil);
+  // lread.c: `values' is not declared special, so it can be a lexical
+  // variable name (cl-pairlis, rx--expand-template).
+  xsymbol(Q<"values">)->special = false;
   defvar_lisp("noninteractive", Qt);
   defvar_lisp("command-line-args", Qnil);
   defvar_lisp("command-line-args-left", Qnil);

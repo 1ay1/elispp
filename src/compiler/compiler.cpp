@@ -1113,7 +1113,48 @@ Value compile_deferred(NDeferred* n) {
 }
 
 // ---------------------------------------------------------------- top level
+// With symbols-with-pos-enabled, Emacs's evaluator treats a symbol with
+// position as its bare symbol everywhere (SYMBOLP/EQ). elispp's compiler
+// checks bare tags, so eval compiles a copy with positions stripped from
+// the code; the contents of `quote' forms are kept as they are, so quoted
+// data still carries its positions. Only runs while the byte compiler has
+// the flag bound.
+extern bool symbols_with_pos_enabled_flag;
+bool symbol_with_pos_p(Value v);
+Value symbol_with_pos_sym(Value v);
+static Value strip_code_positions(Value x, int depth) {
+  if (symbol_with_pos_p(x)) return symbol_with_pos_sym(x);
+  if (!consp(x) || depth > 2000) return x;
+  Value head = XCAR(x);
+  if (symbol_with_pos_p(head)) head = symbol_with_pos_sym(head);
+  if (head == Qquote) return cons(head, XCDR(x));
+  Value out = Qnil, tail = Qnil;
+  GcRoot k1(out);
+  Value l = x;
+  int64_t n = 0;
+  for (; consp(l) && n < 100000; l = XCDR(l), ++n) {
+    Value cell = cons(strip_code_positions(XCAR(l), depth + 1), Qnil);
+    if (nilp(tail)) out = cell; else xcons(tail)->cdr = cell;
+    tail = cell;
+  }
+  if (!nilp(tail)) xcons(tail)->cdr = symbol_with_pos_p(l) ? symbol_with_pos_sym(l) : l;
+  return out;
+}
+static bool has_code_positions(Value x, int depth) {
+  if (symbol_with_pos_p(x)) return true;
+  if (!consp(x) || depth > 2000) return false;
+  Value head = XCAR(x);
+  if (symbol_with_pos_p(head)) return true;
+  if (head == Qquote) return false;
+  int64_t n = 0;
+  for (Value l = x; consp(l) && n < 100000; l = XCDR(l), ++n)
+    if (has_code_positions(XCAR(l), depth + 1)) return true;
+  return false;
+}
+
 Value compile_and_eval(Value form, Value lexical) {
+  if (symbols_with_pos_enabled_flag && has_code_positions(form, 0)) [[unlikely]]
+    form = strip_code_positions(form, 0);
   if (symbolp(form)) {
     if (consp(lexical)) {
       for (Value l = lexical; consp(l); l = XCDR(l)) {

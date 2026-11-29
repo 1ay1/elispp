@@ -181,6 +181,16 @@ EL_INIT(init_indent) {
     return v == 0 ? Qnil : v == 1 ? Qt : make_fixnum(2);
   });
   DEFUN("line-number-display-width", (Opt<Value> pixelwise) -> int64_t { return 0; });
+  // xdisp.c, as on a text terminal (1 line = 1 pixel, no bidi reordering,
+  // no continuation lines without a window). Hosts with a real display
+  // redefine these.
+  DEFUN("line-pixel-height", () -> int64_t { return 1; });
+  DEFUN("current-bidi-paragraph-direction", (Opt<Value> buffer) -> Value {
+    Value bv = buffer ? funcall_lisp(Q<"get-buffer">, {*buffer}) : current_buffer_value();
+    Value d = nilp(bv) ? Qnil : funcall_lisp(Q<"buffer-local-value">, {Q<"bidi-paragraph-direction">, bv});
+    return d == Q<"right-to-left"> ? d : Q<"left-to-right">;
+  });
+  DEFUN("display--line-is-continued-p", () -> Value { return Qnil; });
   DEFUN("vertical-motion", (Value lines, Opt<Value> window, Opt<Value> cur_col) -> int64_t {
     // Without a display, a screen line is a buffer line.
     int64_t n = fixnump(lines) ? xfixnum(lines) : as<Fixnum>(car(cdr(lines))).get();

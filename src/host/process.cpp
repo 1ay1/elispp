@@ -1087,6 +1087,12 @@ EL_INIT_PRIO(init_process, 150) {
   });
   DEFUN("process-query-on-exit-flag", (Value p) -> bool { return proc(p)->query_on_exit; });
   DEFUN("set-process-query-on-exit-flag", (Value p, Value f) -> Value { proc(p)->query_on_exit = !nilp(f); return f; });
+  // process.c: kept per process; elispp's decoders do not consult it.
+  DEFUN("set-process-inherit-coding-system-flag", (Value p, Value f) -> Value {
+    proc(p)->inherit_coding = !nilp(f);
+    return f;
+  });
+  DEFUN("process-inherit-coding-system-flag", (Value p) -> bool { return proc(p)->inherit_coding; });
   DEFUN("process-coding-system", (Value p) -> Value {
     ProcObj* x = proc(p);
     return cons(x->coding, x->encode_coding);

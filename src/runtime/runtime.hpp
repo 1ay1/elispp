@@ -158,7 +158,11 @@ extern char* c_stack_limit;
 
 // ------------------------------------------------------------ helpers
 inline void check_list(Value x) { if (!listp(x)) wrong_type(Qlistp, x); }
-inline void check_symbol(Value x) { if (!symbolp(x)) wrong_type(Qsymbolp, x); }
+[[gnu::cold]] Value bare_symbol_or_signal(Value v);   // runtime/symwithpos.cpp
+// lisp.h CHECK_SYMBOL: with symbols-with-pos-enabled a symbol with position
+// is replaced by its bare symbol.
+inline void check_symbol(Value& x) { if (!symbolp(x)) [[unlikely]] x = bare_symbol_or_signal(x); }
+inline void check_symbol(const Value& x) { if (!symbolp(x)) [[unlikely]] (void)bare_symbol_or_signal(x); }
 inline void check_string(Value x) { if (!stringp(x)) wrong_type(Qstringp, x); }
 inline void check_fixnum(Value x) { if (!fixnump(x)) wrong_type(Qfixnump, x); }
 inline Value car(Value x) { if (consp(x)) return XCAR(x); if (nilp(x)) return Qnil; wrong_type(Qlistp, x); }

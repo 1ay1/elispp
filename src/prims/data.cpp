@@ -297,9 +297,25 @@ Value nthcdr_value(Value n, Value list) {
 }
 Value nth_value(Value n, Value list) { return car(nthcdr_value(n, list)); }
 
+extern bool symbols_with_pos_enabled_flag;
+bool symbols_with_pos_eq(Value a, Value b);
+// lisp.h EQ for list searches: plain identity unless symbols-with-pos-enabled.
+[[gnu::always_inline]] static inline bool lisp_eq(Value a, Value b) {
+  if (a == b) return true;
+  return symbols_with_pos_enabled_flag && symbols_with_pos_eq(a, b);
+}
+
 Value memq_value(Value x, Value l) {
   TailCheck tc(l);
   Value t = l;
+  if (symbols_with_pos_enabled_flag) [[unlikely]] {
+    for (; consp(t); t = XCDR(t)) {
+      if (lisp_eq(XCAR(t), x)) return t;
+      tc.step(XCDR(t));
+    }
+    tc.end(t);
+    return Qnil;
+  }
   for (; consp(t); t = XCDR(t)) {
     if (XCAR(t) == x) return t;
     tc.step(XCDR(t));
@@ -310,6 +326,15 @@ Value memq_value(Value x, Value l) {
 Value assq_value(Value x, Value l) {
   TailCheck tc(l);
   Value t = l;
+  if (symbols_with_pos_enabled_flag) [[unlikely]] {
+    for (; consp(t); t = XCDR(t)) {
+      Value e = XCAR(t);
+      if (consp(e) && lisp_eq(XCAR(e), x)) return e;
+      tc.step(XCDR(t));
+    }
+    tc.end(t);
+    return Qnil;
+  }
   for (; consp(t); t = XCDR(t)) {
     Value e = XCAR(t);
     if (consp(e) && XCAR(e) == x) return e;
@@ -477,7 +502,12 @@ EL_INIT(init_data) {
   DEFUN("bare-symbol-p", (Value a) -> bool { return symbolp(a); });
 
   DEFUN("keywordp", (Value a) -> bool {
-    return symbolp(a) && xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':');
+    if (!symbolp(a)) {
+      extern bool symbol_with_pos_p(Value);
+      if (!(symbols_with_pos_enabled_flag && symbol_with_pos_p(a))) return false;
+      a = bare_symbol_or_signal(a);
+    }
+    return xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':');
   });
   DEFUN("stringp", (Value a) -> bool { return stringp(a); });
   DEFUN("vectorp", (Value a) -> bool { return vectorp(a); });

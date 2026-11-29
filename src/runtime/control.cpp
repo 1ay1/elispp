@@ -179,7 +179,11 @@ static Value func_arity(Value f) {
   xsignal1(Qinvalid_function, orig);
 }
 
+extern bool symbols_with_pos_enabled_flag;
+bool symbols_with_pos_eq(Value a, Value b);
+bool symbol_with_pos_p(Value v);
 static bool functionp(Value f) {
+  if (symbols_with_pos_enabled_flag && symbol_with_pos_p(f)) [[unlikely]] f = bare_symbol_or_signal(f);
   if (symbolp(f) && !nilp(f)) {
     f = indirect_function(f);
     if (consp(f) && XCAR(f) == Qautoload) {
@@ -189,7 +193,12 @@ static bool functionp(Value f) {
   }
   if (subrp(f)) return xsubr(f)->max_args != UNEVALLED;
   if (closurep(f)) return true;
-  if (consp(f)) return XCAR(f) == Qlambda || XCAR(f) == Qclosure;
+  if (consp(f)) {
+    Value h = XCAR(f);
+    if (h == Qlambda || h == Qclosure) return true;
+    // eval.c FUNCTIONP uses EQ, which sees through positions when enabled.
+    return symbols_with_pos_enabled_flag && (symbols_with_pos_eq(h, Qlambda) || symbols_with_pos_eq(h, Qclosure));
+  }
   return false;
 }
 
@@ -494,6 +503,7 @@ EL_INIT_PRIO(init_control, 20) {
   });
   DEFUN("autoload-do-load", (Value fundef, Opt<Value> name, Opt<Value> macro_only) -> Value {
     if (!consp(fundef) || !(XCAR(fundef) == Qautoload)) return fundef;
+    if (name && !nilp(*name)) check_symbol(*name);
     Value kind = car(cdr(cdr(cdr(cdr(fundef)))));
     if (macro_only && *macro_only == Qmacro && !(kind == Qt || kind == Qmacro)) return fundef;
     static const bool trace = std::getenv("ELISPP_TRACE_LOAD") != nullptr;
