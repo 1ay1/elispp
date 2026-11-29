@@ -722,7 +722,15 @@ EL_INIT(init_lists) {
     if (subs) put(f, Q<"subfeatures">, *subs);
     Value cll = find_symbol_value(Qcurrent_load_list);
     if (!(cll == Qunbound)) set_internal(Qcurrent_load_list, cons(cons(Qprovide, f), cll));
-    // after-load-alist hooks are run by `load`.
+    // fns.c Fprovide: run the feature's eval-after-load functions (file-name
+    // regexps are run by do-after-load-evaluation at the end of `load').
+    for (Value l = find_symbol_value(Q<"after-load-alist">); consp(l); l = XCDR(l))
+      if (consp(XCAR(l)) && XCAR(XCAR(l)) == f.value()) {
+        Value fns = XCDR(XCAR(l));
+        GcRoot keep(fns);
+        for (Value p = fns; consp(p); p = XCDR(p)) funcall_lisp(XCAR(p), {});
+        break;
+      }
     return f;
   });
   DEFUN("sxhash-eq", (Value x) -> int64_t { return int64_t(sxhash_eq(x) & uint64_t(MOST_POSITIVE_FIXNUM)); });
