@@ -22,7 +22,9 @@ int64_t upcase_char(int64_t c);
 int syntax_class_of(int64_t c);
 Value char_table_ref_value(Value ct, int64_t c);
 Value syntax_entry_of(int64_t c);
-void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vector<int64_t>& cs);
+void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vector<int64_t>& cs,
+                          int64_t rstart = 0, int64_t rend = 0);
+void casify_unchanged(BufferObj* b, int64_t start, int64_t end);
 int64_t scan_words(int64_t from, int64_t count);   // prims/fns_extra.cpp (-1: none)
 
 namespace {
@@ -247,12 +249,16 @@ int64_t casify_region(case_action flag, Value b, Value e) {
     }
   }
   int64_t added = int64_t(out.size()) - int64_t(src.size());
-  if (first < 0) return end;
+  if (first < 0) {
+    // casify_region: modify_text and the undo records happen regardless.
+    casify_unchanged(buf, start, end);
+    return end;
+  }
   // The changed span [start+first, start+last) in the new text corresponds
   // to [start+first, start+last-added) in the old.
   int64_t old_from = start + first, old_to = start + last - added;
   std::vector<int64_t> repl(out.begin() + first, out.begin() + last);
-  replace_buffer_chars(buf, old_from, old_to, repl);
+  replace_buffer_chars(buf, old_from, old_to, repl, start, end);
   return end + added;
 }
 

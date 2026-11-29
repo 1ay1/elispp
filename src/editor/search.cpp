@@ -160,7 +160,8 @@ static Value substitute_newtext(Value newtext, bool literal, const std::vector<i
   return chars_to_string(out);
 }
 
-static Value apply_case(Value text, const std::vector<int64_t>& matched) {
+static int case_action_of(const std::vector<int64_t>& matched) {
+  // 0 = none, 1 = all caps, 2 = capitalize initials.
   bool some_lower = false, some_upper = false, some_nonupper_initial = false, some_multi = false;
   int64_t prev = '\n';
   for (int64_t c : matched) {
@@ -177,9 +178,17 @@ static Value apply_case(Value text, const std::vector<int64_t>& matched) {
     }
     prev = c;
   }
-  if (!some_lower && some_multi) return funcall_lisp(Q<"upcase">, {text});
-  if (!some_nonupper_initial && some_multi) return funcall_lisp(Q<"upcase-initials">, {text});
-  if (!some_nonupper_initial && some_upper) return funcall_lisp(Q<"upcase">, {text});
+  if (!some_lower && some_multi) return 1;
+  if (!some_nonupper_initial && some_multi) return 2;
+  if (!some_nonupper_initial && some_upper) return 1;
+  return 0;
+}
+
+static Value apply_case(Value text, const std::vector<int64_t>& matched) {
+  switch (case_action_of(matched)) {
+    case 1: return funcall_lisp(Q<"upcase">, {text});
+    case 2: return funcall_lisp(Q<"upcase-initials">, {text});
+  }
   return text;
 }
 
@@ -196,6 +205,7 @@ static Value replace_match(Value newtext, Value fixedcase, Value literal, Value 
   std::vector<int64_t> subj = is_string ? string_to_chars(string) : std::vector<int64_t>{};
   if (is_string && (a > int64_t(subj.size()) || e > int64_t(subj.size()))) args_out_of_range(make_fixnum(a), make_fixnum(e));
   Value rep = substitute_newtext(newtext, !nilp(literal), subj, is_string, string);
+  int case_action = 0;
   if (nilp(fixedcase)) {
     std::vector<int64_t> matched;
     if (is_string) matched.assign(subj.begin() + a, subj.begin() + e);
@@ -203,7 +213,8 @@ static Value replace_match(Value newtext, Value fixedcase, Value literal, Value 
       BufferObj* b = current_buffer();
       for (int64_t k = a; k < e; ++k) matched.push_back(int64_t(b->text[size_t(k - 1)]));
     }
-    rep = apply_case(rep, matched);
+    if (is_string) rep = apply_case(rep, matched);
+    else case_action = case_action_of(matched);
   }
   if (is_string) {
     std::vector<int64_t> out(subj.begin(), subj.begin() + a);
@@ -215,6 +226,9 @@ static Value replace_match(Value newtext, Value fixedcase, Value literal, Value 
   int64_t delta = xstring(rep)->size - (e - a);
   extern void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, bool run_hooks, bool inherit);
   replace_range_string(b, a, e, rep, true, false);
+  int64_t newpoint = a + xstring(rep)->size;
+  if (case_action == 1) funcall_lisp(Q<"upcase-region">, {make_fixnum(a), make_fixnum(newpoint), Qnil});
+  else if (case_action == 2) funcall_lisp(Q<"upcase-initials-region">, {make_fixnum(a), make_fixnum(newpoint), Qnil});
   // Adjust match data like Emacs's update_search_regs.
   int64_t newend = a + xstring(rep)->size;
   for (size_t k = 0; k + 1 < match_regs.size(); k += 2) {

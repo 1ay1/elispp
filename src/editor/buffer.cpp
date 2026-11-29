@@ -184,16 +184,30 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   modify_end(b, from, from, n);
 }
 
+void casify_unchanged(BufferObj* b, int64_t start, int64_t end) {
+  modify_begin(b, start, end);
+  Value text = text_to_string(b, start, end, true);
+  GcRoot keep(text);
+  record_delete(b, start, text);
+  record_insert(b, start, end - start);
+  ++b->modiff;
+  b->chars_modiff = b->modiff;
+  b->modified = true;
+}
+
 // insdel.c replace_range (as casefiddle uses it): replace [FROM, TO) with
 // CS. Same length: text properties, markers and point stay; otherwise the
 // old text is deleted and the new inserted, markers after TO shift.
-// Change hooks and undo see one change covering [FROM, TO).
-void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vector<int64_t>& cs) {
+// casify_region: before-change sees [RSTART, REND) and undo records that
+// whole region; after-change sees only the changed span.
+void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vector<int64_t>& cs,
+                          int64_t rstart, int64_t rend) {
   int64_t oldlen = to - from, newlen = int64_t(cs.size());
-  modify_begin(b, from, to);
-  Value text = text_to_string(b, from, to, true);
+  if (rstart <= 0) { rstart = from; rend = to; }
+  modify_begin(b, rstart, rend);
+  Value text = text_to_string(b, rstart, rend, true);
   GcRoot keep(text);
-  record_delete(b, from, text);
+  record_delete(b, rstart, text);
   std::u32string ins;
   ins.reserve(cs.size());
   for (int64_t c : cs) ins.push_back(char32_t(c));
@@ -218,7 +232,7 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
     });
   }
   for_each_sharer(b, [&](BufferObj* o) { o->modiff = b->modiff; o->chars_modiff = b->chars_modiff; });
-  record_insert(b, from, newlen);
+  record_insert(b, rstart, (rend - rstart) + newlen - oldlen);
   notify_change(b, from, to, from + newlen);
   modify_end(b, from, from + newlen, oldlen);
 }
@@ -245,7 +259,8 @@ void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, b
   ins.reserve(cs.size());
   for (int64_t c : cs) ins.push_back(char32_t(c));
   b->text.replace(size_t(from - 1), size_t(oldlen), ins);
-  // Undo: the insertion first, so undoing deletes before re-inserting.
+  // insdel.c: record the insertion first (after the deletion), so undo
+  // deletes the new text before restoring the old.
   if (!nilp(deletion)) {
     record_insert(b, from + oldlen, newlen);
     record_delete(b, from, deletion);
@@ -809,6 +824,15 @@ EL_INIT_PRIO(init_buffers, 30) {
       std::erase(bo->indirects, ib);
     }
     if (!bo->live) return Qnil;
+    // Windows showing it get another buffer (window.el), before another
+    // buffer becomes current.
+    if (!nilp(funcall_lisp(Q<"fboundp">, {intern("replace-buffer-in-windows")})))
+      funcall_lisp(intern("replace-buffer-in-windows"), {buf});
+    if (!bo->live) return Qt;
+    if (current_buffer_v == buf) {
+      Value other = funcall_lisp(Q<"other-buffer">, {buf, Qnil, Qnil});
+      if (!(other == buf) && pvecp(other, PVec::Buffer)) current_buffer_v = other;
+    }
     if (buffer_current_in_thread(buf, true)) return Qnil;
     {
       // Unlock this buffer's file, if it is locked.
@@ -816,6 +840,18 @@ EL_INIT_PRIO(init_buffers, 30) {
       unlock_buffer_file(bo, buf);
     }
     threads_buffer_killed(buf);
+    {
+      // replace_buffer_in_windows_safely: no window may keep showing it.
+      Value wl = funcall_lisp(Q<"window-list-1">, {Qnil, Qt, Qt});
+      GcRoot kw(wl);
+      Value other = Qnil;
+      GcRoot ko(other);
+      for (Value l = wl; consp(l); l = XCDR(l))
+        if (funcall_lisp(Q<"window-buffer">, {XCAR(l)}) == buf) {
+          if (nilp(other)) other = funcall_lisp(Q<"other-buffer">, {buf, Qnil, Qnil});
+          if (!(other == buf)) funcall_lisp(Q<"set-window-buffer">, {XCAR(l), other});
+        }
+    }
     bo->live = false;
     bo->last_name = bo->name;
     if (bo->base) std::erase(bo->base->indirects, bo);
