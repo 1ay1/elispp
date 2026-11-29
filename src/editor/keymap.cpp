@@ -1341,6 +1341,12 @@ static Value describe_buffer_bindings(Value buffer, Value prefix, Value menus) {
 }
 
 // ------------------------------------------------------------ primitives
+// For the command loop (editor/commandloop.cpp): keyboard.c follow_key.
+Value follow_key(Value keymap, Value key) { return access_keymap(get_keymap(keymap, false, true), key, true, false); }
+bool keymapp_value(Value m) { return keymapp(m); }
+Value get_keymap_value(Value m, bool error_if_not, bool autoload) { return get_keymap(m, error_if_not, autoload); }
+Value access_keymap_value(Value map, Value idx, bool t_ok, bool noinherit) { return access_keymap(map, idx, t_ok, noinherit); }
+
 EL_INIT(init_keymap) {
   staticpro(&current_global_map);
   staticpro(&mouse_events);

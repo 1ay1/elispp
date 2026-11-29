@@ -334,7 +334,6 @@ EL_INIT(init_callint) {
   defvar_lisp("mouse-leave-buffer-hook", Qnil);
   defvar_lisp("this-original-command", Qnil);
   defvar_lisp("real-this-command", Qnil);
-  defvar_lisp("num-input-keys", make_fixnum(0));
 
   DEFUN("prefix-numeric-value", (Value raw) -> Value { return prefix_numeric(raw); });
   DEFUN("funcall-interactively", (Value fn, Rest r) -> Value {

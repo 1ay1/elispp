@@ -110,8 +110,6 @@ EL_INIT(init_misc) {
   DEFUN("internal-set-alternative-font-family-alist", (Value a) -> Value { return a; });
   DEFUN("internal-set-alternative-font-registry-alist", (Value a) -> Value { return a; });
   DEFUN("char-resolve-modifiers", (Value c) -> Value { return c; });
-  DEFUN("this-command-keys", () -> Value { return make_string("", false); });
-  DEFUN("this-command-keys-vector", () -> Value { return make_vector(0, Qnil); });
   DEFUN("current-idle-time", () -> Value { return Qnil; });
   DEFUN("waiting-for-user-input-p", () -> bool { return false; });
   DEFUN("daemonp", () -> bool { return false; });

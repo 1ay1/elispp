@@ -1025,14 +1025,6 @@ EL_INIT_PRIO(init_buffers, 30) {
     delete_range(cur(), x, y);
     return s;
   });
-  DEFUN("delete-char", (Int64 n, Opt<Value> kill) -> Value {
-    BufferObj* b = cur();
-    int64_t e = b->pt + n;
-    if (e > b->zv) xsignal0(Q<"end-of-buffer">);
-    if (e < b->begv) xsignal0(Q<"beginning-of-buffer">);
-    delete_range(b, b->pt, e);
-    return Qnil;
-  });
   DEFUN("erase-buffer", () -> Value {
     BufferObj* b = cur();
     b->begv = 1;

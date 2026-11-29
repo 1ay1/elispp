@@ -31,16 +31,22 @@ void Host::message(std::string_view text) {
   fflush(stderr);
 }
 
+static bool batch_input_eof = false;
+
 std::optional<Value> Host::read_event(double timeout_s) {
   flush_output();
+  if (batch_input_eof) return std::nullopt;
   if (timeout_s >= 0) {
     pollfd p{0, POLLIN, 0};
     if (poll(&p, 1, int(timeout_s * 1000)) <= 0) return std::nullopt;
   }
   unsigned char c;
-  if (::read(0, &c, 1) != 1) return std::nullopt;
+  ssize_t r = ::read(0, &c, 1);
+  if (r == 0) batch_input_eof = true;
+  if (r != 1) return std::nullopt;
   return make_fixnum(c);
 }
+bool host_input_eof() { return batch_input_eof; }
 
 Value Host::selected_frame() { return Qnil; }
 Value Host::selected_window() { return Qnil; }
@@ -154,31 +160,146 @@ static void barf_if_interaction_inhibited() {
   if (!nilp(find_symbol_value(Q<"inhibit-interaction">))) xsignal0(Q<"inhibited-interaction">);
 }
 
-// Pop the next event from unread-command-events, if any. (t . EV) means EV
-// is recorded as if typed; (no-record . EV) means it is not (read_char).
-static std::optional<Value> take_unread_event() {
-  Value unread = find_symbol_value(Q<"unread-command-events">);
-  if (!consp(unread)) return std::nullopt;
-  set_internal(Q<"unread-command-events">, XCDR(unread));
-  Value c = XCAR(unread);
-  if (consp(c) && XCAR(c) == Qt) {
-    c = XCDR(c);
-    record_char(c);
-  } else if (consp(c) && XCAR(c) == Q<"no-record">) {
-    c = XCDR(c);
-  }
-  set_internal(Q<"last-input-event">, c);
-  return c;
-}
-
 static bool timers_pending() {
   return consp(find_symbol_value(Q<"timer-list">)) || consp(find_symbol_value(Q<"timer-idle-list">));
+}
+
+// ------------------------------------------------------------ keyboard state
+// this_command_keys, the keyboard macro being defined, the executing macro.
+static GcVec* this_command_keys;
+int64_t this_command_key_count = 0, this_single_command_key_start = 0;
+static GcVec* kbd_macro_buffer;
+static size_t kbd_macro_end = 0;   // chars [0, end) belong to the macro; the rest are this command's
+int64_t executing_kbd_macro_index = 0;
+
+void add_command_key(Value key) {
+  if (int64_t(this_command_keys->size()) <= this_command_key_count) this_command_keys->resize(size_t(this_command_key_count) + 1);
+  (*this_command_keys)[size_t(this_command_key_count++)] = key;
+}
+Value this_command_keys_vector(int64_t from, int64_t to) {
+  if (from < 0) from = 0;
+  if (to < from) to = from;
+  Value v = make_vector(to - from, Qnil);
+  for (int64_t i = from; i < to; ++i) xvector(v)->items()[i - from] = (*this_command_keys)[size_t(i)];
+  return v;
+}
+void record_command_in_lossage(Value cmd) { record_char(cons(Qnil, cmd)); }
+
+static bool defining_kbd_macro() {
+  Value d = find_symbol_value(Q<"defining-kbd-macro">);
+  return !nilp(d) && !(d == Qunbound);
+}
+static Value executing_kbd_macro() {
+  Value m = find_symbol_value(Q<"executing-kbd-macro">);
+  return m == Qunbound ? Qnil : m;
+}
+void store_kbd_macro_char(Value c) {
+  if (defining_kbd_macro()) kbd_macro_buffer->push_back(c);
+}
+void finalize_kbd_macro_chars() { kbd_macro_end = kbd_macro_buffer->size(); }
+void cancel_kbd_macro_events() { kbd_macro_buffer->resize(kbd_macro_end); }
+void kbd_macro_start(Value initial) {
+  kbd_macro_buffer->clear();
+  if (!nilp(initial)) {
+    bool cvt = stringp(initial);
+    int64_t len = xfixnum(length_value(initial));
+    for (int64_t i = 0; i < len; ++i) {
+      Value c = aref_value(initial, make_fixnum(i));
+      if (cvt && fixnump(c) && (xfixnum(c) & 0x80)) c = make_fixnum(0x8000000 | (xfixnum(c) & ~int64_t(0x80)));
+      kbd_macro_buffer->push_back(c);
+    }
+  }
+  kbd_macro_end = kbd_macro_buffer->size();
+}
+Value kbd_macro_finish() {
+  Value v = make_vector(int64_t(kbd_macro_end), Qnil);
+  for (size_t i = 0; i < kbd_macro_end; ++i) xvector(v)->items()[i] = (*kbd_macro_buffer)[i];
+  return v;
+}
+bool at_end_of_macro_p() {
+  Value m = executing_kbd_macro();
+  return m == Qt || executing_kbd_macro_index >= xfixnum(length_value(m));
+}
+
+// Record an input event: recent-keys (unless from a macro), the macro
+// being defined (record_char).
+static void record_input_char(Value c) {
+  if (nilp(executing_kbd_macro())) {
+    extern int64_t num_nonmacro_input_events;
+    store_kbd_macro_char(c);
+    record_char(c);
+    ++num_nonmacro_input_events;
+  }
+}
+
+// keyboard.c read_char, without menus/echo: unread-command-events, then the
+// executing keyboard macro, then the host. Records the event in
+// this-command-keys unless it is a reread. Returns nil on timeout, t at the
+// end of an executing macro when COMMANDFLAG (the command loop exits then).
+Value read_char(bool commandflag, double timeout) {
+  Value c;
+  bool reread = false;
+  Value unread = find_symbol_value(Q<"unread-command-events">);
+  if (consp(unread)) {
+    set_internal(Q<"unread-command-events">, XCDR(unread));
+    c = XCAR(unread);
+    if (consp(c) && XCAR(c) == Qt) {
+      c = XCDR(c);
+      record_input_char(c);
+    } else {
+      if (consp(c) && XCAR(c) == Q<"no-record">) c = XCDR(c);
+      reread = true;
+    }
+  } else if (!nilp(executing_kbd_macro()) && !at_end_of_macro_p()) {
+    Value m = executing_kbd_macro();
+    c = aref_value(m, make_fixnum(executing_kbd_macro_index));
+    if (stringp(m) && fixnump(c) && (xfixnum(c) & 0x80) && xfixnum(c) <= 0xff)
+      c = make_fixnum(0x8000000 | (xfixnum(c) & ~int64_t(0x80)));
+    ++executing_kbd_macro_index;
+  } else if (!nilp(executing_kbd_macro()) && commandflag) {
+    return Qt;
+  } else {
+    extern bool special_events_possible();
+    extern bool handle_special_events();
+    extern bool wait_events_for_sleep(double);
+    using clock = std::chrono::steady_clock;
+    auto end = clock::now() + std::chrono::duration<double>(timeout < 0 ? 1e9 : timeout);
+    std::optional<Value> ev;
+    // While waiting, timers and process filters run (and may push
+    // unread-command-events); special events go through special-event-map.
+    while (special_events_possible() || timers_pending()) {
+      handle_special_events();
+      if (consp(find_symbol_value(Q<"unread-command-events">))) return read_char(commandflag, timeout);
+      if ((ev = host().read_event(0))) break;
+      if (timeout < 0 && elispp::host_input_eof())
+        xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));
+      double rem = std::chrono::duration<double>(end - clock::now()).count();
+      if (rem <= 0) return Qnil;
+      wait_events_for_sleep(std::min(rem, 0.05));
+      if (consp(find_symbol_value(Q<"unread-command-events">))) return read_char(commandflag, timeout);
+    }
+    if (!ev) {
+      double rem = timeout < 0 ? -1.0 : std::max(0.0, std::chrono::duration<double>(end - clock::now()).count());
+      ev = host().read_event(rem);
+      // Batch Emacs at EOF on stdin can never get input again: rather than
+      // waiting forever, signal like read_minibuf_noninteractive does.
+      if (!ev && rem < 0 && elispp::host_input_eof()) xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));
+    }
+    if (!ev) return Qnil;
+    c = *ev;
+    record_input_char(c);
+  }
+  if (!reread || this_command_key_count == 0) add_command_key(c);
+  set_internal(Q<"last-input-event">, c);
+  return c;
 }
 
 EL_INIT(init_host) {
   staticpro(&elispp::current_message);
   staticpro(&recent_keys);
   recent_keys = make_vector(lossage_limit, Qnil);
+  this_command_keys = new GcVec;
+  kbd_macro_buffer = new GcVec;
   defvar_lisp("redisplay-dont-pause", Qt);
   defvar_lisp("inhibit-redisplay", Qnil);
   defvar_lisp("unread-command-events", Qnil);
@@ -226,36 +347,8 @@ EL_INIT(init_host) {
   DEFUN("sit-for-internal-placeholder", () -> Value { return Qnil; });
   DEFUN("read-event", (Opt<Value> prompt, Opt<Value> inherit, Opt<Value> timeout) -> Value {
     barf_if_interaction_inhibited();
-    if (std::optional<Value> ev = take_unread_event()) return *ev;
     if (prompt && stringp(*prompt)) host().message(xstring(*prompt)->sv());
-    extern bool special_events_possible();
-    extern bool handle_special_events();
-    extern bool wait_events_for_sleep(double);
-    using clock = std::chrono::steady_clock;
-    double tmo = timeout ? seconds_arg(*timeout) : -1.0;
-    auto end = clock::now() + std::chrono::duration<double>(tmo < 0 ? 1e9 : tmo);
-    // read_char: while waiting, timers and process filters run (and may push
-    // unread-command-events); special events go through special-event-map
-    // without ending the read.
-    while (special_events_possible() || timers_pending()) {
-      handle_special_events();
-      if (std::optional<Value> ev = take_unread_event()) return *ev;
-      if (std::optional<Value> ev = host().read_event(0)) {
-        record_char(*ev);
-        set_internal(Q<"last-input-event">, *ev);
-        return *ev;
-      }
-      double rem = std::chrono::duration<double>(end - clock::now()).count();
-      if (rem <= 0) return Qnil;
-      wait_events_for_sleep(std::min(rem, 0.05));
-      if (std::optional<Value> ev = take_unread_event()) return *ev;
-    }
-    double rem = tmo < 0 ? -1.0 : std::max(0.0, std::chrono::duration<double>(end - clock::now()).count());
-    std::optional<Value> ev = host().read_event(rem);
-    if (!ev) return Qnil;
-    record_char(*ev);
-    set_internal(Q<"last-input-event">, *ev);
-    return *ev;
+    return read_char(false, timeout ? seconds_arg(*timeout) : -1.0);
   });
   DEFUN("read-char", (Opt<Value> prompt, Opt<Value> inherit, Opt<Value> timeout) -> Value {
     barf_if_interaction_inhibited();

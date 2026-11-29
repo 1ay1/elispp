@@ -234,6 +234,11 @@ static void overlay_hooks_after(BufferObj* b, int64_t start, int64_t end, int64_
 void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change, int64_t* preserve) {
   CurrentBuffer cb(b);
   barf_if_read_only(b, start);
+  // run_undoable_change: undo-auto tracks changed buffers and boundaries.
+  if (undo_enabled()) {
+    static Value fn = intern("undo-auto--undoable-change");
+    if (!nilp(xsymbol(fn)->function)) funcall_lisp(fn, {});
+  }
   check_text_read_only(b, start, end);
   if (hooks_inhibited()) return;
   lock_buffer_file_if_unmodified(b);
