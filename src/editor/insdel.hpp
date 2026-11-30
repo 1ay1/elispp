@@ -11,6 +11,11 @@ struct MarkerObj;
 // insertion). text_change=false for property-only changes.
 void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change = true, int64_t* preserve = nullptr);
 void modify_end(BufferObj* b, int64_t start, int64_t end, int64_t oldlen, bool text_change = true);
+void signal_after_change(BufferObj* b, int64_t start, int64_t end, int64_t oldlen);
+// editfns.c in-place same-length substitution of the char at POS (the
+// caller ran modify_begin and bumps modiff): undo via record_change when
+// RECORD_UNDO, tree-sitter and embedder notification. No change hooks.
+void buffer_set_char(BufferObj* b, int64_t pos, int64_t c, bool record_undo);
 
 void record_insert(BufferObj* b, int64_t beg, int64_t len);
 void record_delete(BufferObj* b, int64_t beg, Value text);

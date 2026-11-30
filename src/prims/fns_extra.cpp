@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <cmath>
 #include "editor/buffer.hpp"
+#include "editor/insdel.hpp"
 #include "libs/treesit.hpp"
 #include "prims/chartab.hpp"
 #include "prims/defun.hpp"
@@ -24,6 +25,7 @@ bool bool_vector_p(Value v);
 int64_t bool_vector_size(Value v);
 bool bool_vector_ref(Value v, int64_t i);
 void bool_vector_set(Value v, int64_t i, bool b);
+void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, bool run_hooks, bool inherit);
 int arith_cmp(Value a, Value b);
 int syntax_class_of(int64_t c);
 
@@ -311,18 +313,44 @@ EL_INIT(init_fns_extra) {
     return 0;
   });
   DEFUN("subst-char-in-region", (Value a, Value b, Char from, Char to, Opt<Value> noundo) -> Value {
+    // editfns.c: before-change sees [first match, END) once, every
+    // substitution is a record_change, after-change sees the span from the
+    // first to the last substituted char. NOUNDO disables undo and locking.
     BufferObj* bo = current_buffer();
-    int64_t s = position_arg(a), e = position_arg(b);
-    for (int64_t p = s; p < e; ++p)
-      if (int64_t(bo->text[size_t(p - 1)]) == from.get()) {
-        // editfns.c: record each substituted char as a change.
-        TsEdit tse = treesit_pre_change(bo, p, p + 1);
-        bo->text[size_t(p - 1)] = char32_t(to.get());
-        treesit_text_changed(bo);
-        treesit_post_change(bo, tse, p + 1);
+    size_t depth = specpdl.size();
+    if (noundo && !nilp(*noundo)) {
+      specbind(Q<"buffer-undo-list">, Qt);
+      specbind(Q<"buffer-file-name">, Qnil);
+    }
+    bool undo = !noundo || nilp(*noundo);
+    int64_t changed = 0, last_changed = 0;
+    for (bool restart = true; restart;) {
+      restart = false;
+      int64_t s = position_arg(a), e = position_arg(b);
+      if (s > e) std::swap(s, e);
+      if (s < bo->begv || e > bo->zv) args_out_of_range(a, b);
+      for (int64_t p = s; p < e; ++p) {
+        if (int64_t(bo->text[size_t(p - 1)]) != from.get()) continue;
+        if (changed < 0) changed = p;
+        else if (!changed) {
+          changed = -1;
+          modify_begin(bo, p, e);
+          ++bo->modiff;
+          bo->chars_modiff = bo->modiff;
+          bo->modified = true;
+          if (!undo) {
+            if (bo->save_modiff == bo->modiff - 1) bo->save_modiff = bo->modiff;
+            if (bo->autosave_modiff == bo->modiff - 1) bo->autosave_modiff = bo->modiff;
+          }
+          restart = true;  // the hooks may have changed the buffer
+          break;
+        }
+        buffer_set_char(bo, p, to.get(), undo);
+        last_changed = p + 1;
       }
-    ++bo->modiff;
-    bo->chars_modiff = bo->modiff;
+    }
+    if (changed > 0) signal_after_change(bo, changed, last_changed, last_changed - changed);
+    unbind_to(depth);
     return Qnil;
   });
   DEFUN("translate-region-internal", (Value a, Value b, Value table) -> int64_t {
@@ -332,7 +360,6 @@ EL_INIT(init_fns_extra) {
     BufferObj* bo = current_buffer();
     int64_t s = position_arg(a), e = position_arg(b), n = 0;
     if (s > e) std::swap(s, e);
-    int64_t saved_pt = bo->pt;
     auto lookup = [&](int64_t c) -> Value {
       if (stringp(table)) return c < xstring(table)->size ? make_fixnum(string_char_at(table, c)) : Qnil;
       return aref_value(table, make_fixnum(c));
@@ -342,23 +369,25 @@ EL_INIT(init_fns_extra) {
       if (fixnump(to)) chars.push_back(xfixnum(to));
       else if (vectorp(to)) for (uint64_t k = 0; k < xvector(to)->size; ++k) chars.push_back(xfixnum(xvector(to)->items()[k]));
       else if (stringp(to)) chars = string_to_chars(to);
-      bo->pt = p;
-      funcall_lisp(Q<"delete-region">, {make_fixnum(p), make_fixnum(p + len)});
-      bo->pt = p;
-      funcall_lisp(Q<"insert">, {chars_to_string(chars)});
+      // editfns.c: replace_range (one hooked change; point/markers as insdel.c).
+      replace_range_string(bo, p, p + len, chars_to_string(chars), true, false);
       n += int64_t(chars.size());
       return int64_t(chars.size());
     };
+    // editfns.c: modify_text on the whole region (before-change once),
+    // then each same-length substitution is record_change + after-change.
+    modify_begin(bo, s, e);
+    ++bo->modiff;
+    bo->chars_modiff = bo->modiff;
+    bo->modified = true;
     for (int64_t p = s; p < e;) {
       int64_t c = int64_t(bo->text[size_t(p - 1)]);
       Value t = lookup(c);
       if (fixnump(t)) {
         if (xfixnum(t) != c) {
-          TsEdit tse = treesit_pre_change(bo, p, p + 1);
-          bo->text[size_t(p - 1)] = char32_t(xfixnum(t));
-          treesit_text_changed(bo);
-          treesit_post_change(bo, tse, p + 1);
-          ++n; ++bo->modiff; bo->chars_modiff = bo->modiff;
+          buffer_set_char(bo, p, xfixnum(t), true);
+          signal_after_change(bo, p, p + 1, 1);
+          ++n;
         }
         ++p;
         continue;
@@ -391,7 +420,6 @@ EL_INIT(init_fns_extra) {
       }
       ++p;
     }
-    bo->pt = std::min(saved_pt, bo->zv);
     return n;
   });
   DEFUN("char-equal-placeholder", () -> Value { return Qnil; });

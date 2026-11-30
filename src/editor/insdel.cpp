@@ -280,6 +280,11 @@ void modify_end(BufferObj* b, int64_t start, int64_t end, int64_t oldlen, bool t
   ++b->modiff;
   if (text_change) b->chars_modiff = b->modiff;
   b->modified = true;
+  signal_after_change(b, start, end, oldlen);
+}
+
+// insdel.c signal_after_change: after-change-functions and overlay hooks only.
+void signal_after_change(BufferObj* b, int64_t start, int64_t end, int64_t oldlen) {
   if (hooks_inhibited()) { if (pending_ov_buf == b) { pending_ov_hooks = Qnil; pending_ov_buf = nullptr; } return; }
   CurrentBuffer cb(b);
   run_change_hook(Q<"after-change-functions">, {make_fixnum(start), make_fixnum(end), make_fixnum(oldlen)});

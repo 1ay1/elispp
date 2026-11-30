@@ -199,6 +199,20 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   modify_end(b, from, from, n);
 }
 
+void buffer_set_char(BufferObj* b, int64_t pos, int64_t c, bool record_undo) {
+  if (record_undo) {
+    Value text = text_to_string(b, pos, pos + 1, true);
+    GcRoot keep(text);
+    record_delete(b, pos, text);
+    record_insert(b, pos, 1);
+  }
+  TsEdit tse = treesit_pre_change(b, pos, pos + 1);
+  b->text[size_t(pos - 1)] = char32_t(c);
+  treesit_text_changed(b);
+  treesit_post_change(b, tse, pos + 1);
+  notify_change(b, pos, pos + 1, pos + 1);
+}
+
 void casify_unchanged(BufferObj* b, int64_t start, int64_t end) {
   modify_begin(b, start, end);
   Value text = text_to_string(b, start, end, true);
