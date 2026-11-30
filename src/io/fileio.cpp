@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <random>
 #include "editor/buffer.hpp"
 #include "editor/regex.hpp"
@@ -466,37 +467,49 @@ EL_INIT(init_fileio) {
   });
   DEFUN("next-read-file-uses-dialog-p", () -> bool { return false; });
   DEFUN("invocation-directory", () -> Value { return find_symbol_value(Q<"invocation-directory">); });
+  // fileio.c Fsubstitute_in_file_name (the handler is dispatched by
+  // filenames.cpp).  Environment variables are substituted by env.el's
+  // substitute-env-in-file-name.
   DEFUN("substitute-in-file-name", (Str f) -> Value {
-    // $VAR, ${VAR}, $$ like fileio.c; `//' or `/~' restart the file name.
-    std::string s = str(f), out;
-    for (size_t i = 0; i < s.size(); ++i) {
-      if (s[i] == '$' && i + 1 < s.size()) {
-        if (s[i + 1] == '$') { out.push_back('$'); ++i; continue; }
-        size_t j = i + 1;
-        std::string name;
-        if (s[j] == '{') {
-          size_t k = s.find('}', j);
-          if (k == std::string::npos) error("Missing \"}\" in environment-variable substitution");
-          name = s.substr(j + 1, k - j - 1);
-          j = k + 1;
-        } else {
-          while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == '_')) name.push_back(s[j++]);
-        }
-        if (name.empty()) { out.push_back('$'); continue; }
-        Value v = funcall_lisp(Q<"getenv">, {make_string_auto(name)});
-        if (stringp(v)) out += str(v);
-        else out += s.substr(i, j - i);
-        i = j - 1;
-        continue;
-      }
-      out.push_back(s[i]);
+    auto user_homedir = [](std::string_view name) -> bool {
+      size_t len = 0;
+      while (len < name.size() && name[len] != '/') ++len;
+      if (len == 0) return false;
+      std::string u(name.substr(0, len));
+      passwd* pw = getpwnam(u.c_str());
+      return pw && !(pw->pw_dir && pw->pw_dir[0] != '/');
+    };
+    auto absolute_p = [&](std::string_view s) {
+      return !s.empty() && (s[0] == '/' || (s[0] == '~' && (s.size() == 1 || s[1] == '/' || user_homedir(s.substr(1)))));
+    };
+    // search_embedded_absfilename: offset of an absolute name after a `/'.
+    auto embedded = [&](std::string_view s) -> size_t {
+      for (size_t p = 1; p < s.size(); ++p)
+        if (s[p - 1] == '/' && absolute_p(s.substr(p))) return p;
+      return std::string_view::npos;
+    };
+    Value filename = f;
+    bool mb = xstring(filename)->multibyte();
+    std::string_view nm = xstring(filename)->sv();
+    if (size_t p = embedded(nm); p != std::string_view::npos)
+      return funcall_lisp(Q<"substitute-in-file-name">, {make_string(std::string(nm.substr(p)), mb)});
+    bool substituted = false;
+    if (!nilp(funcall_lisp(Q<"fboundp">, {Q<"substitute-env-in-file-name">}))) {
+      Value tmp = funcall_lisp(Q<"substitute-env-in-file-name">, {filename});
+      if (!stringp(tmp)) wrong_type(Qstringp, tmp);
+      if (!(tmp == filename)) substituted = true;
+      filename = tmp;
     }
-    for (size_t i = out.size(); i-- > 1;)
-      if (out[i - 1] == '/' && (out[i] == '/' || out[i] == '~')) { out = out.substr(i); break; }
-    return make_string_auto(out);
+    if (!substituted) return filename;
+    GcRoot keep(filename);
+    std::string_view x = xstring(filename)->sv();
+    size_t start = 0;
+    for (size_t p; (p = embedded(x.substr(start))) != std::string_view::npos;) start += p;
+    if (start == 0) return filename;
+    return make_string(std::string(x.substr(start)), xstring(filename)->multibyte());
   });
   DEFUN("insert-file-contents", (Str f, Opt<Value> visit, Opt<Value> beg, Opt<Value> end, Opt<Value> replace) -> Value {
-    extern bool read_file(const std::string& path, std::string* out);
+    extern bool read_file_raw(const std::string& path, std::string* out);
     std::string text;
     std::string p = expand(f);
     struct stat st;
@@ -521,7 +534,7 @@ EL_INIT(init_fileio) {
       }
       close(fd);
       ranged = false;
-    } else if (!exists || !read_file(p, &text)) {
+    } else if (!exists || !read_file_raw(p, &text)) {
       if (visit) {
         funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
         // fileio.c: visiting a missing file records the NONEXISTENT modtime.
@@ -599,16 +612,64 @@ EL_INIT(init_fileio) {
     Value s = decode_coding_for_file(make_string(text, false), coding);
     GcRoot keep(s);
     Value used = find_symbol_value(Q<"last-coding-system-used">);
-    if (replace) funcall_lisp(Q<"erase-buffer">, {});
-    bool was_empty = current_buffer()->text.empty();
+    bool replacing = replace && !nilp(*replace);
+    int64_t replaced_middle = -1;   // REPLACE: chars actually inserted
+    std::function<void()> restore_pt;
+    GcRoot ptroot(Qnil);
+    if (replacing && current_buffer()->multibyte) {
+      // fileio.c: REPLACE keeps the text that already matches at the start
+      // and end of the accessible portion and only replaces the middle, so
+      // markers and point outside it stay put and an unchanged file doesn't
+      // modify the buffer.  Point inside the middle keeps its relative place.
+      BufferObj* b = current_buffer();
+      std::vector<int64_t> nc = string_to_chars(s);
+      int64_t begv = b->begv, zv = b->zv;
+      size_t n_old = size_t(zv - begv), pre = 0, suf = 0;
+      while (pre < n_old && pre < nc.size() && int64_t(b->text[size_t(begv - 1) + pre]) == nc[pre]) ++pre;
+      while (suf < n_old - pre && suf < nc.size() - pre &&
+             int64_t(b->text[size_t(zv - 2) - suf]) == nc[nc.size() - 1 - suf])
+        ++suf;
+      int64_t ds = begv + int64_t(pre), de = zv - int64_t(suf);
+      int64_t oldpt = b->pt;
+      Value ptm = funcall_lisp(Q<"point-marker">, {});
+      ptroot.v = ptm;
+      size_t depth = specpdl.size();
+      if (visit) specbind(Q<"inhibit-read-only">, Qt);
+      // Inserting while visiting makes the buffer more like the file:
+      // no supersession prompt (fileio.c binds buffer-file-name to nil).
+      if (visit && b->begv == 1 && b->zv == int64_t(b->text.size()) + 1) specbind(Q<"buffer-file-name">, Qnil);
+      if (de > ds) funcall_lisp(Q<"delete-region">, {make_fixnum(ds), make_fixnum(de)});
+      int64_t mid = int64_t(nc.size() - pre - suf);
+      if (mid > 0) {
+        funcall_lisp(Q<"goto-char">, {make_fixnum(ds)});
+        funcall_lisp(Q<"insert">, {funcall_lisp(Q<"substring">, {s, make_fixnum(int64_t(pre)),
+                                                                  make_fixnum(int64_t(nc.size() - suf))})});
+      }
+      unbind_to(depth);
+      // fileio.c: point stays at the start of the inserted text while the
+      // coding/format hooks run; restore_point_unwind puts it back after.
+      funcall_lisp(Q<"goto-char">, {make_fixnum(ds)});
+      restore_pt = [ptm, oldpt, ds, de, mid] {
+        funcall_lisp(Q<"goto-char">, {ptm});
+        funcall_lisp(Q<"set-marker">, {ptm, Qnil});
+        if (mid > 0 && oldpt > ds && oldpt <= de) {
+          double growth = double(mid) / double(de - ds);
+          funcall_lisp(Q<"goto-char">, {make_fixnum(ds + int64_t(growth * double(oldpt - ds)))});
+        }
+      };
+      replaced_middle = mid;
+    } else if (replacing) {
+      funcall_lisp(Q<"erase-buffer">, {});
+    }
+    bool was_empty = replacing || current_buffer()->text.empty();
     Value pt = funcall_lisp(Q<"point">, {});
-    {
+    if (replaced_middle < 0) {
       size_t depth = specpdl.size();
       specbind(Q<"inhibit-read-only">, visit ? Qt : find_symbol_value(Q<"inhibit-read-only">));
       funcall_lisp(Q<"insert">, {s});
       unbind_to(depth);
+      funcall_lisp(Q<"goto-char">, {pt});
     }
-    funcall_lisp(Q<"goto-char">, {pt});
     if (visit) {
       // Emacs: a visiting insert leaves no undo history.
       if (!(find_symbol_value(Q<"buffer-undo-list">) == Qt)) funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, Qnil});
@@ -620,7 +681,7 @@ EL_INIT(init_fileio) {
       // Emacs also records the detected coding when inserting into an empty buffer.
       funcall_lisp(Q<"set">, {Q<"buffer-file-coding-system">, used});
     }
-    int64_t inserted = xstring(s)->size;
+    int64_t inserted = replaced_middle >= 0 ? replaced_middle : xstring(s)->size;
     Value visitv = visit.value_or(Qnil);
     auto check_inserted = [&](Value v) {
       BufferObj* b = current_buffer();
@@ -673,54 +734,213 @@ EL_INIT(init_fileio) {
       } catch (...) {
         funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, old_undo});
         unbind_to(depth);
+        if (restore_pt) restore_pt();
         throw;
       }
       funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, old_undo});
       unbind_to(depth);
     }
+    if (restore_pt) restore_pt();
     return list2(make_string_auto(p), make_fixnum(inserted));
   });
-  DEFUN("write-region", (Value start, Value end, Str file, Opt<Value> append, Opt<Value> visit, Opt<Value> lockname, Opt<Value> mustbenew) -> Value {
-    Value s = stringp(start) ? start
-              : nilp(start) ? funcall_lisp(Q<"buffer-substring-no-properties">, {funcall_lisp(Q<"point-min">, {}), funcall_lisp(Q<"point-max">, {})})
-                            : funcall_lisp(Q<"buffer-substring-no-properties">, {start, end});
-    GcRoot keep(s);
-    std::string p = expand(file);
-    if (mustbenew && !nilp(*mustbenew)) {
+  // fileio.c write_region (file-name handlers are dispatched by filenames.cpp).
+  DEFUN("write-region", (Value start, Value end, Str file, Opt<Value> append_, Opt<Value> visit_, Opt<Value> lockname_, Opt<Value> mustbenew_) -> Value {
+    extern bool auto_saving;
+    Value append = append_.value_or(Qnil), visit = visit_.value_or(Qnil);
+    Value lockname = lockname_.value_or(Qnil), mustbenew = mustbenew_.value_or(Qnil);
+    bool visiting = visit == Qt || stringp(visit);
+    bool quietly = !nilp(visit) && !visiting;
+    if (current_buffer()->base && visiting) error("Cannot do file visiting in an indirect buffer");
+    if (!nilp(start) && !stringp(start)) {
+      // validate_region
+      Value s = funcall_lisp(Q<"+">, {start}), e = funcall_lisp(Q<"+">, {end});
+      if (xfixnum(s) > xfixnum(e)) std::swap(s, e);
+      if (xfixnum(s) < current_buffer()->begv || xfixnum(e) > current_buffer()->zv)
+        xsignal2(Qargs_out_of_range, start, end);
+      start = s, end = e;
+    }
+    Value filename = funcall_lisp(Q<"expand-file-name">, {file, Qnil});
+    GcRoot keepfn(filename);
+    std::string p = str(filename);
+    if (!nilp(mustbenew) && mustbenew != Q<"excl">) {
+      // barf_or_query_if_file_exists (quick: y-or-n-p)
       struct stat st;
       if (stat(p.c_str(), &st) == 0) {
-        if (*mustbenew == Q<"excl">) xsignal2(Q<"file-already-exists">, make_string_auto("File already exists"), file);
-        Value q = funcall_lisp(Q<"yes-or-no-p">, {funcall_lisp(Q<"format-message">, {make_string_auto("File %s exists; overwrite anyway? "), file})});
-        if (nilp(q)) xsignal2(Q<"file-already-exists">, make_string_auto("File already exists"), file);
+        Value q = funcall_lisp(Q<"y-or-n-p">, {funcall_lisp(Q<"format-message">,
+            {make_string_auto("File %s already exists; overwrite anyway? "), filename})});
+        if (nilp(q)) xsignal2(Q<"file-already-exists">, make_string_auto("File already exists"), filename);
       }
     }
-    Value cstart = start, cend = end;
-    if (nilp(cstart)) {
-      cstart = make_fixnum(current_buffer()->begv);
-      cend = make_fixnum(current_buffer()->zv);
+    Value visit_file = stringp(visit) ? funcall_lisp(Q<"expand-file-name">, {visit, Qnil}) : filename;
+    GcRoot keepvf(visit_file);
+    if (nilp(lockname)) lockname = visit_file;
+    GcRoot keepln(lockname);
+
+    size_t count = specpdl.size();
+    extern Value save_state(int which);
+    record_unwind(SpecBinding::UnwindRestriction, save_state(1));
+    if (nilp(start)) funcall_lisp(Q<"widen">, {});
+    // build_annotations
+    specbind(Q<"write-region-annotation-buffers">, list1(current_buffer_value()));
+    Value given_buffer = current_buffer_value();
+    Value annotations = Qnil;
+    GcRoot keepann(annotations);
+    auto merge = [](Value a, Value b) {
+      std::vector<Value> v;
+      for (Value l = a; consp(l); l = XCDR(l)) v.push_back(XCAR(l));
+      for (Value l = b; consp(l); l = XCDR(l)) v.push_back(XCAR(l));
+      std::stable_sort(v.begin(), v.end(), [](Value x, Value y) {
+        return !nilp(funcall_lisp(Q<"car-less-than-car">, {x, y}));
+      });
+      Value r = Qnil;
+      for (size_t i = v.size(); i-- > 0;) r = cons(v[i], r);
+      return r;
+    };
+    if (!stringp(start)) {
+      Value original_buffer = current_buffer_value();
+      GcRoot keepob(original_buffer);
+      bool used_global = false;
+      Value fns = find_symbol_value(Q<"write-region-annotate-functions">);
+      GcRoot keepfns(fns);
+      for (Value l = fns; consp(l); l = XCDR(l)) {
+        if (XCAR(l) == Qt && !used_global) {
+          used_global = true;
+          l = cons(Qnil, funcall_lisp(Q<"append">, {funcall_lisp(Q<"default-value">, {Q<"write-region-annotate-functions">}), XCDR(l)}));
+          fns = l;
+          continue;
+        }
+        Value gb = current_buffer_value();
+        set_internal(Q<"write-region-annotations-so-far">, annotations);
+        Value res = funcall_lisp(XCAR(l), {start, end});
+        if (!(current_buffer_value() == gb)) {
+          set_internal(Q<"write-region-annotation-buffers">,
+                       cons(current_buffer_value(), find_symbol_value(Q<"write-region-annotation-buffers">)));
+          start = make_fixnum(current_buffer()->begv);
+          end = make_fixnum(current_buffer()->zv);
+          annotations = Qnil;
+        }
+        funcall_lisp(Q<"length">, {res});
+        annotations = merge(annotations, res);
+      }
+      Value fmt = find_symbol_value(auto_saving && find_symbol_value(Q<"buffer-auto-save-file-format">) != Qt
+                                        ? Q<"buffer-auto-save-file-format">
+                                        : Q<"buffer-file-format">);
+      GcRoot keepfmt(fmt);
+      int64_t i = 0;
+      for (Value l = fmt; consp(l); l = XCDR(l)) {
+        Value gb = current_buffer_value();
+        set_internal(Q<"write-region-annotations-so-far">, annotations);
+        Value res = funcall_lisp(Q<"format-annotate-function">,
+                                 {XCAR(l), start, end, original_buffer, make_fixnum(i++)});
+        if (!(current_buffer_value() == gb)) {
+          start = make_fixnum(current_buffer()->begv);
+          end = make_fixnum(current_buffer()->zv);
+          annotations = Qnil;
+        }
+        if (consp(res)) annotations = merge(annotations, res);
+      }
+      if (!(current_buffer_value() == given_buffer)) {
+        start = make_fixnum(current_buffer()->begv);
+        end = make_fixnum(current_buffer()->zv);
+      }
     }
-    Value coding = choose_write_coding_system(cstart, cend, file, append.value_or(Qnil), visit.value_or(Qnil),
-                                              lockname.value_or(Qnil));
+    if (nilp(start)) {
+      start = make_fixnum(current_buffer()->begv);
+      end = make_fixnum(current_buffer()->zv);
+    }
+    Value coding = choose_write_coding_system(start, end, filename, append, visit, lockname);
     GcRoot keepc(coding);
-    Value enc = funcall_lisp(Q<"encode-coding-string">, {s, coding});
     set_internal(Q<"last-coding-system-used">, coding);
-    std::string out(xstring(enc)->sv());
-    int64_t seek = append && fixnump(*append) ? xfixnum(*append) : -1;
-    FILE* fp = fopen(p.c_str(), seek >= 0 ? "r+b" : append && !nilp(*append) ? "ab" : "wb");
-    if (!fp && seek >= 0) fp = fopen(p.c_str(), "wb");
-    if (!fp) file_error("Opening output file", file, errno);
-    if (seek >= 0) fseek(fp, long(seek), SEEK_SET);
-    fwrite(out.data(), 1, out.size(), fp);
-    fclose(fp);
-    Value v = visit.value_or(Qnil);
-    if (v == Qt || stringp(v)) {
-      funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(stringp(v) ? expand(v) : p)});
-      funcall_lisp(Q<"set-visited-file-modtime">, {});
-      funcall_lisp(Q<"set-buffer-modified-p">, {Qnil});
+
+    // The text, with the annotations interspersed (a_write).
+    Value text = stringp(start) ? start
+                                : funcall_lisp(Q<"buffer-substring-no-properties">, {start, end});
+    GcRoot keept(text);
+    if (!stringp(start) && consp(annotations)) {
+      int64_t pos = xfixnum(start), stop = xfixnum(end);
+      Value pieces = Qnil;
+      for (Value l = annotations; consp(l); l = XCDR(l)) {
+        Value a = XCAR(l);
+        if (!consp(a) || !fixnump(XCAR(a))) continue;
+        int64_t at = std::clamp(xfixnum(XCAR(a)), pos, stop);
+        if (at > pos) pieces = cons(funcall_lisp(Q<"buffer-substring-no-properties">, {make_fixnum(pos), make_fixnum(at)}), pieces);
+        pos = at;
+        if (stringp(XCDR(a))) pieces = cons(XCDR(a), pieces);
+      }
+      if (stop > pos) pieces = cons(funcall_lisp(Q<"buffer-substring-no-properties">, {make_fixnum(pos), make_fixnum(stop)}), pieces);
+      text = funcall_lisp(Q<"apply">, {Q<"concat">, nreverse_list(pieces)});
     }
-    // Like Emacs: "Wrote FILE" unless VISIT is a non-t non-string or we're in batch.
-    if ((nilp(v) || v == Qt || stringp(v)) && nilp(find_symbol_value(Q<"noninteractive">)))
-      funcall_lisp(Q<"message">, {make_string_auto("Wrote %s"), make_string_auto(p)});
+    Value enc = funcall_lisp(Q<"encode-coding-string">, {text, coding, Qt});
+    GcRoot keepe(enc);
+    set_internal(Q<"last-coding-system-used">, coding);
+
+    bool file_locked = false;
+    if (!auto_saving) {
+      funcall_lisp(Q<"lock-file">, {lockname});
+      file_locked = true;
+    }
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC;
+    flags |= mustbenew == Q<"excl"> ? O_EXCL : !nilp(append) ? 0 : O_TRUNC;
+    bool seek = fixnump(append) || floatp(append);
+    if (!nilp(append) && !seek) flags |= O_APPEND;
+    int fd = open(p.c_str(), flags, 0666);
+    if (fd < 0) {
+      int err = errno;
+      if (file_locked) funcall_lisp(Q<"unlock-file">, {lockname});
+      file_error("Opening output file", filename, err);
+    }
+    if (seek) {
+      int64_t off = fixnump(append) ? xfixnum(append) : int64_t(xfloat(append));
+      if (lseek(fd, off < 0 ? 0 : off, off < 0 ? SEEK_END : SEEK_SET) < 0) {
+        int err = errno;
+        close(fd);
+        if (file_locked) funcall_lisp(Q<"unlock-file">, {lockname});
+        file_error("Setting file position", filename, err);
+      }
+    }
+    std::string_view out = xstring(enc)->sv();
+    bool ok = true;
+    int save_errno = 0;
+    for (size_t off = 0; off < out.size();) {
+      ssize_t w = write(fd, out.data() + off, out.size() - off);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) { ok = false; save_errno = errno; break; }
+      off += size_t(w);
+    }
+    struct stat st{};
+    bool have_mtime = false;
+    if (visiting) {
+      if (fstat(fd, &st) == 0) have_mtime = true;
+      else ok = false, save_errno = errno;
+    }
+    if (close(fd) < 0) ok = false, save_errno = errno;
+    // write-region-post-annotation-function in each annotation buffer.
+    for (Value bl = find_symbol_value(Q<"write-region-annotation-buffers">); consp(bl); bl = XCDR(bl)) {
+      if (nilp(funcall_lisp(Q<"buffer-live-p">, {XCAR(bl)}))) continue;
+      funcall_lisp(Q<"set-buffer">, {XCAR(bl)});
+      Value f = find_symbol_value(Q<"write-region-post-annotation-function">);
+      if (!nilp(f) && f != Qunbound && !nilp(funcall_lisp(Q<"functionp">, {f}))) funcall_lisp(f, {});
+    }
+    unbind_to(count);
+    if (file_locked) funcall_lisp(Q<"unlock-file">, {lockname});
+    if (have_mtime) {
+      BufferObj* b = current_buffer();
+      b->visited_modtime_sec = st.st_mtim.tv_sec;
+      b->visited_modtime_nsec = st.st_mtim.tv_nsec;
+      b->visited_modtime_size = st.st_size;
+    }
+    if (!ok) file_error("Write error", filename, save_errno);
+    if (visiting) {
+      BufferObj* b = current_buffer();
+      b->save_modiff = b->modiff;
+      b->modified = false;
+      funcall_lisp(Q<"set">, {Q<"buffer-saved-size">, make_fixnum(int64_t(b->text.size()))});
+      funcall_lisp(Q<"set">, {Q<"buffer-file-name">, visit_file});
+    } else if (quietly) {
+      return Qnil;
+    }
+    if (!auto_saving && nilp(find_symbol_value(Q<"noninteractive">)))
+      funcall_lisp(Q<"message">, {make_string_auto(seek ? "Updated %s" : !nilp(append) ? "Added to %s" : "Wrote %s"), visit_file});
     return Qnil;
   });
 }

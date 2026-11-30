@@ -59,7 +59,8 @@ struct Host {
 
   // Echo area. `text` is UTF-8 (raw bytes encoded as Emacs does).
   virtual void message(std::string_view text);
-  virtual void clear_message() {}
+  // Batch default: an empty line on stderr (xdisp.c message_to_stderr).
+  virtual void clear_message();
   virtual void ding() {}
 
   // Redisplay. `force` is true for (redisplay t). Return quickly: the

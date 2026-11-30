@@ -14,6 +14,7 @@
 #include "gc/heap.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
+#include "editor/buffer.hpp"
 
 namespace el {
 
@@ -214,7 +215,7 @@ struct HandledOp {
   int arg1, arg2;
   int kind;
 };
-static const HandledOp handled_ops[] = {
+static constexpr HandledOp handled_ops[] = {
     {"file-name-directory", 0, -1, 0},       {"file-name-nondirectory", 0, -1, 0},
     {"unhandled-file-name-directory", 0, -1, 0}, {"file-name-as-directory", 0, -1, 0},
     {"directory-file-name", 0, -1, 0},       {"substitute-in-file-name", 0, -1, 0},
@@ -242,6 +243,33 @@ static constexpr size_t NOPS = sizeof handled_ops / sizeof handled_ops[0];
 static SubrFn original_fn[NOPS];
 static Value op_symbol[NOPS];
 
+static constexpr size_t find_op(std::string_view name) {
+  for (size_t i = 0; i < NOPS; ++i)
+    if (std::string_view(handled_ops[i].name) == name) return i;
+  return NOPS;
+}
+static constexpr size_t WRITE_REGION_OP = find_op("write-region");
+
+// fileio.c write_region: after a handler did the work of a visiting write,
+// the buffer is unmodified and visits VISIT (or FILENAME).
+// CALL = (write-region START END FILENAME APPEND VISIT LOCKNAME MUSTBENEW).
+static Value write_region_via_handler(Value handler, GcVec& call) {
+  auto arg = [&](size_t i) { return i < call.size() ? call[i] : Qnil; };
+  Value visit = arg(5);
+  bool visiting = visit == Qt || stringp(visit);
+  BufferObj* b = current_buffer();
+  if (b->base && visiting) error("Cannot do file visiting in an indirect buffer");
+  Value visit_file = stringp(visit) ? expand_lisp(visit, Qnil) : arg(3);
+  GcRoot keep(visit_file);
+  Value val = funcall(handler, call.data(), int64_t(call.size()));
+  if (visiting) {
+    current_buffer()->save_modiff = current_buffer()->modiff;
+    current_buffer()->modified = false;
+    funcall_lisp(Q<"set">, {Q<"buffer-file-name">, visit_file});
+  }
+  return val;
+}
+
 template <size_t I>
 static Value dispatch(Value* args, int64_t n) {
   const HandledOp& op = handled_ops[I];
@@ -263,7 +291,18 @@ static Value dispatch(Value* args, int64_t n) {
       Value handler = find_file_name_handler(call[size_t(which)], op_symbol[I]);
       if (nilp(handler)) continue;
       call.insert(call.begin(), op_symbol[I]);
+      if constexpr (I == WRITE_REGION_OP) return write_region_via_handler(handler, call);
       return funcall(handler, call.data(), int64_t(call.size()));
+    }
+    // fileio.c write_region: if FILENAME has no handler, VISIT may have one.
+    if constexpr (I == WRITE_REGION_OP) {
+      if (n > 4 && stringp(args[4])) {
+        Value handler = find_file_name_handler(args[4], op_symbol[I]);
+        if (!nilp(handler)) {
+          call.insert(call.begin(), op_symbol[I]);
+          return write_region_via_handler(handler, call);
+        }
+      }
     }
   }
   return original_fn[I](args, n);
@@ -312,6 +351,19 @@ static Value expand_file_name_f(Value name, Value dflt) {
       Value h = find_file_name_handler(dv, Q<"expand-file-name">);
       if (!nilp(h)) {
         Value r = funcall_lisp(h, {Q<"expand-file-name">, name, dv});
+        if (stringp(r)) return r;
+        error("Invalid handler in `file-name-handler-alist'");
+      }
+    }
+    // fileio.c: a relative DEFAULT-DIRECTORY is expanded first; that may
+    // produce a remote name (the buffer's default-directory is remote), so
+    // the handlers get one last chance.
+    if (given && !(dflt == name) && !dir.empty() && dir[0] != '/') {
+      Value ed = expand_file_name_f(dflt, Qnil);
+      GcRoot keep(ed);
+      Value h = find_file_name_handler(ed, Q<"expand-file-name">);
+      if (!nilp(h)) {
+        Value r = funcall_lisp(h, {Q<"expand-file-name">, name, ed});
         if (stringp(r)) return r;
         error("Invalid handler in `file-name-handler-alist'");
       }

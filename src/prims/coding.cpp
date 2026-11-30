@@ -1377,6 +1377,9 @@ EL_INIT_PRIO(init_coding, 40) {
     }
     Value used;
     Value r = decode_bytes(bytes_of(s), c, &used);
+    // coding.c: an alias has its own id, so last-coding-system-used names
+    // the alias when decoding didn't settle on something else.
+    if (used == c.name && symbolp(coding)) used = coding;
     set_internal(Q<"last-coding-system-used">, used);
     if (buffer && !nilp(*buffer)) {
       // Insert at point of BUFFER; point stays before the inserted text.

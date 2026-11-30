@@ -24,6 +24,18 @@ namespace el {
 void flush_output();
 
 // ------------------------------------------------------------ files
+// The file's bytes as stored (insert-file-contents: decompression is
+// jka-compr's business).
+bool read_file_raw(const std::string& path, std::string* out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  *out = ss.str();
+  return true;
+}
+
+// For `load': lread.c reads .gz files through zlib.
 bool read_file(const std::string& path, std::string* out) {
   if (path.ends_with(".gz")) {
     gzFile f = gzopen(path.c_str(), "rb");
@@ -34,12 +46,7 @@ bool read_file(const std::string& path, std::string* out) {
     gzclose(f);
     return true;
   }
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return false;
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  *out = ss.str();
-  return true;
+  return read_file_raw(path, out);
 }
 
 static bool file_exists(const std::string& p) {

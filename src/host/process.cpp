@@ -677,16 +677,46 @@ static Value call_process(Value program, Value infile, Value dest, Value display
       ssize_t n = ::read(s.out_fd, buf, sizeof buf);
       if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
       pending.append(buf, size_t(n));
-      if (pending.size() > (1 << 20)) {   // insert incrementally for big outputs
-        size_t cut = pending.size();
-        while (cut > 0 && (static_cast<unsigned char>(pending[cut - 1]) & 0xC0) == 0x80) --cut;
-        if (cut > 0 && static_cast<unsigned char>(pending[cut - 1]) >= 0xC0) --cut;
-        insert_text(out_buffer, std::string_view(pending).substr(0, cut));
-        pending.erase(0, cut);
-      }
     }
-    if (!pending.empty()) insert_text(out_buffer, pending);
     close(s.out_fd);
+    // callproc.c: decode with coding-system-for-read, else the decoding part
+    // of find-operation-coding-system for call-process, else of
+    // default-process-coding-system; a unibyte buffer only gets EOL
+    // conversion (raw_text_coding_system).
+    Value saved = current_buffer_value();
+    auto var = [](const char* n) { Value v = find_symbol_value(intern(n)); return v == Qunbound ? Qnil : v; };
+    GcRoot keepsaved(saved);
+    if (out_buffer != Qt) funcall_lisp(Q<"set-buffer">, {out_buffer});
+    struct Restore {
+      Value b;
+      ~Restore() { if (!nilp(funcall_lisp(Q<"buffer-live-p">, {b}))) funcall_lisp(Q<"set-buffer">, {b}); }
+    } restore{saved};
+    Value val = var("coding-system-for-read");
+    if (nilp(val)) {
+      GcVec opargs;
+      opargs.push_back(Q<"call-process">);
+      opargs.push_back(program);
+      opargs.push_back(infile);
+      opargs.push_back(dest);
+      opargs.push_back(display);
+      for (int64_t i = 0; i < args.n; ++i) opargs.push_back(args[i]);
+      Value cs = funcall(Q<"find-operation-coding-system">, opargs.data(), int64_t(opargs.size()));
+      Value dpcs = var("default-process-coding-system");
+      val = consp(cs) ? XCAR(cs) : consp(dpcs) ? XCAR(dpcs) : Qnil;
+    }
+    funcall_lisp(Q<"check-coding-system">, {val});
+    if (nilp(val)) val = Q<"undecided">;
+    if (!current_buffer()->multibyte) val = funcall_lisp(Q<"coding-system-change-text-conversion">, {val, Q<"raw-text">});
+    GcRoot keepval(val);
+    Value raw = make_string(pending, false);
+    GcRoot keepraw(raw);
+    Value text = funcall_lisp(Q<"decode-coding-string">, {raw, val, Qt});
+    GcRoot keept(text);
+    Value used = var("last-coding-system-used");
+    if (xstring(text)->size > 0) funcall_lisp(Q<"insert">, {text});
+    set_internal(Q<"last-coding-system-used">, used);
+    if (!nilp(var("inherit-process-coding-system")) && !pending.empty())
+      funcall_lisp(Q<"after-insert-file-set-buffer-file-coding-system">, {make_fixnum(int64_t(pending.size()))});
   }
   int st;
   while (waitpid(s.pid, &st, 0) < 0 && errno == EINTR) {}

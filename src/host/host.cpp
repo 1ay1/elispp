@@ -31,6 +31,12 @@ void Host::message(std::string_view text) {
   fflush(stderr);
 }
 
+void Host::clear_message() {
+  flush_output();
+  fputc('\n', stderr);
+  fflush(stderr);
+}
+
 static bool batch_input_eof = false;
 
 std::optional<Value> Host::read_event(double timeout_s) {
@@ -195,13 +201,19 @@ static void message_dolog(Value s) {
 
 static Value message_impl(Rest r) {
   flush_delayed();
+  // xdisp.c: in batch mode messages go to stderr and never reach the echo
+  // area, so current-message stays nil; (message nil) prints an empty line
+  // unless cursor-in-echo-area.
+  bool batch = !nilp(find_symbol_value(Q<"noninteractive">));
   if (r.n == 0 || nilp(r[0])) {
     elispp::current_message = Qnil;
-    host().clear_message();
+    Value ciea = find_symbol_value(Q<"cursor-in-echo-area">);
+    Value inh = find_symbol_value(Q<"inhibit-message">);
+    if ((nilp(inh) || inh == Qunbound) && (!batch || nilp(ciea) || ciea == Qunbound)) host().clear_message();
     return Qnil;
   }
   Value s = Fformat(r.p, r.n, true);
-  elispp::current_message = s;
+  elispp::current_message = batch ? Qnil : s;
   message_dolog(s);
   Value inhibit = find_symbol_value(Q<"inhibit-message">);
   if (nilp(inhibit) || inhibit == Qunbound) host().message(xstring(s)->sv());

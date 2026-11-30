@@ -509,6 +509,25 @@ static Value initial_directory() {
   return make_string_auto(d);
 }
 
+// buffer.c per-buffer slots whose local flag index is -1: local in every
+// buffer, untouched by kill-all-local-variables (except the mode slots it
+// resets explicitly).  enable-multibyte-characters and buffer-undo-list
+// are handled separately.
+static const std::vector<Value>& always_local_slots() {
+  static std::vector<Value> v = [] {
+    std::vector<Value> r;
+    for (const char* n : {"buffer-file-name", "buffer-read-only", "buffer-saved-size", "buffer-backed-up",
+                          "buffer-auto-save-file-name", "major-mode", "local-minor-modes", "mode-name",
+                          "mark-active", "buffer-file-format", "buffer-auto-save-file-format",
+                          "point-before-scroll", "buffer-file-truename", "buffer-invisibility-spec",
+                          "buffer-display-count", "buffer-display-time"})
+      r.push_back(intern(n));
+    return r;
+  }();
+  return v;
+}
+static Value default_value_of(Value sym) { return default_value(sym); }
+
 static Value new_buffer(Value name) {
   auto* b = new BufferObj;
   b->name = name;
@@ -524,6 +543,15 @@ static Value new_buffer(Value name) {
     for (Value l = native_of<BufferObj>(current_buffer_v)->locals; consp(l); l = XCDR(l))
       if (XCAR(XCAR(l)) == Q<"default-directory">) { dir = XCDR(XCAR(l)); break; }
   b->locals = cons(cons(Q<"default-directory">, nilp(dir) ? initial_directory() : dir), b->locals);
+  // buffer.c: these per-buffer slots are always local in every buffer.
+  for (Value sym : always_local_slots()) {
+    if (xsymbol(sym)->redirect != Redirect::Localized) continue;
+    bool have = false;
+    for (Value l = b->locals; consp(l); l = XCDR(l)) if (XCAR(XCAR(l)) == sym) { have = true; break; }
+    if (have) continue;
+    Value d = sym == Q<"mode-name"> ? make_string_auto("Fundamental") : default_value_of(sym);
+    b->locals = nconc_append(b->locals, cons(sym, d == Qunbound ? Qnil : d));
+  }
   return v;
 }
 
@@ -687,6 +715,28 @@ EL_INIT_PRIO(init_buffers, 30) {
                         "cursor-face-highlight-nonselected-window", "buffer-local-minor-modes"}) {
     defvar_lisp(v, Qnil);
     make_localized(intern(v), true);
+  }
+  // Remaining always-local per-buffer slots (buffer.c DEFVAR_PER_BUFFER).
+  for (auto [n, d] : std::initializer_list<std::pair<const char*, Value>>{
+           {"buffer-backed-up", Qnil}, {"buffer-auto-save-file-name", Qnil}, {"local-minor-modes", Qnil},
+           {"buffer-auto-save-file-format", Qt}, {"buffer-display-count", make_fixnum(0)},
+           {"buffer-display-time", Qnil}}) {
+    Value sym = intern(n);
+    if (xsymbol(sym)->redirect != Redirect::Localized) {
+      defvar_lisp(n, d);
+      make_localized(sym, true);
+      set_default(sym, d);
+    }
+  }
+  for (Value l = buffer_list; consp(l); l = XCDR(l)) {
+    BufferObj* b = native_of<BufferObj>(XCAR(l));
+    for (Value sym : always_local_slots()) {
+      bool have = false;
+      for (Value m = b->locals; consp(m); m = XCDR(m)) if (XCAR(XCAR(m)) == sym) { have = true; break; }
+      if (have) continue;
+      Value d = sym == Q<"mode-name"> ? make_string_auto("Fundamental") : default_value_of(sym);
+      b->locals = nconc_append(b->locals, cons(sym, d == Qunbound ? Qnil : d));
+    }
   }
 
   DEFUN("current-buffer", () -> Value { return current_buffer_v; });
@@ -1233,21 +1283,61 @@ EL_INIT_PRIO(init_buffers, 30) {
     cur()->locals = nreverse_list(out);
     return s;
   });
+  // buffer.c Fkill_all_local_variables / reset_buffer_local_variables.
   DEFUN("kill-all-local-variables", (Opt<Value> all) -> Value {
-    // buffer.c reset_buffer_local_variables: watchers are notified before
-    // each local binding disappears (they still see the local value).
-    for (Value l = cur()->locals; consp(l); l = XCDR(l)) {
-      Value sym = XCAR(XCAR(l));
-      if (!symbolp(sym) || xsymbol(sym)->trap != Trap::Notify) continue;
-      if (!nilp(get(sym, Q<"permanent-local">)) && !(all && !nilp(*all))) continue;
-      Value w = get(sym, intern("watchers"));
-      GcRoot kw(w);
-      for (Value m = w; consp(m); m = XCDR(m)) funcall_lisp(XCAR(m), {sym, Qnil, intern("makunbound"), current_buffer_v});
-    }
+    funcall_lisp(Q<"run-hooks">, {Q<"change-major-mode-hook">});
+    Value kp = all.value_or(Qnil);
+    // permanent_too: 0 keep permanent locals, 1 kill all without watchers,
+    // 2 kill all and notify watchers.
+    int permanent_too = nilp(kp) ? 0 : (kp == Q<"permanent-local"> || kp == Q<"reset">) ? 1 : 2;
+    BufferObj* b = cur();
+    if (kp == Q<"reset">) funcall_lisp(Q<"set-buffer-modified-p">, {Qnil});
+    // The major mode and everything that depends on it.
+    b->keymap = Qnil;
+    b->case_table = Qnil;
+    auto is_slot = [](Value sym) {
+      return sym == Q<"major-mode"> || sym == Q<"mode-name"> || sym == Q<"buffer-invisibility-spec">;
+    };
     Value out = Qnil;
-    for (Value l = cur()->locals; consp(l); l = XCDR(l))
-      if (!nilp(get(XCAR(XCAR(l)), Q<"permanent-local">)) && !(all && !nilp(*all))) out = cons(XCAR(l), out);
-    cur()->locals = nreverse_list(out);
+    if (permanent_too != 1) {
+      for (Value l = b->locals; consp(l); l = XCDR(l)) {
+        Value sym = XCAR(XCAR(l));
+        if (!symbolp(sym) || xsymbol(sym)->trap != Trap::Notify) continue;
+        Value w = get(sym, intern("watchers"));
+        GcRoot kw(w);
+        for (Value m = w; consp(m); m = XCDR(m)) funcall_lisp(XCAR(m), {sym, Qnil, intern("makunbound"), current_buffer_v});
+      }
+    }
+    for (Value l = b->locals; consp(l); l = XCDR(l)) {
+      Value sym = XCAR(XCAR(l));
+      if (is_slot(sym)) continue;
+      if (std::find(always_local_slots().begin(), always_local_slots().end(), sym) != always_local_slots().end()) {
+        out = cons(XCAR(l), out);
+        continue;
+      }
+      Value prop = permanent_too ? Qnil : get(sym, Q<"permanent-local">);
+      if (nilp(prop)) continue;
+      if (prop == Q<"permanent-local-hook">) {
+        // A partially permanent hook: keep t and the functions that have a
+        // `permanent-local-hook' property.
+        Value list = XCDR(XCAR(l)), kept = Qnil;
+        if (!consp(list)) kept = list;
+        else {
+          for (; consp(list); list = XCDR(list)) {
+            Value e = XCAR(list);
+            if (e == Qt || (symbolp(e) && !nilp(get(e, Q<"permanent-local-hook">)))) kept = cons(e, kept);
+          }
+          kept = nreverse_list(kept);
+        }
+        out = cons(cons(sym, kept), out);
+        continue;
+      }
+      out = cons(XCAR(l), out);
+    }
+    out = cons(cons(Q<"buffer-invisibility-spec">, Qt), out);
+    out = cons(cons(Q<"mode-name">, make_string_auto("Fundamental")), out);
+    out = cons(cons(Q<"major-mode">, Q<"fundamental-mode">), out);
+    b->locals = nreverse_list(out);
     return Qnil;
   });
   DEFUN("local-variable-p", (Sym s, Opt<Value> buf) -> bool {
@@ -1277,6 +1367,9 @@ EL_INIT_PRIO(init_buffers, 30) {
     BufferObj* b = native_of<BufferObj>(buffer_arg(buf.value_or(Qnil)));
     Value r = Qnil;
     for (Value l = b->locals; consp(l); l = XCDR(l)) r = cons(cons(XCAR(XCAR(l)), XCDR(XCAR(l))), r);
+    // enable-multibyte-characters is a per-buffer slot kept in the buffer.
+    if (nilp(funcall_lisp(Q<"assq">, {Q<"enable-multibyte-characters">, r})))
+      r = cons(cons(Q<"enable-multibyte-characters">, b->multibyte ? Qt : Qnil), r);
     return nreverse_list(r);
   });
   DEFUN("buffer-local-boundp", (Sym s, Value buf) -> bool {
