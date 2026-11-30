@@ -189,7 +189,8 @@ static std::string status_message(ProcObj* p) {
     case ProcObj::St::Failed:
       return p->fail_msg.empty() ? "failed with code " + std::to_string(p->code) + "\n" : p->fail_msg;
     case ProcObj::St::Stop: return "stopped\n";
-    case ProcObj::St::Closed: return "deleted\n";
+    // process.c status_message: (exit 0) is "deleted" only for network processes.
+    case ProcObj::St::Closed: return conn ? "deleted\n" : "finished\n";
     case ProcObj::St::Open: return p->fail_msg.empty() ? "open\n" : p->fail_msg;
     case ProcObj::St::Listen: return "listen\n";
     case ProcObj::St::Connect: return "connect\n";
@@ -415,7 +416,7 @@ static double run_timers() {
 // timer. WAIT_PROC: return as soon as that process produced output.
 // Returns true if any process output was handled.
 static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) {
-  bool got = false;
+  bool got = false, draining = false;
   double deadline = timeout < 0 ? INFINITY : now_seconds() + timeout;
   for (;;) {
     double next_timer = run_timers();
@@ -486,7 +487,15 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     reap_children();
     if (status_notify()) got = true;
     if (wait_proc && (wait_proc->out_fd < 0 && wait_proc->reaped && !wait_proc->status_changed)) return got;
-    if (got && !wait_proc && timeout >= 0) return got;
+    if (got && !wait_proc && timeout >= 0) {
+      // process.c: having got output, wait_reading_process_output limits its
+      // timeout to READ_OUTPUT_DELAY_INCREMENT and loops once more, so timers
+      // that filters scheduled with (run-at-time 0 ...) run before returning.
+      if (draining) return got;
+      draining = true;
+      deadline = std::min(deadline, now_seconds() + 0.01);
+      continue;
+    }
     if (now_seconds() >= deadline) return got;
   }
 }
@@ -1289,26 +1298,36 @@ EL_INIT_PRIO(init_process, 150) {
       Value local = funcall_lisp(Q<"plist-get">, {x->contact, Q<":local">});
       if (stringp(local)) unlink(std::string(xstring(local)->sv()).c_str());
     }
+    // process.c: the sentinel runs only via status_notify, which walks
+    // process-list, and (for subprocesses) only while the process is still
+    // active, i.e. its termination hasn't been notified yet.  Deleting from
+    // inside the sentinel therefore doesn't recurse.
+    bool listed = std::find(processes.begin(), processes.end(), x->self) != processes.end();
+    bool was_running = listed &&
+        (x->kind != ProcObj::Kind::Real || x->status == ProcObj::St::Run ||
+         x->status == ProcObj::St::Stop || x->status_changed);
     if (x->pid > 0 && !x->reaped) {
       kill(x->pid, SIGKILL);
       int st;
       waitpid(x->pid, &st, 0);
       x->reaped = true;
-      x->status = ProcObj::St::Signal;
-      x->code = SIGKILL;
+      if (x->status != ProcObj::St::Exit && x->status != ProcObj::St::Signal) {
+        x->status = ProcObj::St::Signal;
+        x->code = SIGKILL;
+      }
     }
     if (x->in_fd >= 0) close(x->in_fd);
     if (x->out_fd >= 0 && x->out_fd != x->in_fd) close(x->out_fd);
     if (x->err_fd >= 0) close(x->err_fd);
     x->in_fd = x->out_fd = x->err_fd = -1;
-    bool was_running = !x->status_changed;
     if (x->kind == ProcObj::Kind::Real) {
-      x->status = ProcObj::St::Signal;
-      x->code = SIGKILL;
+      // A terminated process keeps its exit status.
+      if (x->status != ProcObj::St::Exit && x->status != ProcObj::St::Signal) {
+        x->status = ProcObj::St::Signal;
+        x->code = SIGKILL;
+      }
     } else {
-      // process.c: deleting a connection makes it (closed) with "deleted\n".
-      if (x->status == ProcObj::St::Exit || x->status == ProcObj::St::Closed || x->status == ProcObj::St::Failed)
-        was_running = false;
+      // process.c: deleting a connection makes it (exit 0), shown as closed.
       x->status = ProcObj::St::Closed;
     }
     std::erase(processes, x->self);
