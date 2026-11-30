@@ -1440,6 +1440,22 @@ EL_INIT_PRIO(init_coding, 40) {
     Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
     if (dest && !nilp(*dest)) return funcall_lisp(Q<"decode-coding-string">, {s, coding, Qnil, *dest == Qt ? Qnil : *dest});
     Value r = funcall_lisp(Q<"decode-coding-string">, {s, coding});
+    // coding.c decode_coding_object: decoding into a unibyte buffer stores
+    // the decoded text's internal (multibyte) byte sequence.
+    if (!current_buffer()->multibyte && stringp(r) && xstring(r)->multibyte()) {
+      GcRoot kr(r);
+      Value props = funcall_lisp(Q<"object-intervals">, {r});
+      GcRoot kp(props);
+      std::string_view bytes = xstring(r)->sv();
+      Value u = make_string(std::string(bytes), false);
+      // Emacs leaves the text properties at the character offsets.
+      for (Value l = props; consp(l); l = XCDR(l)) {
+        Value iv = XCAR(l);
+        Value pl = car(cdr(cdr(iv)));
+        if (!nilp(pl)) funcall_lisp(Q<"set-text-properties">, {car(iv), car(cdr(iv)), pl, u});
+      }
+      r = u;
+    }
     replace_region_fn(a, b, r);
     return Qnil;
   });
