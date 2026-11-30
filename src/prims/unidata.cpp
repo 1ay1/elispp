@@ -68,24 +68,104 @@ int64_t upcase_char(int64_t c) {
   return fixnump(v) ? xfixnum(v) : c;
 }
 
+// The current buffer's case canonicalization (canon) table, as search.c
+// passes it to the regex engine as TRANSLATE.
+int64_t canon_char(int64_t c) {
+  if (nilp(std_case)) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+  CharTableObj* ct = case_table_of_buffer();
+  Value canon = ct->extras.size() > 1 ? ct->extras[1] : Qnil;
+  if (!char_table_p(canon)) return downcase_char(c);
+  Value v = xchartab(canon)->get(c);
+  return fixnump(v) ? xfixnum(v) : c;
+}
+// Next member of C's case equivalence class (eqv table cycle).
+int64_t eqv_next_char(int64_t c) {
+  if (nilp(std_case)) return c;
+  CharTableObj* ct = case_table_of_buffer();
+  Value eqv = ct->extras.size() > 2 ? ct->extras[2] : Qnil;
+  if (!char_table_p(eqv)) return c;
+  Value v = xchartab(eqv)->get(c);
+  return fixnump(v) ? xfixnum(v) : c;
+}
+
+// casetab.c map_char_table callbacks: call F(c, elt) for every char whose
+// own entry in T is a natural number, in increasing order.
+template <class F> static void map_case_entries(Value t, F&& f) {
+  std::vector<std::pair<int64_t, int64_t>> es;
+  xchartab(t)->for_each_run([&](int64_t from, int64_t to, Value v) {
+    if (!fixnump(v) || xfixnum(v) < 0) return;
+    for (int64_t c = from; c <= to; ++c) es.push_back({c, xfixnum(v)});
+  });
+  for (auto [c, e] : es) f(c, e);
+}
+// set_identity then shuffle: TABLE gets one cycle per equivalence class
+// induced by SRC.
+static Value permutation_of(Value src) {
+  Value table = make_char_table(Q<"case-table">, Qnil);
+  GcRoot keep(table);
+  CharTableObj* t = xchartab(table);
+  map_case_entries(src, [&](int64_t c, int64_t) { t->set(c, make_fixnum(c)); });
+  map_case_entries(src, [&](int64_t c, int64_t e) {
+    Value tem = t->get(e);
+    t->set(e, make_fixnum(c));
+    t->set(c, tem);
+  });
+  return table;
+}
+
+// casetab.c set_case_table: fill in a missing up, canon or eqv table.
+static Value set_case_table(Value table, bool standard) {
+  GcRoot keep(table);
+  CharTableObj* down = xchartab(table);
+  if (down->extras.size() < 3) down->extras.resize(3, Qnil);
+  if (nilp(down->extras[0])) down->extras[0] = permutation_of(table);
+  if (nilp(down->extras[1])) {
+    Value canon = make_char_table(Q<"case-table">, Qnil);
+    down->extras[1] = canon;
+    CharTableObj* up = xchartab(down->extras[0]);
+    // set_canon: canon[c] = down[up[elt]].
+    map_case_entries(table, [&](int64_t c, int64_t e) {
+      Value u = up->get(e);
+      xchartab(canon)->set(c, down->get(fixnump(u) ? xfixnum(u) : e));
+    });
+  }
+  if (nilp(down->extras[2])) down->extras[2] = permutation_of(down->extras[1]);
+  // So set_image_of_range_1 can find the EQV table.
+  CharTableObj* canon = xchartab(down->extras[1]);
+  if (canon->extras.size() < 3) canon->extras.resize(3, Qnil);
+  canon->extras[2] = down->extras[2];
+  if (standard) std_case = table;
+  else current_buffer()->case_table = table;
+  return table;
+}
+
+// casetab.c init_casetab_once: ASCII only; characters.el fills in the rest.
+// buffer.c reset_buffer_local_variables: if the standard case table has
+// been altered and invalidated (extra slots cleared), fix up its insides.
+void fixup_standard_case_table() {
+  if (nilp(std_case)) return;
+  CharTableObj* d = xchartab(std_case);
+  if (d->extras.size() >= 3 && char_table_p(d->extras[0]) && char_table_p(d->extras[1]) &&
+      char_table_p(d->extras[2]))
+    return;
+  set_case_table(std_case, true);
+}
+
 static void build_case_table() {
   put(Q<"case-table">, Q<"char-table-extra-slots">, make_fixnum(3));
-  std_case = make_char_table(Q<"case-table">, Qnil);
+  Value down = make_char_table(Q<"case-table">, Qnil);
+  std_case = down;
+  CharTableObj* d = xchartab(down);
+  for (int64_t c = 0; c < 128; ++c) d->set(c, make_fixnum(c >= 'A' && c <= 'Z' ? c + 32 : c));
+  d->extras[1] = copy_char_table(down);
   Value up = make_char_table(Q<"case-table">, Qnil);
-  CharTableObj* down = xchartab(std_case);
-  CharTableObj* upt = xchartab(up);
-  // Identity for ASCII, like Emacs's init_casetab_once.
-  for (int64_t c = 0; c < 128; ++c) {
-    down->set(c, make_fixnum(c >= 'A' && c <= 'Z' ? c + 32 : c));
-    upt->set(c, make_fixnum(c >= 'a' && c <= 'z' ? c - 32 : c));
-  }
-  each_record('D', [&](int64_t a, int64_t b, int64_t d, int64_t) {
-    for (int64_t c = std::max<int64_t>(a, 128); c <= b; ++c) down->set(c, make_fixnum(c + d));
-  });
-  each_record('U', [&](int64_t a, int64_t b, int64_t d, int64_t) {
-    for (int64_t c = std::max<int64_t>(a, 128); c <= b; ++c) upt->set(c, make_fixnum(c + d));
-  });
-  down->extras[0] = up;
+  d->extras[0] = up;
+  for (int64_t c = 0; c < 128; ++c) xchartab(up)->set(c, make_fixnum(c >= 'a' && c <= 'z' ? c - 32 : c));
+  Value eqv = make_char_table(Q<"case-table">, Qnil);
+  for (int64_t c = 0; c < 128; ++c)
+    xchartab(eqv)->set(c, make_fixnum(c >= 'A' && c <= 'Z' ? c + 32 : c >= 'a' && c <= 'z' ? c - 32 : c));
+  d->extras[2] = eqv;
+  set_case_table(down, true);
 }
 
 static bool case_table_p(Value t) {
@@ -215,13 +295,11 @@ EL_INIT_PRIO(init_unidata, 25) {
   DEFUN("case-table-p", (Value t) -> bool { return case_table_p(t); });
   DEFUN("set-case-table", (Value t) -> Value {
     if (!case_table_p(t)) wrong_type(Q<"case-table-p">, t);
-    current_buffer()->case_table = t;
-    return t;
+    return set_case_table(t, false);
   });
   DEFUN("set-standard-case-table", (Value t) -> Value {
     if (!case_table_p(t)) wrong_type(Q<"case-table-p">, t);
-    std_case = t;
-    return t;
+    return set_case_table(t, true);
   });
   DEFUN("char-width", (Char c) -> int64_t { return char_width(c.get()); });
   DEFUN("string-width", (Str s, Opt<Value> from, Opt<Value> to) -> int64_t {

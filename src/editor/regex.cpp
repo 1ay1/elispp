@@ -112,9 +112,12 @@ bool Regex::CharSet::test(int64_t c, bool fold) const {
   };
   if (in(c)) return true;
   if (fold) {
-    int64_t d = downcase_char(c), u = upcase_char(c);
-    if (d != c && in(d)) return true;
-    if (u != c && in(u)) return true;
+    // regex-emacs.c: a translated charset matches C if any member of C's
+    // case equivalence class (the eqv cycle) is in the set.
+    extern int64_t eqv_next_char(int64_t);
+    int n = 0;
+    for (int64_t x = eqv_next_char(c); x != c && n < 8; x = eqv_next_char(x), ++n)
+      if (in(x)) return true;
   }
   return false;
 }
@@ -569,7 +572,8 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
   int64_t best_end = -1;
   const auto& text = s.text;
   auto eqc = [&](int64_t a, int64_t b) {
-    return a == b || (fold_ && downcase_char(a) == downcase_char(b));
+    extern int64_t canon_char(int64_t);
+    return a == b || (fold_ && canon_char(a) == canon_char(b));
   };
   int64_t steps = 0;
   while (!stack.empty()) {

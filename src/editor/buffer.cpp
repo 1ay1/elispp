@@ -551,6 +551,8 @@ static const std::vector<Value>& always_local_slots() {
 static Value default_value_of(Value sym) { return default_value(sym); }
 
 static Value new_buffer(Value name) {
+  extern void fixup_standard_case_table();
+  fixup_standard_case_table();   // reset_buffer_local_variables
   auto* b = new BufferObj;
   b->name = name;
   Value v = make_native(PVec::Buffer, b);
@@ -628,10 +630,18 @@ static Value buffer_arg(Value b) {
 }
 
 static Value generate_name(Value base, Value ignore) {
-  if (nilp(find_buffer(base))) return base;
+  // buffer.c Fgenerate_new_buffer_name.
+  if ((!nilp(ignore) && equal(base, ignore)) || nilp(find_buffer(base))) return base;
+  std::string genbase(xstring(base)->sv());
+  if (!genbase.empty() && genbase[0] == ' ') {
+    // See bug#1229: internal buffers get a random suffix first.
+    genbase += "-" + std::to_string(std::rand() % 1000000);
+    Value g = make_string(genbase, xstring(base)->multibyte());
+    if (nilp(find_buffer(g))) return g;
+  }
   for (int i = 2;; ++i) {
-    std::string n = std::string(xstring(base)->sv()) + "<" + std::to_string(i) + ">";
-    Value s = make_string_auto(n);
+    std::string n = genbase + "<" + std::to_string(i) + ">";
+    Value s = make_string(n, xstring(base)->multibyte());
     if (!nilp(ignore) && equal(s, ignore)) return s;
     if (nilp(find_buffer(s))) return s;
   }
@@ -1388,6 +1398,8 @@ EL_INIT_PRIO(init_buffers, 30) {
     if (kp == Q<"reset">) funcall_lisp(Q<"set-buffer-modified-p">, {Qnil});
     // The major mode and everything that depends on it.
     b->keymap = Qnil;
+    extern void fixup_standard_case_table();
+    fixup_standard_case_table();
     b->case_table = Qnil;
     auto is_slot = [](Value sym) {
       return sym == Q<"major-mode"> || sym == Q<"mode-name"> || sym == Q<"buffer-invisibility-spec">;

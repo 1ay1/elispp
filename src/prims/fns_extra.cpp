@@ -305,7 +305,7 @@ EL_INIT(init_fns_extra) {
     size_t n = std::min(x.size(), y.size());
     for (size_t i = 0; i < n; ++i) {
       int64_t p = x[i], q = y[i];
-      if (fold) { p = downcase_char(p); q = downcase_char(q); }
+      if (fold) { extern int64_t canon_char(int64_t); p = canon_char(p); q = canon_char(q); }   // case_canon_table
       if (p != q) return p < q ? -int64_t(i + 1) : int64_t(i + 1);
     }
     if (x.size() < y.size()) return -int64_t(n + 1);
