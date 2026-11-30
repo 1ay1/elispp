@@ -249,6 +249,10 @@ static constexpr size_t find_op(std::string_view name) {
   return NOPS;
 }
 static constexpr size_t WRITE_REGION_OP = find_op("write-region");
+static constexpr size_t RENAME_FILE_OP = find_op("rename-file");
+static constexpr bool CP_TARGET_OP(size_t i) {
+  return i == find_op("copy-file") || i == RENAME_FILE_OP || i == find_op("add-name-to-file");
+}
 
 // fileio.c write_region: after a handler did the work of a visiting write,
 // the buffer is unmodified and visits VISIT (or FILENAME).
@@ -286,6 +290,17 @@ static Value dispatch(Value* args, int64_t n) {
       for (int which : {op.arg1, op.arg2})
         if (which >= 0 && which < n && stringp(call[size_t(which)]))
           call[size_t(which)] = expand_lisp(call[size_t(which)], Qnil);
+    // fileio.c expand_cp_target: a directory-name NEWNAME means
+    // NEWNAME/(file-name-nondirectory FILE) (rename-file uses the
+    // directory-file-name of FILE first).
+    if constexpr (CP_TARGET_OP(I)) {
+      if (n > 1 && stringp(call[0]) && stringp(call[1]) &&
+          !nilp(funcall_lisp(Q<"directory-name-p">, {args[1]}))) {
+        Value src = call[0];
+        if constexpr (I == RENAME_FILE_OP) src = funcall_lisp(Q<"directory-file-name">, {src});
+        call[1] = expand_lisp(funcall_lisp(Q<"file-name-nondirectory">, {src}), call[1]);
+      }
+    }
     for (int which : {op.arg1, op.arg2}) {
       if (which < 0 || which >= n || !stringp(call[size_t(which)])) continue;
       Value handler = find_file_name_handler(call[size_t(which)], op_symbol[I]);

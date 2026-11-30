@@ -731,7 +731,7 @@ static Value call_process(Value program, Value infile, Value dest, Value display
 Value register_process(ProcObj* p) {
   Value v = make_native(PVec::Process, p);
   p->self = v;
-  processes.push_back(v);
+  processes.insert(processes.begin(), v);   // Vprocess_alist: newest first
   return v;
 }
 
@@ -1068,7 +1068,7 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("processp", (Value p) -> bool { return pvecp(p, PVec::Process); });
   DEFUN("process-list", () -> Value {
     Value l = Qnil;
-    for (auto it = processes.rbegin(); it != processes.rend(); ++it) l = cons(*it, l);
+    for (auto it = processes.rbegin(); it != processes.rend(); ++it) l = cons(*it, l);   // same order
     return l;
   });
   DEFUN("get-process", (Value name) -> Value {
@@ -1081,11 +1081,12 @@ EL_INIT_PRIO(init_process, 150) {
     return Qnil;
   });
   DEFUN("get-buffer-process", (Value b) -> Value {
+    if (nilp(b)) return Qnil;
     Value buf = funcall_lisp(Q<"get-buffer">, {b});
     if (nilp(buf)) return Qnil;
     for (Value v : processes) {
       ProcObj* p = native_of<ProcObj>(v);
-      if (p->buffer == buf && p->status == ProcObj::St::Run) return v;
+      if (p->buffer == buf) return v;   // any process in process-list
     }
     for (Value v : processes) if (native_of<ProcObj>(v)->buffer == buf) return v;
     return Qnil;

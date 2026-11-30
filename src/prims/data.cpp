@@ -8,6 +8,8 @@
 #include "compiler/nodes.hpp"
 #include "editor/buffer.hpp"
 #include "prims/strings.hpp"
+#include "prims/chartab.hpp"
+#include <tuple>
 #include "prims/defun.hpp"
 #include "prims/tail.hpp"
 #include "libs/libobj.hpp"
@@ -91,7 +93,13 @@ static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
         if (x->size != y->size) return false;
         if (x->nbytes() == y->nbytes() && std::memcmp(x->data, y->data, size_t(x->nbytes())) == 0) return true;
         if (x->multibyte() == y->multibyte()) return false;
-        // Compare char by char across representations.
+        // fns.c compares SBYTES and the bytes: a unibyte byte >= 0x80 is a
+        // raw byte, which is a different character from U+0080..U+00FF.
+        {
+          String* u = x->multibyte() ? y : x;
+          for (int64_t i = 0; i < u->size; ++i)
+            if (uint8_t(u->data[i]) >= 0x80) return false;
+        }
         return string_to_chars(a) == string_to_chars(b);
       }
       case T_FLOAT: return eql(a, b);
@@ -157,6 +165,30 @@ static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
               return true;
             }
             return false;
+          }
+          case PVec::CharTable: {
+            // fns.c compares char-tables element-wise.
+            CharTableObj* x = native_of<CharTableObj>(a);
+            CharTableObj* y = native_of<CharTableObj>(b);
+            if (!equal_rec(x->purpose, y->purpose, depth + 1, memo) ||
+                !equal_rec(x->dflt, y->dflt, depth + 1, memo) ||
+                !equal_rec(x->parent, y->parent, depth + 1, memo) || x->extras.size() != y->extras.size())
+              return false;
+            for (size_t i = 0; i < x->extras.size(); ++i)
+              if (!equal_rec(x->extras[i], y->extras[i], depth + 1, memo)) return false;
+            std::vector<std::tuple<int64_t, int64_t, Value>> rx, ry;
+            x->for_each_run([&](int64_t f, int64_t t, Value v) { rx.emplace_back(f, t, v); });
+            y->for_each_run([&](int64_t f, int64_t t, Value v) { ry.emplace_back(f, t, v); });
+            size_t i = 0, j = 0;
+            int64_t c = 0;
+            while (i < rx.size() && j < ry.size()) {
+              if (!equal_rec(std::get<2>(rx[i]), std::get<2>(ry[j]), depth + 1, memo)) return false;
+              int64_t ex = std::get<1>(rx[i]), ey = std::get<1>(ry[j]);
+              c = std::min(ex, ey) + 1;
+              if (ex < c) ++i;
+              if (ey < c) ++j;
+            }
+            return i == rx.size() && j == ry.size();
           }
           default: return false;
         }

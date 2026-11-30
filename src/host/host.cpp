@@ -210,7 +210,9 @@ static Value message_impl(Rest r) {
   // area, so current-message stays nil; (message nil) prints an empty line
   // unless cursor-in-echo-area.
   bool batch = !nilp(find_symbol_value(Q<"noninteractive">));
-  if (r.n == 0 || nilp(r[0])) {
+  // editfns.c Fmessage: nil or an empty format string clears the echo area
+  // (and logs nothing).
+  if (r.n == 0 || nilp(r[0]) || (stringp(r[0]) && xstring(r[0])->nbytes() == 0)) {
     elispp::current_message = Qnil;
     Value ciea = find_symbol_value(Q<"cursor-in-echo-area">);
     Value inh = find_symbol_value(Q<"inhibit-message">);
