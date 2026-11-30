@@ -356,6 +356,13 @@ static bool status_notify() {
       while (read_process(p) > 0) {}
       if (p->out_fd >= 0) continue;
     }
+    // Emacs reads every ready descriptor (the :stderr pipe process's too)
+    // in the same select pass before status_notify, so stderr the child
+    // wrote before exiting is in its buffer when the sentinel runs.
+    if (pvecp(p->stderr_target, PVec::Process)) {
+      ProcObj* e = native_of<ProcObj>(p->stderr_target);
+      if (e->out_fd >= 0) while (read_process(e) > 0) {}
+    }
     p->status_changed = false;
     if (p->in_fd >= 0 && p->status != ProcObj::St::Stop && p->status != ProcObj::St::Run) {
       close(p->in_fd);

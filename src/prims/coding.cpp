@@ -733,6 +733,11 @@ static Value encode_chars(Value s, Coding& c, Value* used) {
 static Value encode_chars_raw(Value s, Coding& c, Value* used) {
   std::string out;
   std::vector<int64_t> chars = stringp(s) ? string_to_chars(s) : std::vector<int64_t>{};
+  // coding.c consume_chars: in a unibyte source every byte >= 0x80 is a
+  // raw byte (BYTE8_TO_CHAR), not a Latin-1 character.
+  if (stringp(s) && !xstring(s)->multibyte())
+    for (int64_t& ch : chars)
+      if (ch >= 0x80) ch = byte8_to_char(int(ch));
   int8_t eol = c.eol == EOL_DETECT ? EOL_UNIX : c.eol;
   auto put_byte_seq = [&](int64_t ch) {
     switch (c.type) {
@@ -746,6 +751,9 @@ static Value encode_chars_raw(Value s, Coding& c, Value* used) {
           if (c.big_endian) { out.push_back(char(u >> 8)); out.push_back(char(u & 0xFF)); }
           else { out.push_back(char(u & 0xFF)); out.push_back(char(u >> 8)); }
         };
+        // encode_coding_utf_16: chars outside Unicode (raw bytes too)
+        // become the default char.
+        if (ch > MAX_UNICODE_CHAR) ch = ' ';
         if (ch >= 0x10000) { ch -= 0x10000; unit(uint32_t(0xD800 + (ch >> 10))); unit(uint32_t(0xDC00 + (ch & 0x3FF))); }
         else unit(uint32_t(ch));
         break;
