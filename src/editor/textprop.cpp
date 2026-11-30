@@ -454,10 +454,10 @@ struct PropObj {
           record_property_change(buf, s, e - s, XCAR(l), XCAR(XCDR(l)));
         continue;
       }
-      for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+      for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
         bool found;
         Value old = plist_lookup(r.plist, XCAR(l), &found);
-        if (mode == 0 && found && old == XCAR(XCDR(l))) continue;
+        if (mode == 0 && found && old == car(XCDR(l))) continue;
         if (mode == 2 && !found) continue;
         record_property_change(buf, s, e - s, XCAR(l), old);
       }
@@ -477,10 +477,12 @@ static bool would_change(PropList& pl, int64_t a, int64_t b, Value plist, int mo
   for (const PropRun& r : pl.runs) {
     if (r.end <= a || r.start >= b) continue;
     if (mode == 1) { if (!plists_equal(r.plist, plist)) return true; continue; }
-    for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+    // textprop.c steps by (cdr (cdr ...)): the last property of an odd
+    // length list still counts (remove-text-properties ignores values).
+    for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
       bool found;
       Value v = plist_lookup(r.plist, XCAR(l), &found);
-      if (mode == 0 ? (!found || !(v == XCAR(XCDR(l)))) : found) return true;
+      if (mode == 0 ? (!found || !(v == car(XCDR(l)))) : found) return true;
     }
   }
   return false;

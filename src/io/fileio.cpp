@@ -510,6 +510,10 @@ EL_INIT(init_fileio) {
   });
   DEFUN("insert-file-contents", (Str f, Opt<Value> visit, Opt<Value> beg, Opt<Value> end, Opt<Value> replace) -> Value {
     extern bool read_file_raw(const std::string& path, std::string* out);
+    // fileio.c empty_undo_list_p: if the undo log only contains the
+    // insertion (first fill of a visiting buffer), drop it.
+    bool empty_undo_list_p = visit && !nilp(*visit) && nilp(find_symbol_value(Q<"buffer-undo-list">)) &&
+                             current_buffer()->z() == 1;
     std::string text;
     std::string p = expand(f);
     struct stat st;
@@ -671,8 +675,7 @@ EL_INIT(init_fileio) {
       funcall_lisp(Q<"goto-char">, {pt});
     }
     if (visit) {
-      // Emacs: a visiting insert leaves no undo history.
-      if (!(find_symbol_value(Q<"buffer-undo-list">) == Qt)) funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, Qnil});
+      if (empty_undo_list_p) funcall_lisp(Q<"set">, {Q<"buffer-undo-list">, Qnil});
       funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
       funcall_lisp(Q<"set-visited-file-modtime">, {});
       funcall_lisp(Q<"set-buffer-modified-p">, {Qnil});
