@@ -69,7 +69,7 @@ target_link_libraries(elispp_lisp PUBLIC gmp z nettle)
 # Each is optional: ELISPP_WITH_<X> (default ON) links it when found and
 # defines ELISPP_HAVE_<X>=1; otherwise the *-available-p predicate is nil.
 find_package(PkgConfig)
-foreach(lib SQLITE3:sqlite3 LIBXML2:libxml-2.0 GNUTLS:gnutls LCMS2:lcms2 TREESIT:tree-sitter)
+foreach(lib SQLITE3:sqlite3 LIBXML2:libxml-2.0 GNUTLS:gnutls LCMS2:lcms2 TREESIT:tree-sitter DBUS:dbus-1)
   string(REPLACE ":" ";" parts ${lib})
   list(GET parts 0 var)
   list(GET parts 1 pkg)

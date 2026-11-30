@@ -26,7 +26,8 @@ static Value special_queue = Qnil;  // FIFO list of pending special events (reve
 static int special_sources = 0;     // number of live fd sources producing them
 
 void queue_special_event(Value ev) { special_queue = cons(ev, special_queue); }
-bool special_events_possible() { return special_sources > 0 || !nilp(special_queue); }
+extern int dbus_special_sources;   // libs/dbusbind.cpp
+bool special_events_possible() { return special_sources > 0 || dbus_special_sources > 0 || !nilp(special_queue); }
 
 // Run every queued special event through special-event-map.  Returns true
 // if any ran.
