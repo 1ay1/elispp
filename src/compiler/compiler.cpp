@@ -909,7 +909,10 @@ Value invoke_code(Code* code, Value* caps, Value* args, int64_t n, Value self, b
     xsignal2(Qwrong_number_of_arguments, self, make_fixnum(n));
   if (++lisp_eval_depth > max_lisp_eval_depth) [[unlikely]] excessive_nesting();
   check_c_stack();
-  backtrace_push(self, args, n);
+  // self == nil: a top-level form or deferred body, not a function call;
+  // eval.c records no backtrace frame for those.
+  bool frame = !nilp(self);
+  if (frame) backtrace_push(self, args, n);
   Value* saved_sp = vm_sp;
   Value* fp;
   int32_t nslots = code->nslots;
@@ -944,7 +947,7 @@ Value invoke_code(Code* code, Value* caps, Value* args, int64_t n, Value self, b
   if (specpdl.size() != depth) unbind_to(depth);
   vm_sp = saved_sp;
   --lisp_eval_depth;
-  backtrace_pop();
+  if (frame) backtrace_pop();
   return r;
 }
 

@@ -453,7 +453,19 @@ EL_INIT(init_host) {
   // Variable watcher Emacs attaches to display-affecting buffer-locals
   // (frame.el). The host learns about it through redisplay.
   DEFUN("set-buffer-redisplay", (Value sym, Value newval, Value op, Value where) -> Value { return Qnil; });
-  DEFUN("input-pending-p", (Opt<Value> check_timers) -> bool { return host().input_pending(); });
+  DEFUN("input-pending-p", (Opt<Value> check_timers) -> bool {
+    // keyboard.c: requeued events count as pending; CHECK-TIMERS runs due timers.
+    for (Value v : {Q<"unread-command-events">, Q<"unread-post-input-method-events">,
+                    Q<"unread-input-method-events">}) {
+      Value x = find_symbol_value(v);
+      if (!nilp(x) && x != Qunbound) return true;
+    }
+    if (check_timers && !nilp(*check_timers)) {
+      extern void run_due_timers();
+      run_due_timers();
+    }
+    return host().input_pending();
+  });
   DEFUN("sleep-for", (Value secs, Opt<Value> ms) -> Value {
     double s = seconds_arg(secs) + (ms ? seconds_arg(*ms) / 1000.0 : 0);
     // Like Emacs: timers and process output keep running while sleeping.

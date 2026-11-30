@@ -151,10 +151,12 @@ static Value substitute_newtext(Value newtext, bool literal, const std::vector<i
     if (in[i] != '\\') { out.push_back(in[i]); continue; }
     if (++i >= in.size()) error("Invalid use of `\\' in replacement text");
     int64_t c = in[i];
+    // search.c: only \& and \1..\9 are groups; \? is left as is when
+    // replacing in a string and rejected when replacing in a buffer.
     if (c == '&') group_text(0);
-    else if (c >= '0' && c <= '9') group_text(int(c - '0'));
+    else if (c >= '1' && c <= '9') group_text(int(c - '0'));
     else if (c == '\\') out.push_back('\\');
-    else if (c == '?') error("(replace-match) \\? in replacement text");
+    else if (c == '?' && subject_is_string) { out.push_back('\\'); out.push_back('?'); }
     else error("Invalid use of `\\' in replacement text");
   }
   (void)subject;

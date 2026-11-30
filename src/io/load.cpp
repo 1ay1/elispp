@@ -1,4 +1,5 @@
 // io/load.cpp — load/require, the read-eval loop, files, process environment.
+#include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -508,15 +509,57 @@ EL_INIT(init_load) {
   DEFUN("load", (Str file, Opt<Value> noerror, Opt<Value> nomessage, Opt<Value> nosuffix, Opt<Value> must) -> Value {
     return load_file(file, bool(noerror), bool(nomessage), bool(nosuffix), bool(must));
   });
+  // lread.c Flocate_file_internal / openp.
   DEFUN("locate-file-internal", (Str file, Value path, Opt<Value> suffixes, Opt<Value> pred) -> Value {
-    std::vector<std::string> sufs;
-    for (Value l = suffixes.value_or(Qnil); consp(l); l = XCDR(l)) sufs.push_back(str(XCAR(l)));
-    if (sufs.empty()) sufs.push_back("");
+    extern Value find_file_name_handler(Value filename, Value operation);
+    Value predicate = pred.value_or(Qnil);
+    auto complete = [](std::string_view s) { return !s.empty() && s[0] == '/'; };
+    std::vector<Value> sufs;
+    for (Value l = suffixes.value_or(Qnil); consp(l); l = XCDR(l)) {
+      if (!stringp(XCAR(l))) wrong_type(Qstringp, XCAR(l));
+      sufs.push_back(XCAR(l));
+    }
+    if (sufs.empty()) sufs.push_back(make_string_auto(""));
+    Value just_str = list1(Qnil);
+    GcRoot keepj(just_str);
+    if (nilp(path)) path = just_str;
     for (Value l = path; consp(l); l = XCDR(l)) {
-      std::string d = stringp(XCAR(l)) ? str(XCAR(l)) : cwd();
-      for (auto& s : sufs) {
-        std::string p = expand_file_name(str(file) + s, d);
-        if (file_exists(p) || (pred && dir_exists(p))) return make_string_auto(p);
+      Value filename = l == just_str ? Value(file)
+                                     : funcall_lisp(Q<"expand-file-name">, {file, XCAR(l)});
+      if (!complete(xstring(filename)->sv())) {
+        filename = funcall_lisp(Q<"expand-file-name">, {filename, find_symbol_value(Q<"default-directory">)});
+        if (!stringp(filename) || !complete(xstring(filename)->sv())) continue;
+      }
+      GcRoot keepf(filename);
+      // Remove a leading "/:" quoting prefix.
+      std::string base = str(filename);
+      if (base.size() > 2 && base[0] == '/' && base[1] == ':') base.erase(0, 2);
+      for (Value suf : sufs) {
+        Value cand = make_string_auto(base + str(suf));
+        GcRoot keepc(cand);
+        Value handler = find_file_name_handler(cand, Q<"file-exists-p">);
+        if ((!nilp(handler) || (!nilp(predicate) && predicate != Qt)) && !fixnump(predicate)) {
+          bool exists;
+          if (nilp(predicate) || predicate == Qt)
+            exists = !nilp(funcall_lisp(Q<"file-readable-p">, {cand}));
+          else {
+            Value r = funcall_lisp(predicate, {cand});
+            exists = !nilp(r) && (r == Q<"dir-ok"> || nilp(funcall_lisp(Q<"file-directory-p">, {cand})));
+          }
+          if (exists) return cand;
+          continue;
+        }
+        std::string p = str(cand);
+        struct stat st;
+        if (fixnump(predicate)) {
+          int64_t mode = xfixnum(predicate);
+          if (mode < 0 || mode > INT32_MAX) continue;
+          if (faccessat(AT_FDCWD, p.c_str(), int(mode), AT_EACCESS) == 0 &&
+              !(stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)))
+            return cand;
+        } else if (access(p.c_str(), R_OK) == 0 && stat(p.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
+          return cand;
+        }
       }
     }
     return Qnil;

@@ -118,13 +118,26 @@ static std::string find_program(const std::string& prog) {
   return "";
 }
 
-static std::vector<std::string> env_strings() {
-  std::vector<std::string> env;
-  for (Value l = find_symbol_value(Q<"process-environment">); consp(l); l = XCDR(l))
-    if (stringp(XCAR(l))) {
-      std::string e = str(XCAR(l));
-      if (e.find('=') != std::string::npos) env.push_back(e);   // "VAR" alone means unset
-    }
+// callproc.c make_environment_block: the first definition of a variable in
+// process-environment wins, a lone "VAR" makes later definitions of VAR
+// not be passed (unset), and an inherited PWD is replaced by the directory.
+static std::vector<std::string> env_strings(const std::string& cwd = {}) {
+  std::vector<std::string> seen, env;
+  bool have_pwd = false;
+  for (Value l = find_symbol_value(Q<"process-environment">); consp(l) && stringp(XCAR(l)); l = XCDR(l)) {
+    std::string e = str(XCAR(l));
+    size_t eq = e.find('=');
+    std::string name = e.substr(0, eq);
+    if (std::find(seen.begin(), seen.end(), name) != seen.end()) continue;
+    seen.push_back(name);
+    if (name == "PWD") { have_pwd = eq != std::string::npos; continue; }
+    if (eq != std::string::npos) env.push_back(std::move(e));
+  }
+  if (have_pwd && !cwd.empty()) {
+    std::string d = cwd;
+    while (d.size() > 2 && d.back() == '/') d.pop_back();
+    env.insert(env.begin(), "PWD=" + d);
+  }
   return env;
 }
 
@@ -377,11 +390,12 @@ static double timer_time(Value t) {
   return s;
 }
 
-static bool in_timer = false;
-
 // Run due timers once; return seconds until the next one (or INFINITY).
+// keyboard.c timer_check_2: timers also run from waits inside a timer (a
+// timer whose function calls accept-process-output lets other timers run);
+// marking the chosen timer triggered before calling it is what keeps it
+// from running twice.
 static double run_timers() {
-  if (in_timer) return INFINITY;
   Value handler = xsymbol(Q<"timer-event-handler">)->function;
   if (nilp(handler)) return INFINITY;
   double next = INFINITY;
@@ -399,14 +413,12 @@ static double run_timers() {
       next = std::min(next, when - t);
     }
     if (nilp(due)) break;
-    in_timer = true;
-    try {
-      funcall_lisp(Q<"timer-event-handler">, {due});
-    } catch (...) {
-      in_timer = false;
-      throw;
-    }
-    in_timer = false;
+    GcRoot keep(due);
+    xvector(due)->items()[0] = Qt;
+    size_t depth = specpdl.size();
+    specbind(Q<"inhibit-quit">, Qt);
+    funcall_lisp(Q<"timer-event-handler">, {due});
+    unbind_to(depth);
   }
   return next;
 }
@@ -416,7 +428,12 @@ static double run_timers() {
 // timer. WAIT_PROC: return as soon as that process produced output.
 // Returns true if any process output was handled.
 static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) {
-  bool got = false, draining = false;
+  // process.c wait_reading_process_output: once some output was handled the
+  // select timeout drops to READ_OUTPUT_DELAY_INCREMENT (10ms), and the loop
+  // ends at the first select that times out, i.e. when output pauses.
+  // A timer that shortens that select doesn't end it early (got_output_end_time).
+  bool got = false;
+  double settle_end = 0;
   double deadline = timeout < 0 ? INFINITY : now_seconds() + timeout;
   for (;;) {
     double next_timer = run_timers();
@@ -445,6 +462,11 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     double remaining = deadline - now_seconds();
     if (remaining < 0) remaining = 0;
     double wait = std::min(remaining, next_timer);
+    bool settling = got && !wait_proc && timeout >= 0;
+    if (settling) {
+      if (settle_end == 0) settle_end = now_seconds() + 0.01;
+      wait = std::min(wait, std::max(0.0, settle_end - now_seconds()));
+    }
     // Other Lisp threads run while this one waits (thread.c releases the
     // global lock around the select in wait_reading_process_output).
     extern bool other_threads_runnable();
@@ -487,14 +509,10 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     reap_children();
     if (status_notify()) got = true;
     if (wait_proc && (wait_proc->out_fd < 0 && wait_proc->reaped && !wait_proc->status_changed)) return got;
-    if (got && !wait_proc && timeout >= 0) {
-      // process.c: having got output, wait_reading_process_output limits its
-      // timeout to READ_OUTPUT_DELAY_INCREMENT and loops once more, so timers
-      // that filters scheduled with (run-at-time 0 ...) run before returning.
-      if (draining) return got;
-      draining = true;
-      deadline = std::min(deadline, now_seconds() + 0.01);
-      continue;
+    if (settling) {
+      // More output: wait another READ_OUTPUT_DELAY_INCREMENT for the rest.
+      if (r > 0 || tls_buffered) settle_end = now_seconds() + 0.01;
+      else if (now_seconds() >= settle_end) return got;
     }
     if (now_seconds() >= deadline) return got;
   }
@@ -540,6 +558,12 @@ static Spawned spawn(const std::vector<std::string>& argv, int stdin_fd, int std
   posix_spawnattr_init(&attr);
   sigset_t def;
   sigemptyset(&def);
+  // callproc.c emacs_spawn: the child gets default SIGINT/SIGQUIT/SIGPROF/
+  // SIGPIPE even if they were ignored in Emacs (a shell's background job
+  // starts with SIGINT and SIGQUIT ignored, so `kill -INT' wouldn't work).
+  sigaddset(&def, SIGINT);
+  sigaddset(&def, SIGQUIT);
+  sigaddset(&def, SIGPROF);
   sigaddset(&def, SIGPIPE);
   sigaddset(&def, SIGCHLD);
   posix_spawnattr_setsigdefault(&attr, &def);
@@ -548,12 +572,12 @@ static Spawned spawn(const std::vector<std::string>& argv, int stdin_fd, int std
   std::vector<char*> args;
   for (auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
   args.push_back(nullptr);
-  std::vector<std::string> env = env_strings();
+  std::vector<std::string> env = env_strings(cwd);
   std::vector<char*> envp;
   for (auto& e : env) envp.push_back(const_cast<char*>(e.c_str()));
   envp.push_back(nullptr);
   pid_t pid;
-  int rc = posix_spawn(&pid, prog.c_str(), &fa, &attr, args.data(), env.empty() ? environ : envp.data());
+  int rc = posix_spawn(&pid, prog.c_str(), &fa, &attr, args.data(), envp.data());
   posix_spawn_file_actions_destroy(&fa);
   posix_spawnattr_destroy(&attr);
   if (pipes_in) close(in_pipe[0]);
@@ -945,6 +969,8 @@ double Runtime::next_timer_delay() {
 namespace el {
 
 bool wait_events_for_sleep(double seconds) { return wait_events(seconds, nullptr, false); }
+// keyboard.c READABLE_EVENTS_DO_TIMERS_NOW: run the timers that are due.
+void run_due_timers() { run_timers(); }
 bool any_process_io() {
   for (Value v : processes)
     if (native_of<ProcObj>(v)->out_fd >= 0) return true;

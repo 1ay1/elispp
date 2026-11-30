@@ -40,7 +40,8 @@ struct BufferObj final : NativeObj {
   bool multibyte = true;
   bool watched = false;   // host display wants change events for this buffer
   int64_t modiff = 1, chars_modiff = 1, save_modiff = 1, autosave_modiff = 0;
-  int64_t visited_modtime_sec = 0, visited_modtime_nsec = 0;   // 0: unknown, -1: nonexistent
+  // fileio.c modtime: nsec -2 unknown, -1 nonexistent; size -1: unchecked.
+  int64_t visited_modtime_sec = 0, visited_modtime_nsec = -2, visited_modtime_size = -1;
   std::vector<MarkerObj*> markers;
   std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
   // Tree-sitter (libs/treesit.cpp): parsers of this (base) buffer, and the

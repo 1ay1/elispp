@@ -179,7 +179,7 @@ static std::string directory_file_name(std::string s) {
 }
 
 // ------------------------------------------------------------ handlers
-static Value find_file_name_handler(Value filename, Value operation) {
+Value find_file_name_handler(Value filename, Value operation) {
   if (!stringp(filename)) wrong_type(Qstringp, filename);
   Value alist = find_symbol_value(Q<"file-name-handler-alist">);
   if (!consp(alist)) return Qnil;

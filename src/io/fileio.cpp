@@ -406,24 +406,44 @@ EL_INIT(init_fileio) {
   DEFUN("set-file-selinux-context", (Str f, Value c) -> Value { return Qnil; });
   DEFUN("file-acl", (Str f) -> Value { return Qnil; });
   DEFUN("set-file-acl", (Str f, Value a) -> Value { return Qnil; });
+  // fileio.c: a buffer's modtime is a timespec whose nsec is
+  // UNKNOWN_MODTIME_NSECS (-2) or NONEXISTENT_MODTIME_NSECS (-1) for the
+  // flags 0 and -1, plus the size recorded with it (-1: don't check).
   DEFUN("visited-file-modtime", () -> Value {
     BufferObj* b = current_buffer();
-    return b->visited_modtime_sec == 0 ? make_fixnum(0)
-                                       : lisp_time(timespec{time_t(b->visited_modtime_sec), long(b->visited_modtime_nsec)});
+    if (b->visited_modtime_nsec < 0) return make_fixnum(-2 - b->visited_modtime_nsec);
+    return lisp_time(timespec{time_t(b->visited_modtime_sec), long(b->visited_modtime_nsec)});
   });
   DEFUN("set-visited-file-modtime", (Opt<Value> t) -> Value {
     BufferObj* b = current_buffer();
-    if (t && !nilp(*t) && !fixnump(*t)) {
-      double s = xfloat(funcall_lisp(Q<"float-time">, {*t}));
-      b->visited_modtime_sec = int64_t(s);
-      b->visited_modtime_nsec = int64_t((s - double(int64_t(s))) * 1e9);
+    if (t && !nilp(*t)) {
+      if (fixnump(*t)) {
+        int64_t flag = xfixnum(*t);
+        if (flag < -1 || flag > 0) xsignal2(Qargs_out_of_range, *t, make_fixnum(-1));
+        b->visited_modtime_sec = 0;
+        b->visited_modtime_nsec = -2 - flag;
+      } else {
+        Value ts = funcall_lisp(Q<"time-convert">, {*t, Q<"list">});
+        int64_t hi = xfixnum(car(ts)), lo = xfixnum(car(cdr(ts)));
+        int64_t us = xfixnum(car(cdr(cdr(ts)))), ps = xfixnum(car(cdr(cdr(cdr(ts)))));
+        b->visited_modtime_sec = hi * 65536 + lo;
+        b->visited_modtime_nsec = us * 1000 + ps / 1000;
+      }
+      b->visited_modtime_size = -1;
       return Qnil;
     }
-    Value f = funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, current_buffer_value()});
+    if (b->base) error("An indirect buffer does not have a visited file");
+    Value f = funcall_lisp(Q<"expand-file-name">, {find_symbol_value(Q<"buffer-file-name">), Qnil});
+    GcRoot keep(f);
+    Value handler = funcall_lisp(Q<"find-file-name-handler">, {f, Q<"set-visited-file-modtime">});
+    if (!nilp(handler)) return funcall_lisp(handler, {Q<"set-visited-file-modtime">, Qnil});
     struct stat st;
-    if (stringp(f) && stat(expand(f).c_str(), &st) == 0) {
+    if (stat(str(f).c_str(), &st) == 0) {
       b->visited_modtime_sec = st.st_mtim.tv_sec;
       b->visited_modtime_nsec = st.st_mtim.tv_nsec;
+      b->visited_modtime_size = st.st_size;
+    } else if (errno != ENOENT && errno != ENOTDIR) {
+      file_error("Getting attributes", f, errno);
     }
     return Qnil;
   });
@@ -431,10 +451,18 @@ EL_INIT(init_fileio) {
     BufferObj* b = buf && !nilp(*buf) ? as<BufferObj>(*buf).ptr() : current_buffer();
     Value bv = buf && !nilp(*buf) ? *buf : current_buffer_value();
     Value f = funcall_lisp(Q<"buffer-local-value">, {Q<"buffer-file-name">, bv});
-    if (!stringp(f) || b->visited_modtime_sec == 0) return true;
+    if (!stringp(f) || b->visited_modtime_nsec == -2) return true;
+    Value handler = funcall_lisp(Q<"find-file-name-handler">, {f, Q<"verify-visited-file-modtime">});
+    if (!nilp(handler))
+      return !nilp(funcall_lisp(handler, {Q<"verify-visited-file-modtime">, buf.value_or(Qnil)}));
     struct stat st;
-    if (stat(expand(f).c_str(), &st) != 0) return b->visited_modtime_sec == -1;
-    return st.st_mtim.tv_sec == b->visited_modtime_sec && st.st_mtim.tv_nsec == b->visited_modtime_nsec;
+    if (stat(expand(f).c_str(), &st) != 0) {
+      // time_error_value: a missing file has the NONEXISTENT modtime.
+      if (errno != ENOENT && errno != ENOTDIR) return false;
+      return b->visited_modtime_nsec == -1;
+    }
+    return st.st_mtim.tv_sec == b->visited_modtime_sec && st.st_mtim.tv_nsec == b->visited_modtime_nsec &&
+           (b->visited_modtime_size < 0 || st.st_size == b->visited_modtime_size);
   });
   DEFUN("next-read-file-uses-dialog-p", () -> bool { return false; });
   DEFUN("invocation-directory", () -> Value { return find_symbol_value(Q<"invocation-directory">); });
@@ -494,7 +522,13 @@ EL_INIT(init_fileio) {
       close(fd);
       ranged = false;
     } else if (!exists || !read_file(p, &text)) {
-      if (visit) funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
+      if (visit) {
+        funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
+        // fileio.c: visiting a missing file records the NONEXISTENT modtime.
+        current_buffer()->visited_modtime_sec = 0;
+        current_buffer()->visited_modtime_nsec = -1;
+        current_buffer()->visited_modtime_size = -1;
+      }
       xsignal3(Qfile_missing, make_string_auto("Opening input file"), make_string_auto("No such file or directory"), f);
     }
     if (ranged) {

@@ -495,6 +495,8 @@ struct NFuncall : Node {
       vm_sp = base + i + 2;
     }
     Value r;
+    // eval.c: the interpreter's funcall is a subr call with its own frame.
+    SubrFrame bt(Q<"funcall">, base, n->n + 1);
     if (closurep(fn) && !nilp(xclosure(fn)->code) && xcode(xclosure(fn)->code)->simple) {
       Closure* c = xclosure(fn);
       Code* code = xcode(c->code);
