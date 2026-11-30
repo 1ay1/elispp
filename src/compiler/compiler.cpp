@@ -71,6 +71,9 @@ struct Compiler {
   // expansion order (macros whose expansion has side effects, such as
   // `eval-and-compile', depend on it).
   int expand_now = 0;
+  // Real calls compiled so far: a special form whose subtree adds one gets
+  // a backtrace frame (NSpecialFrame).
+  uint64_t ncalls = 0;
 
   Arena& A(Ctx* c) { return c->code->arena; }
   Value K(Ctx* c, Value v) {
@@ -523,6 +526,7 @@ struct Compiler {
         if (Node* r = it->second.make(*this, c, args, n)) return r;
       }
       if (head == Qfuncall && n >= 1) {
+        ++ncalls;
         auto* node = A(c).make<NFuncall>();
         node->ev = NFuncall::run;
         node->fn = compile(c, XCAR(args));
@@ -530,6 +534,7 @@ struct Compiler {
         return node;
       }
       auto* node = A(c).make<NCallSym>();
+      ++ncalls;
       node->ev = NCallSym::run;
       node->sym = K(c, head);
       node->args = nodes(c, args, &node->n);
@@ -540,7 +545,7 @@ struct Compiler {
       if (!known && c->lexical) make_snapshot(c, node);
       if (c->lexical && !nilp(get(head, Q<"elispp--record-lexenv">))) [[unlikely]] {
         if (known) make_snapshot(c, node);
-        return A(c).make<NCallRec>(NCallRec{{NCallRec::run}, node, node});
+        return A(c).make<NCallRec>(NCallRec{{NCallRec::run}, node, node, K(c, args)});
       }
       return node;
     }
@@ -584,7 +589,22 @@ struct Compiler {
   }
 
   // ------------------------------------------------------------ dispatcher
+  // eval.c eval_sub records every interpreted special form in the
+  // backtrace; elispp does it for those that contain a call (anything else
+  // cannot observe the frame).
   Node* compile(Ctx* c, Value form) {
+    if (consp(form) && symbolp(XCAR(form)) && !(XCAR(form) == Qquote) && !(XCAR(form) == Qfunction)) {
+      Value fn = xsymbol(XCAR(form))->function;
+      if (subrp(fn) && xsubr(fn)->max_args == UNEVALLED) [[unlikely]] {
+        uint64_t before = ncalls;
+        Node* n = compile_form(c, form);
+        if (ncalls == before) return n;
+        return A(c).make<NSpecialFrame>(NSpecialFrame{{NSpecialFrame::run}, n, K(c, XCAR(form)), K(c, XCDR(form))});
+      }
+    }
+    return compile_form(c, form);
+  }
+  Node* compile_form(Ctx* c, Value form) {
     const bool top = expand_now > 0;
     expand_now = 0;
     for (;;) {
@@ -705,6 +725,7 @@ struct Compiler {
   // Capture every visible lexical variable into a forced cell and emit a
   // node that expands + evaluates FORM at run time.
   Node* deferred(Ctx* c, Value form) {
+    ++ncalls;
     auto* node = A(c).make<NDeferred>();
     node->ev = NDeferred::run;
     node->form = K(c, form);

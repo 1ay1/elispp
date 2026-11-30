@@ -442,6 +442,21 @@ struct NCallSym : Node {
   END_EV
 };
 
+// eval.c eval_sub: a special form evaluated by the interpreter has a
+// backtrace frame showing it unevaluated, e.g. (setq x (f)). The frame is
+// marked by nargs == -1 with args pointing at the form's argument list.
+// Only emitted around forms whose subtree makes a real call, the only time
+// such a frame can be observed.
+struct NSpecialFrame : Node {
+  Node* inner;
+  Value fn;     // the special form's symbol
+  Value args;   // its unevaluated arguments (kept alive by the code's consts)
+  NODE_EV(NSpecialFrame)
+    SubrFrame bt(n->fn, &n->args, -1);
+    return EV(n->inner, f);
+  END_EV
+};
+
 // (funcall F ARGS...) with F evaluated.
 // A call whose callee wants its caller's lexical variables visible to
 // backtrace-eval (edebug-after & co.): the call site's snapshot and frame
@@ -452,9 +467,13 @@ extern std::vector<LexRec> lexrec_stack;
 struct NCallRec : Node {
   Node* inner;
   struct NCallSym* call;
+  Value args;   // unevaluated arguments (in the code's consts)
   NODE_EV(NCallRec)
     lexrec_stack.push_back({backtrace_depth(), n->call, f});
     struct Pop { ~Pop() { lexrec_stack.pop_back(); } } pop;
+    // eval.c eval_sub records the call before evaluating its arguments, so
+    // edebug sees (edebug-after (edebug-before N) M FORM) while FORM runs.
+    SubrFrame bt(n->call->sym, &n->args, -1);
     return EV(n->inner, f);
   END_EV
 };

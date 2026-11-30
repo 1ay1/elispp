@@ -370,6 +370,8 @@ static int64_t backtrace_start(Value base) {
 // eval.c backtrace_frame_apply: (FUNCTION EVALD FUNC ARGS FLAGS).
 static Value backtrace_frame_apply(Value function, size_t i) {
   BtFrame fr = bt_base[i];
+  // nargs == -1: a special form's frame, (EVALD=nil FUNC UNEVALUATED-ARGS).
+  if (fr.nargs < 0) return funcall_lisp(function, {Qnil, fr.fn, *fr.args, Qnil});
   Value args = Qnil;
   for (int64_t k = fr.nargs - 1; k >= 0; --k) args = cons(fr.args[k], args);
   GcRoot ka(args);
