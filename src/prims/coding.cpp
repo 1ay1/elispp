@@ -16,6 +16,7 @@
 #include <string>
 #include <unordered_map>
 #include "core/chars.hpp"
+#include "prims/mbcodec.hpp"
 #include "editor/buffer.hpp"
 #include "editor/textprop.hpp"
 #include "prims/charset.hpp"
@@ -29,7 +30,7 @@ Value symbol_name_string(Value sym);
 Value nconc_append(Value list, Value x);
 
 // ------------------------------------------------------------ coding systems
-enum class CodingType : uint8_t { Utf8, Utf16, Charset, RawText, Undecided, Other };
+enum class CodingType : uint8_t { Utf8, Utf16, Charset, RawText, Undecided, Iso2022, Sjis, Big5, EmacsMule, Other };
 enum Eol : int8_t { EOL_UNIX = 0, EOL_DOS = 1, EOL_MAC = 2, EOL_DETECT = -1 };
 
 struct Coding {
@@ -39,6 +40,11 @@ struct Coding {
   int8_t eol;
   bool bom = false, big_endian = true;
   Value charset_list = Qnil;          // charset-type codings: charsets tried in order
+  // iso-2022 (coding.c coding_arg_iso2022_*): initial designations (charset
+  // symbols or nil per register), designation requests ((CHARSET . REG)...)
+  // and flags; shift-jis/big5/emacs-mule use charset_list too.
+  Value iso_initial = Qnil, iso_request = Qnil, iso_usage = Qnil;
+  int64_t iso_flags = 0;
   Value bom_auto = Qnil;              // utf-8 :bom (WITH-SIGNATURE . WITHOUT): detect
   Value subsidiaries = Qnil;          // [unix dos mac] or nil
 };
@@ -102,6 +108,10 @@ static CodingType type_of(Value t) {
   if (t == Q<"charset">) return CodingType::Charset;
   if (t == Q<"raw-text">) return CodingType::RawText;
   if (t == Q<"undecided">) return CodingType::Undecided;
+  if (t == Q<"iso-2022">) return CodingType::Iso2022;
+  if (t == Q<"shift-jis">) return CodingType::Sjis;
+  if (t == Q<"big5">) return CodingType::Big5;
+  if (t == Q<"emacs-mule">) return CodingType::EmacsMule;
   return CodingType::Other;
 }
 
@@ -192,6 +202,15 @@ static void define_coding(Rest a) {
     c.big_endian = !(a[14] == Q<"little">);
   }
   if (c.type == CodingType::Charset) c.charset_list = a[3];
+  if (c.type == CodingType::Sjis || c.type == CodingType::Big5) c.charset_list = a[3];
+  if (c.type == CodingType::Iso2022 && a.n > 16) {
+    c.iso_initial = a[13];
+    c.iso_usage = a[14];
+    c.iso_request = a[15];
+    c.iso_flags = fixnump(a[16]) ? xfixnum(a[16]) : 0;
+    // coding.c: a symbolic `iso-2022' charset list means full support.
+    if (a[3] == Q<"iso-2022">) c.iso_flags |= 0x100000;
+  }
   // `:bom' for utf-8 may be (with-signature . without) for auto-detection.
   size_t idx = codings.size();
   if (auto it = coding_index.find(name.bits); it != coding_index.end()) idx = it->second;
@@ -337,6 +356,89 @@ static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
   return r;
 }
 
+// ------------------------------------------------------------ multibyte codings
+// The resolved parameters of a multibyte coding (coding.c setup_coding_system
+// and setup_iso_safe_charsets), rebuilt when charsets or priorities change.
+struct MbEntry {
+  Value list_key = Qnil, prio_key = Qnil;
+  MbCoding m;
+};
+static std::unordered_map<uint64_t, MbEntry> mb_cache;
+static Value plist_charset_list(Coding& c);
+static bool ascii_compatible(Coding& c);
+static MbCoding& mb_coding(Coding& c) {
+  Value list_key = default_value(Q<"charset-list">);
+  Value prio_key = charset_ordered_list();
+  MbEntry& e = mb_cache[c.name.bits];
+  if (e.list_key == list_key && e.prio_key == prio_key && !(e.list_key == Qnil && e.m.charsets.empty())) return e.m;
+  e.list_key = list_key;
+  e.prio_key = prio_key;
+  MbCoding& m = e.m;
+  m = MbCoding{};
+  m.flags = c.iso_flags;
+  Value list = c.type == CodingType::Charset || c.type == CodingType::Sjis || c.type == CodingType::Big5
+                   ? c.charset_list : plist_charset_list(c);
+  // coding.c CODING_ISO_FLAG_FULL_SUPPORT: every ISO-2022 charset.
+  if (c.type == CodingType::Iso2022 && (c.iso_flags & 0x100000)) {
+    Value out = Qnil;
+    for (Value cl = default_value(Q<"charset-list">); consp(cl); cl = XCDR(cl))
+      if (Charset* cs = find_charset(XCAR(cl)); cs && cs->name == XCAR(cl) && cs->iso_final >= 0) out = cons(XCAR(cl), out);
+    list = out;
+  }
+  m.any_iso_charset = c.type == CodingType::Iso2022 && (c.iso_flags & 0x100000);
+  for (Value l = list; consp(l); l = XCDR(l))
+    if (Charset* cs = find_charset(XCAR(l))) m.charsets.push_back(cs);
+  // Encoding tries the charsets in the coding's list order; a symbolic list
+  // (iso-2022 / emacs-mule: Viso_2022_charset_list etc.) is kept in charset
+  // priority order by set-charset-priority (charset.c).
+  Value declared = coding_prop(c, Q<":charset-list">);
+  bool symbolic = (c.type == CodingType::Iso2022 && (c.iso_flags & 0x100000)) ||
+                  declared == Q<"iso-2022"> || declared == Q<"emacs-mule">;
+  if (symbolic) {
+    for (Value l = prio_key; consp(l); l = XCDR(l))
+      if (Charset* cs = find_charset(XCAR(l)))
+        if (std::find(m.charsets.begin(), m.charsets.end(), cs) != m.charsets.end() &&
+            std::find(m.ordered.begin(), m.ordered.end(), cs) == m.ordered.end())
+          m.ordered.push_back(cs);
+    for (Charset* cs : m.charsets)
+      if (std::find(m.ordered.begin(), m.ordered.end(), cs) == m.ordered.end()) m.ordered.push_back(cs);
+  } else {
+    m.ordered = m.charsets;
+  }
+  m.ascii_compatible = ascii_compatible(c);
+  if (c.type == CodingType::Iso2022) {
+    if (vectorp(c.iso_initial))
+      for (uint64_t i = 0; i < 4 && i < xvector(c.iso_initial)->size; ++i) {
+        Value v = xvector(c.iso_initial)->items()[i];
+        m.initial[i] = symbolp(v) && !nilp(v) ? find_charset(v) : nullptr;
+      }
+    for (Value l = c.iso_request; consp(l); l = XCDR(l))
+      if (consp(XCAR(l)) && fixnump(XCDR(XCAR(l))))
+        if (Charset* cs = find_charset(XCAR(XCAR(l)))) m.requests.push_back({cs, int(xfixnum(XCDR(XCAR(l))))});
+    // coding.c coding_attr_iso_usage (REG94 . REG96); 4 means unusable.
+    Value ru = c.iso_usage;
+    if (consp(ru) && fixnump(XCAR(ru)) && fixnump(XCDR(ru))) {
+      m.reg94 = int(xfixnum(XCAR(ru)));
+      m.reg96 = int(xfixnum(XCDR(ru)));
+    } else {
+      m.reg94 = m.reg96 = 4;
+    }
+  }
+  if (c.type == CodingType::Charset) {
+    // coding.c charset_valids: per first byte, candidate charsets with
+    // smaller dimensions first.
+    for (Charset* cs : m.charsets) {
+      int64_t d = cs->dimension - 1;
+      for (int64_t b = cs->code_space[2 * d]; b <= cs->code_space[2 * d + 1] && b < 256; ++b) {
+        auto& v = m.valids[b];
+        auto pos = std::find_if(v.begin(), v.end(), [&](Charset* x) { return x->dimension > cs->dimension; });
+        v.insert(pos, cs);
+      }
+    }
+  }
+  return m;
+}
+
 static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   Coding* c = &cs;
   CodingType t = c->type;
@@ -346,6 +448,8 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   std::string out;
   bool latin_props = false;
   Value latin_charset = Qnil;
+  std::vector<CharsetRun> runs;
+  bool mb_props = false;
   switch (t) {
     case CodingType::Utf8: {
       std::string_view v = in;
@@ -373,18 +477,24 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
       break;
     }
     case CodingType::Charset:
-      for (unsigned char b : in) {
-        // First charset in the coding's list that decodes this byte wins.
-        Value ch = Qnil, which = Qnil;
-        for (Value l = c->charset_list; consp(l) && nilp(ch); l = XCDR(l)) {
-          Charset* cs = find_charset(XCAR(l));
-          if (cs && cs->dimension == 1) { ch = decode_char(*cs, b); which = XCAR(l); }
-        }
-        if (!fixnump(ch)) { append_char(out, b < 0x80 ? b : byte8_to_char(b)); continue; }
-        append_char(out, xfixnum(ch));
-        if (xfixnum(ch) >= 0x80 && !(which == Q<"ascii">)) { latin_props = true; latin_charset = which; }
+    case CodingType::Iso2022:
+    case CodingType::Sjis:
+    case CodingType::Big5:
+    case CodingType::EmacsMule: {
+      MbCoding& m = mb_coding(*c);
+      std::vector<int64_t> chars;
+      chars.reserve(in.size());
+      switch (t) {
+        case CodingType::Charset: decode_charset_mb(m, in, chars, runs); break;
+        case CodingType::Iso2022: decode_iso_2022(m, in, chars, runs); break;
+        case CodingType::Sjis: decode_sjis(m, in, chars, runs); break;
+        case CodingType::Big5: decode_big5(m, in, chars, runs); break;
+        default: decode_emacs_mule(m, in, chars, runs); break;
       }
+      for (int64_t ch : chars) append_char(out, ch);
+      mb_props = !runs.empty();
       break;
+    }
     default:
       for (unsigned char b : in) {
         if (b < 0x80) out.push_back(char(b));
@@ -409,6 +519,14 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
               ? xvector(bc->subsidiaries)->items()[eol_idx]
               : (changed ? base : c->name);
   Value r = make_string(out, true);
+  if (mb_props) {
+    // coding.c produce_charset: each run carries (charset NAME).
+    int64_t len = xstring(r)->size;
+    PropList pl;
+    for (const CharsetRun& run : runs)
+      if (run.from < run.to) pl.modify(len, run.from, run.to, list2(Q<"charset">, run.charset), 0);
+    set_string_props(r, pl);
+  }
   if (latin_props) {
     // Like Emacs: decoded non-ASCII runs carry (charset iso-8859-1).
     std::vector<int64_t> chars = string_to_chars(r);
@@ -543,7 +661,7 @@ static Value encode_chars(Value s, Coding& c, Value* used) {
       hs.restore();   // safe_calln
     }
     after = current_buffer_value();
-    text = funcall_lisp(Q<"buffer-substring-no-properties">, {funcall_lisp(Q<"point-min">, {}), funcall_lisp(Q<"point-max">, {})});
+    text = funcall_lisp(Q<"buffer-substring">, {funcall_lisp(Q<"point-min">, {}), funcall_lisp(Q<"point-max">, {})});
   } catch (...) {
     unbind_to(depth);
     funcall_lisp(Q<"set-buffer">, {saved});
@@ -604,6 +722,64 @@ static Value encode_chars_raw(Value s, Coding& c, Value* used) {
     else out += "\xFF\xFE";
   }
   if (c.type == CodingType::Utf8 && c.bom) out += "\xEF\xBB\xBF";
+  if (c.type == CodingType::Iso2022 || c.type == CodingType::Sjis || c.type == CodingType::Big5 ||
+      c.type == CodingType::EmacsMule || c.type == CodingType::Charset) {
+    MbCoding& m = mb_coding(c);
+    if (c.type == CodingType::Iso2022 || c.type == CodingType::EmacsMule) {
+      // coding.c handle_charset_annotation: a `charset' text property names
+      // the preferred charset for the chars it covers.
+      std::vector<Charset*> pref;
+      if (stringp(s) && !nilp(xstring(s)->plist)) {
+        pref.assign(chars.size(), nullptr);
+        for (size_t i = 0; i < chars.size(); ++i) {
+          Value v = funcall_lisp(Q<"get-text-property">, {make_fixnum(int64_t(i)), Q<"charset">, s});
+          if (Charset* cs = symbolp(v) && !nilp(v) ? find_charset(v) : nullptr) {
+            if (std::find(m.charsets.begin(), m.charsets.end(), cs) != m.charsets.end()) pref[i] = cs;
+          }
+        }
+      }
+      if (c.type == CodingType::Iso2022) encode_iso_2022(m, chars, out, eol, pref);
+      else {
+        std::vector<int64_t> ec;
+        std::vector<Charset*> ep;
+        for (size_t i = 0; i < chars.size(); ++i) {
+          if (chars[i] == '\n' && eol != EOL_UNIX) {
+            if (eol == EOL_DOS) { ec.push_back('\r'); ep.push_back(nullptr); }
+            ec.push_back(eol == EOL_MAC ? '\r' : '\n');
+          } else {
+            ec.push_back(chars[i]);
+          }
+          ep.push_back(pref.empty() ? nullptr : pref[i]);
+        }
+        encode_emacs_mule(m, ec, out, ep);
+      }
+      *used = c.name;
+      return make_string(out, false);
+    }
+    if (c.type == CodingType::Iso2022) {
+      encode_iso_2022(m, chars, out, eol, {});
+    } else {
+      // EOL first: these codings pass control chars through.
+      std::vector<int64_t> ec;
+      ec.reserve(chars.size());
+      for (int64_t ch : chars) {
+        if (ch == '\n' && eol != EOL_UNIX) {
+          if (eol == EOL_DOS) ec.push_back('\r');
+          ec.push_back(eol == EOL_MAC ? '\r' : '\n');
+        } else {
+          ec.push_back(ch);
+        }
+      }
+      switch (c.type) {
+        case CodingType::Sjis: encode_sjis(m, ec, out); break;
+        case CodingType::Big5: encode_big5(m, ec, out); break;
+        case CodingType::EmacsMule: encode_emacs_mule(m, ec, out, {}); break;
+        default: encode_charset_mb(m, ec, out); break;
+      }
+    }
+    *used = c.name;
+    return make_string(out, false);
+  }
   for (int64_t ch : chars) {
     if (ch == '\n' && eol != EOL_UNIX) {
       if (eol == EOL_DOS) put_byte_seq('\r');
@@ -824,6 +1000,9 @@ void mark_coding_roots(Tracer& t) {
   mark_charset_roots(t);
   for (auto& c : codings) {
     t.mark(c.charset_list);
+    t.mark(c.iso_initial);
+    t.mark(c.iso_request);
+    t.mark(c.iso_usage);
     t.mark(c.bom_auto);
     t.mark(c.name); t.mark(c.base); t.mark(c.plist); t.mark(c.aliases); t.mark(c.spec_type); t.mark(c.subsidiaries);
   }
@@ -1190,7 +1369,8 @@ EL_INIT_PRIO(init_coding, 40) {
     return Qnil;
   });
   DEFUN("encode-coding-region", (Value a, Value b, Value coding, Opt<Value> dest) -> Value {
-    Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+    // The region's `charset' text properties guide iso-2022/emacs-mule.
+    Value s = funcall_lisp(Q<"buffer-substring">, {a, b});
     if (dest && !nilp(*dest)) return funcall_lisp(Q<"encode-coding-string">, {s, coding, Qnil, *dest == Qt ? Qnil : *dest});
     Value r = funcall_lisp(Q<"encode-coding-string">, {s, coding});
     replace_region_fn(a, b, funcall_lisp(Q<"string-to-multibyte">, {r}));

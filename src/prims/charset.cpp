@@ -393,7 +393,8 @@ static void define(Value name, Value* a) {
 }
 
 static void builtin(const char* n, int64_t dim, std::initializer_list<int64_t> space, int64_t offset,
-                    const char* doc, bool ascii_compat, bool supplementary = false, int64_t max_code = -1) {
+                    const char* doc, bool ascii_compat, bool supplementary = false, int64_t max_code = -1,
+                    int64_t iso_final = -1, int64_t mule_id = -1) {
   Value name = intern(n);
   Value a[16];
   for (Value& x : a) x = Qnil;
@@ -405,8 +406,14 @@ static void builtin(const char* n, int64_t dim, std::initializer_list<int64_t> s
   a[7] = boolv(ascii_compat);
   a[8] = boolv(supplementary);
   if (max_code >= 0) a[3] = make_fixnum(max_code);
+  if (iso_final >= 0) a[4] = make_fixnum(iso_final);
+  if (mule_id >= 0) a[6] = make_fixnum(mule_id);
   a[10] = make_fixnum(offset);
-  a[15] = list({Q<":name">, name, Q<":dimension">, make_fixnum(dim), Q<":code-space">, cs, Q<":code-offset">,
+  // charset.c define_charset_internal's plist.
+  a[15] = list({Q<":name">, name, Q<":dimension">, make_fixnum(dim), Q<":code-space">, cs,
+                Q<":iso-final-char">, iso_final >= 0 ? make_fixnum(iso_final) : Qnil,
+                Q<":emacs-mule-id">, mule_id >= 0 ? make_fixnum(mule_id) : Qnil,
+                Q<":ascii-compatible-p">, boolv(ascii_compat), Q<":code-offset">,
                 make_fixnum(offset), Q<":docstring">, make_string_auto(doc), Q<":short-name">,
                 make_string_auto(n), Q<":long-name">, make_string_auto(doc)});
   define(name, a);
@@ -419,7 +426,7 @@ EL_INIT_PRIO(init_charsets, 38) {
   defvar_lisp("inhibit-load-charset-map", Qnil);
   defvar_lisp("current-iso639-language", Qnil);
   defvar_lisp("emacs-mule-charset-table", make_vector(256, Qnil));
-  builtin("ascii", 1, {0, 127}, 0, "ASCII (ISO646 IRV)", true);
+  builtin("ascii", 1, {0, 127}, 0, "ASCII (ISO646 IRV)", true, false, -1, 'B', 0);
   builtin("iso-8859-1", 1, {0, 255}, 0, "Latin-1 (ISO/IEC 8859-1)", true);
   builtin("unicode", 3, {0, 255, 0, 255, 0, 16}, 0, "Unicode (ISO10646)", true, false, 0x10FFFF);
   // charset.c syms_of_charset: emacs and eight-bit are supplementary;

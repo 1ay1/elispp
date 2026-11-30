@@ -216,7 +216,9 @@ EL_INIT(init_print) {
   defvar_lisp("print-quoted", Qt);
   defvar_lisp("print-continuous-numbering", Qnil);
   defvar_lisp("print-number-table", Qnil);
-  defvar_lisp("print-charset-text-property", Qnil);
+  // print.c: `default' prints `charset' only where it differs from the
+  // charset priorities' guess.
+  defvar_lisp("print-charset-text-property", Q<"default">);
   defvar_lisp("print-symbols-bare", Qnil);
   defvar_lisp("print-integers-as-characters", Qnil);
   defvar_lisp("print-unreadable-function", Qnil);
