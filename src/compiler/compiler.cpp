@@ -277,7 +277,7 @@ struct Compiler {
     c->binds.resize(mark);
     c->next_slot = base;
     if (n == 1 && node->mode[0] == PMode::Raw)
-      return A(c).make<NLet1>(NLet1{{NLet1::run}, node->slots[0], node->vals[0], node->body});
+      return A(c).make<NLet1>(NLet1{{NLet1::run}, node->slots[0], node->vals[0], node->body, node->syms[0]});
     return node;
   }
 

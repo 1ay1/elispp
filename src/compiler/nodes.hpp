@@ -188,6 +188,13 @@ struct NWhile : Node {
 };
 
 // ---------------------------------------------------------------- binding
+// eval.c Flet decides lexical vs dynamic when the binding is made: a
+// variable compiled as lexical that has since become special (e.g. a
+// `require' earlier in the same form defvar'd it) is bound dynamically
+// too, so callees see the value. Body references still read the slot.
+[[gnu::always_inline]] inline void bind_if_now_special(Value sym, Value v) {
+  if (xsymbol(sym)->special) [[unlikely]] specbind(sym, v);
+}
 struct NLet : Node {
   int32_t n;
   bool sequential;
@@ -203,8 +210,8 @@ struct NLet : Node {
       for (int32_t i = 0; i < n->n; ++i) {
         Value v = EV(n->vals[i], f);
         switch (n->mode[i]) {
-          case PMode::Raw: f->slots[n->slots[i]] = v; break;
-          case PMode::Box: f->slots[n->slots[i]] = cons(n->syms[i], v); break;
+          case PMode::Raw: f->slots[n->slots[i]] = v; bind_if_now_special(n->syms[i], v); break;
+          case PMode::Box: f->slots[n->slots[i]] = cons(n->syms[i], v); bind_if_now_special(n->syms[i], v); break;
           case PMode::Special: specbind(n->syms[i], v); break;
         }
       }
@@ -212,14 +219,17 @@ struct NLet : Node {
       for (int32_t i = 0; i < n->n; ++i) f->slots[n->slots[i]] = EV(n->vals[i], f);
       for (int32_t i = 0; i < n->n; ++i) {
         switch (n->mode[i]) {
-          case PMode::Raw: break;
-          case PMode::Box: f->slots[n->slots[i]] = cons(n->syms[i], f->slots[n->slots[i]]); break;
+          case PMode::Raw: bind_if_now_special(n->syms[i], f->slots[n->slots[i]]); break;
+          case PMode::Box:
+            bind_if_now_special(n->syms[i], f->slots[n->slots[i]]);
+            f->slots[n->slots[i]] = cons(n->syms[i], f->slots[n->slots[i]]);
+            break;
           case PMode::Special: specbind(n->syms[i], f->slots[n->slots[i]]); break;
         }
       }
     }
     Value r = EV(n->body, f);
-    if (n->any_special) unbind_to(depth);
+    if (specpdl.size() != depth) unbind_to(depth);
     return r;
   END_EV
 };
@@ -229,8 +239,16 @@ struct NLet1 : Node {
   int32_t slot;
   Node* val;
   Node* body;
+  Value sym;
   NODE_EV(NLet1)
-    f->slots[n->slot] = EV(n->val, f);
+    Value v = f->slots[n->slot] = EV(n->val, f);
+    if (xsymbol(n->sym)->special) [[unlikely]] {
+      size_t depth = specpdl.size();
+      specbind(n->sym, v);
+      Value r = EV(n->body, f);
+      unbind_to(depth);
+      return r;
+    }
     return EV(n->body, f);
   END_EV
 };
