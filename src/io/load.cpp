@@ -635,12 +635,31 @@ EL_INIT(init_load) {
       }
     }
     if (!nilp(memq_value(feature, find_symbol_value(Qfeatures)))) return feature;
-    Value file = filename ? *filename : feature->name;
-    Value r = load_file(file, bool(noerror), true, false, false);
+    // A certain amount of recursive `require' is legitimate, but requiring
+    // the same feature recursively more than 3 times is an error.
+    static Value require_nesting_list = (staticpro(&require_nesting_list), Qnil);
+    int nesting = 0;
+    for (Value t = require_nesting_list; consp(t); t = XCDR(t))
+      if (XCAR(t) == feature.value()) nesting++;
+    if (nesting > 3)
+      error("Recursive `require' for feature `%s'", std::string(symbol_name(feature)).c_str());
+    struct NestGuard {
+      Value saved;
+      ~NestGuard() { require_nesting_list = saved; }
+    } guard{require_nesting_list};
+    GcRoot keep_saved(guard.saved);
+    require_nesting_list = cons(feature.value(), require_nesting_list);
+    bool no_file = !filename || nilp(*filename);
+    Value file = no_file ? feature->name : *filename;
+    Value r = load_file(file, noerror && !nilp(*noerror), true, false, no_file);
     if (nilp(r)) return Qnil;
+    // Failing to provide FEATURE is an error even with NOERROR.
     if (nilp(memq_value(feature, find_symbol_value(Qfeatures)))) {
-      if (noerror) return Qnil;
-      error("Loading file %s failed to provide feature ‘%s’", str(file).c_str(),
+      Value lh = find_symbol_value(Q<"load-history">);
+      Value loaded = consp(lh) && consp(XCAR(lh)) ? XCAR(XCAR(lh)) : Qnil;
+      if (!stringp(loaded))
+        error("Required feature `%s' was not provided", std::string(symbol_name(feature)).c_str());
+      error("Loading file %s failed to provide feature `%s'", str(loaded).c_str(),
             std::string(symbol_name(feature)).c_str());
     }
     return feature;

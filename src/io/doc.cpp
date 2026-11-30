@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include "prims/defun.hpp"
@@ -130,6 +131,28 @@ EL_INIT(init_doc) {
     char buf[65536];
     for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) all.append(buf, size_t(n));
     close(fd);
+    // Vbuild_files: the object files of this build (buildobj.h), used by
+    // help-C-file-name to pick a primitive's source file. This is GNU
+    // Emacs's list for an X/GTK build, whose etc/DOC we read.
+    if (nilp(find_symbol_value(Q<"build-files">))) {
+      static const char* const buildobj[] = {
+          "dispnew.o", "frame.o", "scroll.o", "xdisp.o", "menu.o", "xmenu.o", "window.o", "charset.o",
+          "coding.o", "category.o", "ccl.o", "character.o", "chartab.o", "bidi.o", "cm.o", "term.o",
+          "terminal.o", "xfaces.o", "xterm.o", "xfns.o", "xselect.o", "xrdb.o", "xsmfns.o", "xsettings.o",
+          "gtkutil.o", "emacsgtkfixed.o", "dbusbind.o", "emacs.o", "keyboard.o", "macros.o", "keymap.o",
+          "sysdep.o", "bignum.o", "buffer.o", "filelock.o", "insdel.o", "marker.o", "minibuf.o", "fileio.o",
+          "dired.o", "cmds.o", "casetab.o", "casefiddle.o", "indent.o", "search.o", "regex-emacs.o",
+          "undo.o", "alloc.o", "pdumper.o", "data.o", "doc.o", "editfns.o", "callint.o", "eval.o",
+          "floatfns.o", "fns.o", "sort.o", "font.o", "print.o", "lread.o", "emacs-module.o", "syntax.o",
+          "bytecode.o", "comp.o", "dynlib.o", "process.o", "gnutls.o", "callproc.o", "region-cache.o",
+          "sound.o", "timefns.o", "atimer.o", "doprnt.o", "intervals.o", "textprop.o", "composite.o",
+          "xml.o", "lcms.o", "inotify.o", "profiler.o", "decompress.o", "thread.o", "systhread.o",
+          "sqlite.o", "treesit.o", "itree.o", "json.o", "xfont.o", "ftfont.o", "ftcrfont.o", "hbfont.o",
+          "fontset.o", "fringe.o", "image.o", "textconv.o", "xgselect.o", "terminfo.o"};
+      Value files = Qnil;
+      for (int i = int(std::size(buildobj)); --i >= 0;) files = cons(make_string_auto(buildobj[i]), files);
+      set_internal(Q<"build-files">, files);
+    }
     set_internal(Q<"internal-doc-file-name">, filename.value());
     Value delayed = find_symbol_value(Q<"custom-delayed-init-variables">);
     if (!consp(delayed)) delayed = Qnil;

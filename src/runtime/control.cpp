@@ -331,8 +331,32 @@ static Value run_hook(Value hook, Value* args, int64_t n, int mode, Value wrap =
   return mode == 2 ? Qt : Qnil;
 }
 
+// data.c add_to_function_history: remember OLDDEF under the file now
+// being loaded so unload-feature can restore it.
+static void add_to_function_history(Value symbol, Value olddef) {
+  Value past = get(symbol, Q<"function-history">);
+  GcRoot kp(past);
+  Value file = Qnil;
+  for (Value t = find_symbol_value(Qcurrent_load_list); consp(t); t = XCDR(t))
+    if (nilp(XCDR(t)) && stringp(XCAR(t))) file = XCAR(t);
+  Value tem = funcall_lisp(Q<"plist-member">, {past, file, Qequal});
+  if (!nilp(tem)) {
+    // New def from a file used before: drop that file's previous record.
+    if (tem == past) return;
+    int64_t tempos = list_length(past) - list_length(tem);
+    Value prev = funcall_lisp(Q<"nthcdr">, {make_fixnum(tempos - 2), past});
+    xcons(prev)->cdr = XCDR(tem);
+  }
+  put(symbol, Q<"function-history">, cons(file, cons(olddef, past)));
+}
+
 Value Fdefalias_value(Value sym, Value def, Value doc) {
   check_symbol(sym);
+  GcRoot kd(def);
+  // Record in load-history (lisp.h LOADHIST_ATTACH).
+  Value cll = find_symbol_value(Qcurrent_load_list);
+  if (!(cll == Qunbound)) set_internal(Qcurrent_load_list, cons(cons(Q<"defun">, sym), cll));
+  if (Value olddef = xsymbol(sym)->function; !nilp(olddef)) add_to_function_history(sym, olddef);
   Value hook = get(sym, Qdefalias_fset_function);
   if (!nilp(hook)) funcall_lisp(hook, {sym, def});
   else {
@@ -341,9 +365,6 @@ Value Fdefalias_value(Value sym, Value def, Value doc) {
     xsymbol(sym)->function = def;
   }
   if (!nilp(doc)) put(sym, Qfunction_documentation, doc);
-  // Record in load-history (lisp.h LOADHIST_ATTACH).
-  Value cll = find_symbol_value(Qcurrent_load_list);
-  if (!(cll == Qunbound)) set_internal(Qcurrent_load_list, cons(cons(Q<"defun">, sym), cll));
   return sym;
 }
 
@@ -510,9 +531,12 @@ EL_INIT_PRIO(init_control, 20) {
   });
   DEFUN("autoload", (Sym fn, Value file, Opt<Value> doc, Opt<Value> inter, Opt<Value> type) -> Value {
     Value cur = fn->function;
+    check_string(file);
     if (!nilp(cur) && !(consp(cur) && XCAR(cur) == Qautoload)) return Qnil;
-    fn->function = list({Qautoload, file, doc.value_or(Qnil), inter.value_or(Qnil), type.value_or(Qnil)});
-    return fn.value();
+    // eval.c: Fdefalias, so load-history records (defun . FN) and
+    // function-history tracks the definition.
+    return funcall_lisp(Q<"defalias">, {fn.value(), list({Qautoload, file, doc.value_or(Qnil), inter.value_or(Qnil),
+                                                         type.value_or(Qnil)}), Qnil});
   });
   DEFUN("autoload-do-load", (Value fundef, Opt<Value> name, Opt<Value> macro_only) -> Value {
     if (!consp(fundef) || !(XCAR(fundef) == Qautoload)) return fundef;

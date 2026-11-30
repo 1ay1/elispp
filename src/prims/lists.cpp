@@ -320,7 +320,9 @@ static bool member_test(Value a, Value b, int kind) {
 }
 
 EL_INIT(init_lists) {
-  defvar_lisp("features", Qnil);
+  // fns.c: Vfeatures = list1 (Qemacs); terminal.c and dispnew.c then
+  // unconditionally provide multi-tty and tty-child-frames.
+  defvar_lisp("features", list({Q<"tty-child-frames">, Q<"multi-tty">, Q<"emacs">}));
 
   DEFUN("length", (Value s) -> Value { return length_value(s); });
   DEFUN("safe-length", (Value l) -> int64_t {
