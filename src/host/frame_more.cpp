@@ -3,6 +3,7 @@
 // Geometry answers come from the window tree in character cells. Anything
 // genuinely visual (scrolling by screen lines, mouse position, raising) is
 // delegated to the Host where it has meaning, with batch-mode defaults.
+#include <algorithm>
 #include "editor/buffer.hpp"
 #include "elispp/elispp.hpp"
 #include "host/frame.hpp"
@@ -33,28 +34,113 @@ static void set_frame_size(Value f, int64_t cols, int64_t lines) {
   resize_frame_windows(frame, cols, lines);
 }
 
-// Scroll by N screen lines in the text model (a display host may redefine).
-static void scroll_lines(int64_t n) {
-  Value w = funcall_lisp(Q<"selected-window">, {});
+// window.c window_scroll_line_based (the text-terminal path): scroll WINDOW
+// N lines (or N screens with WHOLE), keeping point outside the scroll
+// margins, honouring scroll-preserve-screen-position.
+static int64_t preserve_vpos = -1, preserve_hpos = 0;
+static void window_scroll_line_based(Value window, int64_t n, bool whole, bool noerror) {
+  auto call = [](const char* f, std::initializer_list<Value> a) { return funcall_lisp(intern(f), a); };
+  auto vmotion = [&](Value lines) { return call("vertical-motion", {lines, window}); };
   BufferObj* b = current_buffer();
-  Value start = funcall_lisp(Q<"window-start">, {w});
-  int64_t p = xfixnum(start);
-  if (n > 0) {
-    for (int64_t k = 0; k < n; ++k) {
-      while (p < b->zv && b->text[size_t(p - 1)] != U'\n') ++p;
-      if (p >= b->zv) { if (k == 0) xsignal0(Q<"end-of-buffer">); break; }
-      ++p;
+  Value opoint = call("point-marker", {});
+  GcRoot ko(opoint);
+  int64_t ht = xfixnum(call("window-body-height", {window}));
+  int64_t startpos = xfixnum(call("window-start", {window}));
+  Value original = Qnil;
+  GcRoot korig(original);
+  if (whole) {
+    Value nscl = find_symbol_value(Q<"next-screen-context-lines">);
+    int64_t c = fixnump(nscl) ? std::clamp<int64_t>(xfixnum(nscl), 0, 1000000) : 2;
+    n *= std::max<int64_t>(1, ht - c);
+  }
+  Value spsp = find_symbol_value(Q<"scroll-preserve-screen-position">);
+  if (spsp == Qunbound) spsp = Qnil;
+  if (!nilp(spsp)) {
+    Value lc = find_symbol_value(Q<"last-command">);
+    if (preserve_vpos <= 0 || !symbolp(lc) || nilp(get(lc, Q<"scroll-command">))) {
+      // compute_motion from window start to point
+      int64_t vpos = 0, p = startpos;
+      while (p < b->pt) { if (b->text[size_t(p - 1)] == U'\n') ++vpos; ++p; }
+      preserve_vpos = vpos;
+      preserve_hpos = xfixnum(call("current-column", {}));
+    }
+    original = cons(make_fixnum(preserve_hpos), make_fixnum(preserve_vpos));
+  }
+  if (nilp(call("pos-visible-in-window-p", {make_fixnum(b->pt), window}))) {
+    vmotion(make_fixnum(-(ht / 2)));
+    startpos = b->pt;
+  }
+  b->pt = startpos;
+  bool lose = n < 0 && b->pt == b->begv;
+  vmotion(make_fixnum(n));
+  int64_t pos = b->pt;
+  bool bolp = !nilp(call("bolp", {}));
+  (void)bolp;
+  b->pt = xfixnum(call("marker-position", {opoint}));
+  if (lose) {
+    if (noerror) return;
+    xsignal0(Q<"beginning-of-buffer">);
+  }
+  if (pos < b->zv) {
+    Value sm = find_symbol_value(Q<"scroll-margin">);
+    int64_t margin = fixnump(sm) && xfixnum(sm) > 0 ? std::clamp<int64_t>(xfixnum(sm), 0, std::min((ht - 1) / 2, int64_t(ht * 0.25))) : 0;
+    call("set-window-start", {window, make_fixnum(pos), Qt});
+    int64_t op = xfixnum(call("marker-position", {opoint}));
+    if (!nilp(spsp) && margin == 0 && (whole || spsp != Qt)) {
+      b->pt = pos;
+      vmotion(original);
+    } else if (n > 0) {
+      int64_t top_margin;
+      if (margin > 0) {
+        b->pt = pos;
+        vmotion(make_fixnum(margin));
+        top_margin = b->pt;
+      } else top_margin = pos;
+      if (top_margin <= op) b->pt = op;
+      else if (!nilp(spsp)) {
+        int64_t nlines = preserve_vpos;
+        b->pt = pos;
+        if (preserve_vpos < margin) nlines = margin;
+        else if (preserve_vpos >= ht - margin) nlines = ht - margin - 1;
+        vmotion(cons(make_fixnum(preserve_hpos), make_fixnum(nlines)));
+      } else b->pt = top_margin;
+    } else if (n < 0) {
+      b->pt = pos;
+      Value tem = vmotion(make_fixnum(ht - margin));
+      int64_t bottom_margin = xfixnum(tem) == ht - margin ? b->pt : b->pt + 1;
+      if (bottom_margin > op) b->pt = op;
+      else if (!nilp(spsp)) {
+        int64_t nlines = preserve_vpos;
+        b->pt = pos;
+        if (preserve_vpos < margin) nlines = margin;
+        else if (preserve_vpos >= ht - margin) nlines = ht - margin - 1;
+        vmotion(cons(make_fixnum(preserve_hpos), make_fixnum(nlines)));
+      } else vmotion(make_fixnum(-1));
     }
   } else {
-    for (int64_t k = 0; k < -n; ++k) {
-      if (p <= b->begv) { if (k == 0) xsignal0(Q<"beginning-of-buffer">); break; }
-      --p;
-      while (p > b->begv && b->text[size_t(p - 2)] != U'\n') --p;
-    }
+    if (noerror) return;
+    xsignal0(Q<"end-of-buffer">);
   }
-  funcall_lisp(Q<"set-window-start">, {w, make_fixnum(p)});
-  if (b->pt < p) b->pt = p;
 }
+
+// window.c scroll_command
+static void scroll_command(Value window, Value n, int direction) {
+  size_t depth = specpdl.size();
+  extern Value save_state(int which);
+  bool other = !(window == funcall_lisp(Q<"selected-window">, {}));
+  Value wbuf = funcall_lisp(Q<"window-buffer">, {window});
+  if (other || !(wbuf == current_buffer_value())) {
+    record_unwind(SpecBinding::UnwindExcursion, save_state(0));
+    funcall_lisp(Q<"set-buffer">, {wbuf});
+  }
+  if (other) funcall_lisp(Q<"goto-char">, {funcall_lisp(Q<"window-point">, {window})});
+  if (nilp(n)) window_scroll_line_based(window, direction, true, false);
+  else if (n == Q<"-">) window_scroll_line_based(window, -direction, true, false);
+  else window_scroll_line_based(window, xfixnum(funcall_lisp(Q<"prefix-numeric-value">, {n})) * direction, false, false);
+  if (other) funcall_lisp(Q<"set-window-point">, {window, make_fixnum(current_buffer()->pt)});
+  unbind_to(depth);
+}
+
 
 EL_INIT_PRIO(init_frame_more, 126) {
   DEFUN("window-list", (Opt<Value> frame, Opt<Value> minibuf, Opt<Value> window) -> Value {
@@ -168,16 +254,11 @@ EL_INIT_PRIO(init_frame_more, 126) {
   DEFUN("set-window-cursor-type", (Value w, Value type) -> Value { return type; });
   DEFUN("window-cursor-info", (Opt<Value> w) -> Value { return Qnil; });
   DEFUN("scroll-up", (Opt<Value> n) -> Value {
-    Value w = funcall_lisp(Q<"selected-window">, {});
-    int64_t lines = n && fixnump(*n) ? xfixnum(*n) : xfixnum(funcall_lisp(Q<"window-body-height">, {w})) - 2;
-    if (n && *n == Q<"-">) lines = -(xfixnum(funcall_lisp(Q<"window-body-height">, {w})) - 2);
-    scroll_lines(lines);
+    scroll_command(funcall_lisp(Q<"selected-window">, {}), n.value_or(Qnil), 1);
     return Qnil;
   });
   DEFUN("scroll-down", (Opt<Value> n) -> Value {
-    Value w = funcall_lisp(Q<"selected-window">, {});
-    int64_t lines = n && fixnump(*n) ? xfixnum(*n) : xfixnum(funcall_lisp(Q<"window-body-height">, {w})) - 2;
-    scroll_lines(-lines);
+    scroll_command(funcall_lisp(Q<"selected-window">, {}), n.value_or(Qnil), -1);
     return Qnil;
   });
   DEFUN("scroll-left", (Opt<Value> n, Opt<Value> set_min) -> int64_t {

@@ -90,10 +90,15 @@ static std::vector<Value> overlays_covering(BufferObj* b, int64_t pos, bool incl
   return out;
 }
 
-Value overlay_char_property(BufferObj* b, int64_t pos, Value prop, Value* which) {
+Value overlay_char_property(BufferObj* b, int64_t pos, Value prop, Value* which, Value window) {
   for (Value v : overlays_covering(b, pos, false)) {
     OverlayObj* o = native_of<OverlayObj>(v);
-    // `window' restricts an overlay to one window; hosts resolve that, the engine shows all.
+    // textprop.c: with a WINDOW object, an overlay whose `window' property
+    // names another window doesn't apply.
+    if (!nilp(window)) {
+      Value ow = textget(o->plist, Q<"window">);
+      if (!nilp(ow) && !(ow == window)) continue;
+    }
     Value val = textget(o->plist, prop);
     bool found = false;
     for (Value l = o->plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))

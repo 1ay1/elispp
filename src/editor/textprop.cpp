@@ -444,15 +444,24 @@ static Value scan_change(Value pos, Value object, Value limit, bool forward, Sam
 }
 
 // get-char-property: overlays (by priority) then text properties.
-Value overlay_char_property(BufferObj* b, int64_t pos, Value prop, Value* which);   // overlay.cpp
+Value overlay_char_property(BufferObj* b, int64_t pos, Value prop, Value* which, Value window);   // overlay.cpp
+// textprop.c: a window OBJECT means its buffer (window-specific overlays).
+static Value window_object(Value& object) {
+  if (!pvecp(object, PVec::Window)) return Qnil;
+  Value w = object;
+  if (nilp(funcall_lisp(Q<"window-live-p">, {w}))) wrong_type(Q<"window-live-p">, w);
+  object = funcall_lisp(Q<"window-buffer">, {w});
+  return w;
+}
 
 static Value get_char_property(Value pos, Value prop, Value object, Value* overlay) {
   if (overlay) *overlay = Qnil;
+  Value win = window_object(object);
   if (nilp(object) || pvecp(object, PVec::Buffer)) {
     BufferObj* b = nilp(object) ? current_buffer() : as<BufferObj>(object).ptr();
     int64_t p = position_arg(pos);
     Value which = Qnil;
-    Value v = overlay_char_property(b, p, prop, &which);
+    Value v = overlay_char_property(b, p, prop, &which, win);
     if (!nilp(which)) { if (overlay) *overlay = which; return v; }
     if (p < 1 || p >= b->z()) return Qnil;
     return textget(b->props.plist_at(p - 1), prop);
@@ -489,6 +498,7 @@ EL_INIT(init_textprop) {
   });
   DEFUN("get-pos-property", (Value pos, Value prop, Opt<Value> object) -> Value {
     Value obj = object.value_or(Qnil);
+    Value win = window_object(obj);
     if (!(nilp(obj) || pvecp(obj, PVec::Buffer))) return get_char_property(pos, prop, obj, nullptr);
     BufferObj* b = nilp(obj) ? current_buffer() : as<BufferObj>(obj).ptr();
     int64_t p = position_arg(pos);
@@ -498,6 +508,10 @@ EL_INIT(init_textprop) {
     for (Value v : b->overlays) {
       OverlayObj* o = native_of<OverlayObj>(v);
       if (o->start > p || o->end < p) continue;
+      if (!nilp(win)) {
+        Value ow = textget(o->plist, Q<"window">);
+        if (!nilp(ow) && !(ow == win)) continue;
+      }
       if ((o->start == p && o->front_advance) || (o->end == p && !o->rear_advance)) continue;
       bool found = !nilp(textget(o->plist, prop));
       if (!found) continue;
