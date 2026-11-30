@@ -388,6 +388,11 @@ static void barf_if_interaction_inhibited() {
 }
 
 EL_INIT_PRIO(init_minibuf, 300) {
+  // minibuf.c / fileio.c / coding.c set these with Fset (bound, not
+  // special).
+  for (const char* v : {"coding-system-history", "yes-or-no-p-history", "custom-variable-history",
+                        "buffer-name-history"})
+    if (find_symbol_value(intern(v)) == Qunbound) set_default(intern(v), Qnil);
   staticpro(&minibuffer_list);
   staticpro(&command_loop_level_list);
   staticpro(&minibuf_prompt);

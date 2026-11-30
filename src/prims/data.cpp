@@ -269,6 +269,14 @@ uint64_t sxhash_equal(Value v, int depth) {
         return h;
       }
       if (x->type == PVec::Marker) return 77;
+      if (x->type == PVec::Lib) {
+        // fns.c sxhash_obj: with symbols-with-pos-enabled a symbol with
+        // position hashes as its bare symbol (so it can match `equal').
+        extern bool symbols_with_pos_enabled_flag;
+        extern bool symbol_with_pos_p(Value);
+        extern Value symbol_with_pos_sym(Value);
+        if (symbols_with_pos_enabled_flag && symbol_with_pos_p(v)) return sxhash_eq(symbol_with_pos_sym(v));
+      }
       if (x->type == PVec::CharTable || x->type == PVec::SubCharTable) {
         // fns.c sxhash_obj: char-tables hash like vectors (first slots).
         extern Value char_table_print_vector(Value ct);
