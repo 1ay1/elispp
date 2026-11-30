@@ -120,6 +120,20 @@ static void append_seq_chars(std::string& out, bool& mb, Value x) {
   (void)out;
 }
 
+// textprop.c add_properties on a fresh interval conses each new property
+// onto the front: copying a plist this way reverses its pairs (a repeated
+// property keeps its first position with the last value).
+Value readd_plist_order(Value pl) {
+  Value outp = Qnil;
+  for (Value l = pl; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
+    bool seen = false;
+    for (Value m = outp; consp(m) && consp(XCDR(m)); m = XCDR(XCDR(m)))
+      if (XCAR(m) == XCAR(l)) { xcons(XCDR(m))->car = XCAR(XCDR(l)); seen = true; break; }
+    if (!seen) outp = cons(XCAR(l), cons(XCAR(XCDR(l)), outp));
+  }
+  return outp;
+}
+
 Value Fconcat(Value* args, int64_t n) {
   bool mb = false;
   for (int64_t i = 0; i < n; ++i) {
@@ -166,10 +180,16 @@ Value Fconcat(Value* args, int64_t n) {
   }
   Value r = make_string(out, mb);
   if (!nilp(props)) {
+    // fns.c concat copies properties with add_text_properties_from_list:
+    // each interval's plist is added to a fresh interval, which conses the
+    // pairs in reverse order. Reproduce that order exactly.
+    auto reversed_pairs = [](Value pl) { return readd_plist_order(pl); };
     Value flat = Qnil;
     for (Value l = props; consp(l); l = XCDR(l)) {
       Value e = XCAR(l);
-      flat = cons(XCAR(e), cons(XCAR(XCDR(e)), cons(XCAR(XCDR(XCDR(e))), flat)));
+      Value pl = reversed_pairs(XCAR(XCDR(XCDR(e))));
+      if (nilp(pl)) continue;
+      flat = cons(XCAR(e), cons(XCAR(XCDR(e)), cons(pl, flat)));
     }
     xstring(r)->plist = flat;
   }
@@ -207,7 +227,10 @@ Value Fsubstring(Value s, Value from, Value to) {
       int64_t st = xfixnum(XCAR(l)), en = xfixnum(XCAR(XCDR(l)));
       st = std::max(st, a); en = std::min(en, b);
       if (st < en) {
-        Value last = cons(XCAR(XCDR(XCDR(l))), Qnil);
+        // fns.c substring copies properties with add_text_properties,
+        // which conses each interval's pairs in reverse order.
+        extern Value readd_plist_order(Value pl);
+        Value last = cons(readd_plist_order(XCAR(XCDR(XCDR(l)))), Qnil);
         Value seg = cons(make_fixnum(st - a), cons(make_fixnum(en - a), last));
         if (nilp(tail)) out = seg; else xcons(tail)->cdr = seg;
         tail = last;

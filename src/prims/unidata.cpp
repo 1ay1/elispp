@@ -127,6 +127,9 @@ static void build_syntax_table() {
     else for (int64_t c = a; c <= b; ++c) st->set(c, syntax_entry(code, match));
   });
   st->set_range(0x3FFF80, 0x3FFFFF, syntax_entries[1]);   // raw bytes: punctuation
+  // syntax.c: Fmake_char_table (Qsyntax_table, whitespace); every char's
+  // entry is set explicitly, the default slot stays whitespace.
+  st->dflt = syntax_entries[0];
 }
 
 Value standard_syntax_table() { return std_syntax; }
@@ -251,10 +254,12 @@ EL_INIT_PRIO(init_unidata, 25) {
   DEFUN("copy-syntax-table", (Opt<Value> table) -> Value {
     extern Value copy_char_table(Value);
     Value src = table ? *table : std_syntax;
+    if (!char_table_p(src) || !(xchartab(src)->purpose == Q<"syntax-table">)) wrong_type(Q<"syntax-table-p">, src);
     Value c = copy_char_table(src);
-    // Like Emacs: the copy inherits from the standard table unless it is it.
-    if (nilp(xchartab(c)->parent) && !(src == std_syntax)) {}
-    else if (src == std_syntax) { xchartab(c)->set_range(0, 0x3FFFFF, Qnil); xchartab(c)->parent = std_syntax; }
+    // syntax.c: only the standard syntax table has a default element;
+    // copies inherit from a parent instead (the standard table if none).
+    xchartab(c)->dflt = Qnil;
+    if (nilp(xchartab(c)->parent)) xchartab(c)->parent = std_syntax;
     return c;
   });
   DEFUN("char-syntax", (Char c) -> int64_t {
