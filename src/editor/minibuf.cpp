@@ -157,6 +157,9 @@ static Value recursive_edit_1() {
     specbind(Q<"print-symbols-bare">, Qnil);
   }
   specbind(Q<"inhibit-redisplay">, Qnil);
+  // Changes in the recursive edit must not add undo boundaries to buffers
+  // changed before it (bug#23632).
+  specbind(Q<"undo-auto--undoably-changed-buffers">, Qnil);
   Value val = Qnil;
   HandlerState st;
   handlers.push_back({Handler::Catch, Q<"exit">, Qnil});

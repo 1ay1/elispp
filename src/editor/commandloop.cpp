@@ -468,6 +468,10 @@ static void command_loop_1() {
     } else {
       // Undo boundaries for the previous command's changes.
       call(Q<"undo-auto--add-boundary">, {});
+      // keyboard.c: point_before_last_command_or_undo, so the first change
+      // records where point was when the command started (undo.c).
+      extern void note_point_before_command();
+      note_point_before_command();
       call(Q<"command-execute">, {var(Q<"this-command">)});
     }
     set_internal(Q<"last-prefix-arg">, var(Q<"current-prefix-arg">));

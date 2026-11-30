@@ -16,6 +16,12 @@ Value current_buffer_value();
 static Value last_boundary_buffer = Qnil;
 static int64_t last_boundary_position = 0;
 
+// keyboard.c command_loop_1: point_before_last_command_or_undo.
+void note_point_before_command() {
+  last_boundary_buffer = current_buffer_value();
+  last_boundary_position = current_buffer()->pt;
+}
+
 struct CurrentBuffer {
   Value saved;
   explicit CurrentBuffer(BufferObj* b) : saved(current_buffer_value()) {

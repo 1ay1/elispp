@@ -58,17 +58,103 @@ static int64_t skip_invisible(int64_t pos, int64_t end) {
 
 static bool has_props(BufferObj* b) { return !buffer_props(b).empty() || !b->overlays.empty(); }
 
-static int64_t column_at(BufferObj* b, int64_t pos) {
+// indent.c check_display_width: the column width of a `display' property
+// starting at POS (its run ends at *ENDP), or -1.  (space :width/:align-to)
+// and display strings; images count as unknown without a display engine.
+static int64_t display_width(int64_t pos, int64_t col, int64_t* endp) {
+  Value val = funcall_lisp(Q<"get-char-property">, {make_fixnum(pos), Q<"display">});
+  if (nilp(val)) return -1;
+  int64_t width = -1;
+  Value plist = Qnil;
+  if (consp(val) && XCAR(val) == Q<"space">) {
+    plist = XCDR(val);
+    auto pget = [&](Value k) { return funcall_lisp(Q<"plist-get">, {plist, k}); };
+    Value prop = pget(Q<":width">);
+    if (!(fixnump(prop) && xfixnum(prop) >= 0)) {
+      Value rw = pget(Q<":relative-width">);
+      if (fixnump(rw) && xfixnum(rw) >= 0) prop = rw;
+    }
+    if (fixnump(prop) && xfixnum(prop) >= 0) width = xfixnum(prop);
+    else if (floatp(prop) && xfloat(prop) >= 0) width = int64_t(xfloat(prop) + 0.5);
+    else {
+      prop = pget(Q<":align-to">);
+      if (fixnump(prop) && xfixnum(prop) >= col) width = xfixnum(prop) - col;
+      else if (floatp(prop) && xfloat(prop) >= double(col)) width = int64_t(xfloat(prop) + 0.5) - col;
+    }
+  } else if (stringp(val)) {
+    width = xfixnum(funcall_lisp(Q<"string-width">, {val}));
+  }
+  if (width < 0) return -1;
+  // The end of the property's run (text property or overlay).
+  Value e = funcall_lisp(Q<"next-single-char-property-change">, {make_fixnum(pos), Q<"display">});
+  *endp = fixnump(e) ? xfixnum(e) : pos + 1;
+  if (!nilp(plist) && !nilp(funcall_lisp(Q<"plist-get">, {plist, Q<":relative-width">})) &&
+      current_buffer()->multibyte)
+    width *= std::max<int64_t>(1, char_width(int64_t(current_buffer()->text[size_t(pos - 1)])));
+  return width;
+}
+
+// indent.c scan_for_column: scan from the start of POS's line to END or
+// until the column reaches GOAL, whichever comes first.  Returns the
+// position reached; COL/PREV_* get the column there and the position and
+// column of the last character before it.
+struct ColumnScan {
+  int64_t pos, col, prev_pos, prev_col;
+};
+static ColumnScan scan_for_column(BufferObj* b, int64_t from, int64_t end, int64_t goal) {
   int64_t tw = tab_width();
   bool ctl = !nilp(find_symbol_value(Q<"ctl-arrow">));
-  bool props = has_props(b);
-  int64_t col = 0;
-  for (int64_t p = line_start(b, pos); p < pos;) {
-    if (props) { int64_t q = skip_invisible(p, pos); if (q != p) { p = q; continue; } }
-    col = advance(col, int64_t(b->text[size_t(p - 1)]), tw, ctl);
-    ++p;
+  Value cip = find_symbol_value(Q<"column-ignore-props">);
+  bool ignore_props = !nilp(cip) && cip != Qunbound;
+  bool props = !ignore_props && has_props(b);
+  Value dt = ignore_props ? Qnil : find_symbol_value(Q<"buffer-display-table">);
+  if (dt == Qunbound) dt = Qnil;
+  if (!ignore_props && nilp(dt)) {
+    Value sdt = find_symbol_value(Q<"standard-display-table">);
+    if (sdt != Qunbound) dt = sdt;
   }
-  return col;
+  bool sel_disp = find_symbol_value(Q<"selective-display">) == Qt;
+  int64_t scan = line_start(b, from), col = 0, prev_col = 0, prev_pos = scan;
+  while (scan < end) {
+    if (props) {
+      int64_t q = skip_invisible(scan, end);
+      if (q != scan) { scan = q; continue; }
+    }
+    if (col >= goal) break;
+    prev_col = col;
+    prev_pos = scan;
+    if (props) {
+      int64_t endp = scan;
+      int64_t w = display_width(scan, col, &endp);
+      if (w >= 0) {
+        col += w;
+        if (endp > scan) { scan = endp; continue; }
+      }
+    }
+    int64_t c = int64_t(b->text[size_t(scan - 1)]);
+    Value dv = Qnil;
+    if (!nilp(dt) && pvecp(dt, PVec::CharTable)) dv = aref_value(dt, make_fixnum(c));
+    if (vectorp(dv)) {
+      bool stop = false;
+      for (int64_t i = 0; i < xvector(dv)->size; ++i) {
+        Value g = xvector(dv)->items()[i];
+        int64_t gc = fixnump(g) ? (xfixnum(g) & 0x3FFFFF) : ' ';
+        if (gc == '\n' || (gc == '\r' && sel_disp)) { stop = true; break; }
+        if (gc == '\t') col = (col + tw) / tw * tw;
+        else ++col;
+      }
+      if (stop) break;
+    } else {
+      if (c == '\n' || (c == '\r' && sel_disp)) break;
+      col = advance(col, c, tw, ctl);
+    }
+    ++scan;
+  }
+  return {scan, col, prev_pos, prev_col};
+}
+
+static int64_t column_at(BufferObj* b, int64_t pos) {
+  return scan_for_column(b, pos, pos, INT64_MAX).col;
 }
 
 static void insert_spaces_to(int64_t from_col, int64_t to_col) {
@@ -144,32 +230,24 @@ EL_INIT(init_indent) {
   });
   DEFUN("move-to-column", (Nat column, Opt<Value> force) -> int64_t {
     BufferObj* b = current_buffer();
-    int64_t tw = tab_width();
-    bool ctl = !nilp(find_symbol_value(Q<"ctl-arrow">));
-    bool props = has_props(b);
-    int64_t p = line_start(b, b->pt), col = 0, prev_col = 0;
-    while (p < b->zv && col < column.get()) {
-      if (props) { int64_t q = skip_invisible(p, b->zv); if (q != p) { p = q; continue; } }
-      char32_t c = b->text[size_t(p - 1)];
-      if (c == U'\n') break;
-      prev_col = col;
-      col = advance(col, int64_t(c), tw, ctl);
-      ++p;
-    }
-    b->pt = p;
-    if (col > column.get() && force && *force == Qt && p > b->begv && b->text[size_t(p - 2)] == U'\t') {
-      // Split the tab: replace it with spaces so point lands on COLUMN exactly.
-      b->pt = p - 1;
-      funcall_lisp(Q<"insert-char">, {make_fixnum(' '), make_fixnum(column.get() - prev_col), Qt});
+    int64_t goal = column.get();
+    ColumnScan s = scan_for_column(b, b->pt, b->zv, goal);
+    b->pt = s.pos;
+    int64_t col = s.col;
+    // A tab made us overshoot: change it to spaces and scan through it again.
+    if (force && !nilp(*force) && col > goal && s.prev_pos < b->pt &&
+        b->text[size_t(s.prev_pos - 1)] == U'\t' && s.prev_col < goal) {
+      b->pt = s.prev_pos;
+      funcall_lisp(Q<"insert-char">, {make_fixnum(' '), make_fixnum(goal - s.prev_col), Qt});
       funcall_lisp(Q<"delete-region">, {make_fixnum(b->pt), make_fixnum(b->pt + 1)});
       int64_t goal_pt = b->pt;
-      insert_spaces_to(column.get(), col);
+      funcall_lisp(Q<"indent-to">, {make_fixnum(col)});
       b->pt = goal_pt;
-      return column.get();
+      col = goal;
     }
-    if (col < column.get() && force && *force == Qt) {
-      insert_spaces_to(col, column.get());
-      return column.get();
+    if (col < goal && force && *force == Qt) {
+      funcall_lisp(Q<"indent-to">, {make_fixnum(goal)});
+      col = goal;
     }
     return col;
   });
@@ -192,10 +270,25 @@ EL_INIT(init_indent) {
   });
   DEFUN("display--line-is-continued-p", () -> Value { return Qnil; });
   DEFUN("vertical-motion", (Value lines, Opt<Value> window, Opt<Value> cur_col) -> int64_t {
-    // Without a display, a screen line is a buffer line.
-    int64_t n = fixnump(lines) ? xfixnum(lines) : as<Fixnum>(car(cdr(lines))).get();
+    // Without a display, a screen line is a buffer line.  LINES may be
+    // (COLS . LINES): then stop at column COLS of the target line.
+    Value cols = Qnil;
+    if (consp(lines)) {
+      cols = XCAR(lines);
+      lines = XCDR(lines);
+      if (!numberp(cols)) wrong_type(Qnumberp, cols);
+    }
+    int64_t n = as<Fixnum>(lines).get();
+    // Batch Emacs (no glyph matrices) moves by buffer lines like
+    // forward-line and leaves COLS unapplied; a display host overrides this.
     Value r = funcall_lisp(Q<"forward-line">, {make_fixnum(n)});
-    return n - xfixnum(r);
+    int64_t moved = n - xfixnum(r);
+    if (n > 0 && xfixnum(r) > 0 && current_buffer()->pt == current_buffer()->zv &&
+        current_buffer()->pt > current_buffer()->begv &&
+        current_buffer()->text[size_t(current_buffer()->pt - 2)] != U'\n')
+      --moved;   // the partial last line was not moved over
+    (void)cols;
+    return moved;
   });
   DEFUN("buffer-text-pixel-size", (Opt<Value> buffer, Opt<Value> window, Opt<Value> xlim, Opt<Value> ylim) -> Value {
     Value bv = buffer ? funcall_lisp(Q<"get-buffer">, {*buffer}) : current_buffer_value();

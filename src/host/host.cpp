@@ -17,6 +17,7 @@
 
 namespace el {
 void flush_output();
+extern bool noninteractive_need_newline;   // io/print.cpp
 }
 
 namespace elispp {
@@ -26,6 +27,8 @@ using namespace el;
 // ------------------------------------------------------------ batch defaults
 void Host::message(std::string_view text) {
   flush_output();
+  if (noninteractive_need_newline) fputc('\n', stderr);
+  noninteractive_need_newline = false;
   fwrite(text.data(), 1, text.size(), stderr);
   fputc('\n', stderr);
   fflush(stderr);
@@ -33,6 +36,8 @@ void Host::message(std::string_view text) {
 
 void Host::clear_message() {
   flush_output();
+  if (noninteractive_need_newline) fputc('\n', stderr);
+  noninteractive_need_newline = false;
   fputc('\n', stderr);
   fflush(stderr);
 }

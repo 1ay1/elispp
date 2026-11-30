@@ -1385,8 +1385,11 @@ EL_INIT(init_keymap) {
       m = cons(cons(intern(k), intern(f)), m);
     defvar_lisp("special-event-map", cons(Q<"keymap">, m));
   }
-  for (const char* v : {"function-key-map", "local-function-key-map", "input-decode-map", "key-translation-map"})
+  for (const char* v : {"function-key-map", "input-decode-map", "key-translation-map"})
     defvar_lisp(v, list1(Q<"keymap">));
+  // keyboard.c init_kboard: local-function-key-map's parent is
+  // function-key-map ((keymap) followed by the parent: (keymap . PARENT)).
+  defvar_lisp("local-function-key-map", cons(Q<"keymap">, find_symbol_value(Q<"function-key-map">)));
 
   DEFUN("make-sparse-keymap", (Opt<Value> prompt) -> Value {
     return prompt ? list2(Q<"keymap">, *prompt) : list1(Q<"keymap">);

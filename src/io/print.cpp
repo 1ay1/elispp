@@ -142,9 +142,14 @@ static void flush_stdout() {
   fflush(stdout);
 }
 
+// xdisp.c noninteractive_need_newline: set by printing to stdout in batch;
+// the next message to stderr starts with a newline.
+bool noninteractive_need_newline = false;
+
 void write_output(Value pcf, std::string_view text, bool multibyte) {
   if (nilp(pcf) || pcf == Qunbound) pcf = find_symbol_value(Qstandard_output);
   if (nilp(pcf) || pcf == Qt || pcf == Qunbound) {
+    if (!text.empty()) noninteractive_need_newline = true;
     // Batch Emacs writes text in its internal encoding: raw-byte chars go
     // out as their two-byte internal form (printchar_to_stream).
     if (multibyte) stdout_buf.append(text);
