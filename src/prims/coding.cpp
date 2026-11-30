@@ -774,8 +774,10 @@ static Value encode_chars_raw(Value s, Coding& c, Value* used) {
         break;
       }
       default:
+        // coding.c encode_coding_raw_text: ASCII and raw bytes as single
+        // bytes, every other char as its internal multibyte sequence.
         if (char_byte8_p(ch)) out.push_back(char(char_to_byte8(ch)));
-        else if (ch < 0x100) out.push_back(char(ch));
+        else if (ch < 0x80) out.push_back(char(ch));
         else append_char(out, ch);
     }
   };

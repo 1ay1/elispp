@@ -40,6 +40,13 @@ bool eql(Value a, Value b) {
     return bx == by;
   }
   if (bignump(a) && bignump(b)) return mpz_cmp(xbignum(a)->z, xbignum(b)->z) == 0;
+  // fns.c Feql falls back to EQ, which (lisp.h) equates a symbol with
+  // position and its bare symbol under symbols-with-pos-enabled.
+  extern bool symbols_with_pos_enabled_flag;
+  if (symbols_with_pos_enabled_flag) [[unlikely]] {
+    extern bool symbols_with_pos_eq(Value, Value);
+    return symbols_with_pos_eq(a, b);
+  }
   return false;
 }
 

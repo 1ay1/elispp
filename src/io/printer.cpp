@@ -78,6 +78,7 @@ struct Printer {
   Value plength, plevel, unreadable_fn;
   bool to_multibyte_buffer;          // destination is a multibyte buffer (print_prepare)
   bool in_char_table = false;
+  int64_t new_backquote_output = 0;   // print.c: reset per print()
   Value callback_buffer = Qnil;
 
   void str(std::string_view s) { out.append(s); }
@@ -155,7 +156,19 @@ struct Printer {
   // Char-table as print.c lays it out: #^[DEFAULT PARENT PURPOSE ASCII
   // CONTENTS(64)... EXTRAS...]; elispp's trie is flattened into Emacs's
   // 64 top-level slots, each a value or a sub-char-table.
-  static Value char_table_vector(Value ct);
+  // The flattened layout is built once per char-table per print, so
+  // print-circle sees the same sub-table objects in preprocess and print
+  // (the ASCII slot shares the 0..127 sub-char-table, as in Emacs).
+  std::vector<std::pair<Value, Value>> ct_cache;
+  GcVec ct_cache_roots;
+  Value char_table_vector(Value ct) {
+    for (auto& [k, v] : ct_cache) if (k == ct) return v;
+    Value v = char_table_vector_fresh(ct);
+    ct_cache.push_back({ct, v});
+    ct_cache_roots.push_back(v);
+    return v;
+  }
+  static Value char_table_vector_fresh(Value ct);
 
   // Returns true if handled (printed a #N# reference).
   bool circle_prefix(Value obj) {
@@ -566,13 +579,27 @@ struct Printer {
     // print-quoted shorthands.
     if (quoted && consp(XCDR(obj)) && nilp(XCDR(XCDR(obj)))) {
       Value h = XCAR(obj);
-      const char* pre = h == Qquote ? "'" : h == Qfunction ? "#'" : h == Qbackquote ? "`"
-                      : h == Qcomma ? "," : h == Qcomma_at ? ",@" : nullptr;
-      if (pre) {
-        str(pre);
+      if (h == Qquote || h == Qfunction) {
+        str(h == Qquote ? "'" : "#'");
         --depth;   // tail recursion in print.c doesn't count a level
         print(XCAR(XCDR(obj)), escapeflag);
         ++depth;
+        return;
+      }
+      // print.c: `X raises new_backquote_output; ,X and ,@X use the comma
+      // syntax only inside a backquote (and lower it while printing X).
+      if (h == Qbackquote) {
+        out.push_back('`');
+        ++new_backquote_output;
+        print(XCAR(XCDR(obj)), escapeflag);
+        --new_backquote_output;
+        return;
+      }
+      if ((h == Qcomma || h == Qcomma_at) && new_backquote_output > 0) {
+        str(h == Qcomma ? "," : ",@");
+        --new_backquote_output;
+        print(XCAR(XCDR(obj)), escapeflag);
+        ++new_backquote_output;
         return;
       }
     }
@@ -714,10 +741,19 @@ struct Printer {
 }  // namespace
 
 Value char_table_print_vector(Value ct);   // prims/chartab.cpp
-Value Printer::char_table_vector(Value ct) { return char_table_print_vector(ct); }
+Value Printer::char_table_vector_fresh(Value ct) { return char_table_print_vector(ct); }
 
 // print.c print(): set up print-circle numbering, then print OBJ.
 void print_object_full(std::string& out, Value obj, bool escape, bool to_multibyte_buffer) {
+  // print.c Fprinc: a plain string (no text properties) without
+  // print-continuous-numbering goes straight to print_string, skipping
+  // print() and so leaving print_number_index alone.
+  if (!escape && stringp(obj) && nilp(xstring(obj)->plist) && nilp(sv(Q<"print-continuous-numbering">))) {
+    Printer p{out, false};
+    p.to_multibyte_buffer = to_multibyte_buffer;
+    p.print_string_raw(obj);
+    return;
+  }
   Printer p{out, escape};
   p.circle = truthy(sv(Q<"print-circle">));
   p.gensym = truthy(sv(Q<"print-gensym">));
