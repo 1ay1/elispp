@@ -789,15 +789,11 @@ EL_INIT(init_fileio) {
     Value annotations = Qnil;
     GcRoot keepann(annotations);
     auto merge = [](Value a, Value b) {
-      std::vector<Value> v;
-      for (Value l = a; consp(l); l = XCDR(l)) v.push_back(XCAR(l));
-      for (Value l = b; consp(l); l = XCDR(l)) v.push_back(XCAR(l));
-      std::stable_sort(v.begin(), v.end(), [](Value x, Value y) {
-        return !nilp(funcall_lisp(Q<"car-less-than-car">, {x, y}));
-      });
-      Value r = Qnil;
-      for (size_t i = v.size(); i-- > 0;) r = cons(v[i], r);
-      return r;
+      // fileio.c merges with car-less-than-car; sort via the GC-safe `sort'
+      // (a Lisp predicate inside std::stable_sort is a GC hazard).
+      Value all = funcall_lisp(Q<"append">, {a, b});
+      GcRoot keep(all);
+      return funcall_lisp(Q<"sort">, {all, Q<"car-less-than-car">});
     };
     if (!stringp(start)) {
       Value original_buffer = current_buffer_value();

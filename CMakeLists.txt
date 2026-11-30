@@ -20,12 +20,17 @@ if(ELISPP_TOP_LEVEL)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS ON)
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  # No C++20 modules here: skip clang-scan-deps + dyndep on every edit.
+  set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
   if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
   endif()
   find_program(CCACHE ccache)
   if(CCACHE)
-    set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE})
+    # The sloppiness settings let ccache cache TUs compiled with the PCH.
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env
+        CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+        ${CCACHE})
   endif()
   find_program(MOLD mold)
   if(MOLD)
@@ -41,6 +46,9 @@ if(ELISPP_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     list(APPEND ELISPP_OPT -flto=thin)
     add_link_options(-flto=thin)
+    # Incremental ThinLTO: only modules whose bitcode (or imports) changed
+    # are re-optimized at link time (20 s -> ~3 s after a one-file edit).
+    add_link_options(-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache)
   else()
     list(APPEND ELISPP_OPT -flto=auto)
     add_link_options(-flto=auto)
@@ -64,6 +72,16 @@ target_include_directories(elispp_lisp
 target_compile_options(elispp_lisp PRIVATE ${ELISPP_WARNINGS} ${ELISPP_OPT})
 target_compile_definitions(elispp_lisp PRIVATE ELISPP_LISP_DIR="${PROJECT_SOURCE_DIR}/lisp")
 target_link_libraries(elispp_lisp PUBLIC gmp z nettle)
+# Headers dominate compile time (~1.3 s of a ~2 s frontend per TU); parse
+# the common set once. Edits to these headers rebuild everything anyway.
+option(ELISPP_PCH "Precompile the common headers" ON)
+if(ELISPP_PCH)
+  target_precompile_headers(elispp_lisp PRIVATE
+    <algorithm> <cmath> <cstdint> <cstdio> <cstdlib> <cstring> <functional>
+    <memory> <string> <string_view> <unordered_map> <utility> <vector>
+    "${PROJECT_SOURCE_DIR}/src/gc/heap.hpp"
+    "${PROJECT_SOURCE_DIR}/src/prims/defun.hpp")
+endif()
 
 # ------------------------------------------------------------ optional libraries
 # Each is optional: ELISPP_WITH_<X> (default ON) links it when found and
@@ -95,6 +113,8 @@ endif()
 
 option(ELISPP_BUILD_EXAMPLES "Build embedding examples" ${ELISPP_TOP_LEVEL})
 if(ELISPP_BUILD_EXAMPLES)
-  add_executable(elispp-embed-example examples/embed.cpp)
+  # Not part of `all`: a second whole-program link per edit. Build it with
+  # `ninja -C build elispp-embed-example`.
+  add_executable(elispp-embed-example EXCLUDE_FROM_ALL examples/embed.cpp)
   target_link_libraries(elispp-embed-example PRIVATE elispp::lisp)
 endif()
