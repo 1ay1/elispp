@@ -451,6 +451,43 @@ void load_file_for_autoload(Value file) {
   unbind_to(depth);
 }
 
+// eval.c Vautoload_queue: while an autoload (or `require') loads a file,
+// t or a list of what to undo if loading fails: symbols whose old
+// definition is in function-history, and (0 . OLD-FEATURES) entries.
+Value Vautoload_queue = Qnil;
+
+// eval.c un_autoload: undo the definitions and provides in the queue.
+static void un_autoload(Value oldqueue) {
+  Value queue = Vautoload_queue;
+  GcRoot kq(queue);
+  Vautoload_queue = oldqueue;
+  for (; consp(queue); queue = XCDR(queue)) {
+    Value first = XCAR(queue);
+    if (consp(first) && XCAR(first) == make_fixnum(0)) set_default(Qfeatures, XCDR(first));
+    else xsymbol(first)->function = car(cdr(get(first, Q<"function-history">)));
+  }
+}
+
+// eval.c load_with_autoload_queue: loading on behalf of "call this
+// function" (or require) is undone if it signals.
+Value load_with_autoload_queue(Value file, bool noerror, bool nomessage, bool nosuffix, bool must_suffix) {
+  Value oldqueue = Vautoload_queue;
+  GcRoot ko(oldqueue);
+  Vautoload_queue = Qt;
+  size_t depth = specpdl.size();
+  Value tem;
+  try {
+    tem = load_file(file, noerror, nomessage, nosuffix, must_suffix);
+  } catch (...) {
+    un_autoload(oldqueue);
+    throw;
+  }
+  unbind_to(depth);
+  // Once loading finishes, don't undo it.
+  Vautoload_queue = oldqueue;
+  return tem;
+}
+
 Value read_stdin_line() {
   std::string line;
   if (!std::getline(std::cin, line)) return Qnil;
@@ -465,6 +502,7 @@ Value read_stdin_line() {
 
 
 EL_INIT(init_load) {
+  staticpro(&Vautoload_queue);
   put(Q<"elispp--load-blocked">, Qerror_conditions, list2(Q<"elispp--load-blocked">, Qerror));
   put(Q<"elispp--load-blocked">, Qerror_message, make_string_auto("Load during ahead-of-time macro expansion"));
   defvar_lisp("load-path", Qnil);
@@ -651,7 +689,7 @@ EL_INIT(init_load) {
     require_nesting_list = cons(feature.value(), require_nesting_list);
     bool no_file = !filename || nilp(*filename);
     Value file = no_file ? feature->name : *filename;
-    Value r = load_file(file, noerror && !nilp(*noerror), true, false, no_file);
+    Value r = load_with_autoload_queue(file, noerror && !nilp(*noerror), true, false, no_file);
     if (nilp(r)) return Qnil;
     // Failing to provide FEATURE is an error even with NOERROR.
     if (nilp(memq_value(feature, find_symbol_value(Qfeatures)))) {

@@ -759,6 +759,8 @@ EL_INIT(init_lists) {
   });
   DEFUN("provide", (Sym f, Opt<Value> subs) -> Value {
     Value feats = find_symbol_value(Qfeatures);
+    extern Value Vautoload_queue;
+    if (!nilp(Vautoload_queue)) Vautoload_queue = cons(cons(make_fixnum(0), feats), Vautoload_queue);
     if (nilp(memq_value(f, feats))) set_default(Qfeatures, cons(f, feats));
     if (subs) put(f, Q<"subfeatures">, *subs);
     Value cll = find_symbol_value(Qcurrent_load_list);

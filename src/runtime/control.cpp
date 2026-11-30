@@ -356,7 +356,11 @@ Value Fdefalias_value(Value sym, Value def, Value doc) {
   // Record in load-history (lisp.h LOADHIST_ATTACH).
   Value cll = find_symbol_value(Qcurrent_load_list);
   if (!(cll == Qunbound)) set_internal(Qcurrent_load_list, cons(cons(Q<"defun">, sym), cll));
-  if (Value olddef = xsymbol(sym)->function; !nilp(olddef)) add_to_function_history(sym, olddef);
+  if (Value olddef = xsymbol(sym)->function; !nilp(olddef)) {
+    extern Value Vautoload_queue;
+    if (!nilp(Vautoload_queue)) Vautoload_queue = cons(sym, Vautoload_queue);
+    add_to_function_history(sym, olddef);
+  }
   Value hook = get(sym, Qdefalias_fset_function);
   if (!nilp(hook)) funcall_lisp(hook, {sym, def});
   else {
@@ -549,12 +553,23 @@ EL_INIT_PRIO(init_control, 20) {
     if (macro_only && *macro_only == Qmacro && !(kind == Qt || kind == Qmacro)) return fundef;
     static const bool trace = std::getenv("ELISPP_TRACE_LOAD") != nullptr;
     if (trace && name) fprintf(stderr, "[autoload] %.*s\n", int(symbol_name(*name).size()), symbol_name(*name).data());
-    load_file_for_autoload(car(cdr(fundef)));
-    if (!name) return Qnil;
+    // eval.c: a non-`macro' MACRO-ONLY on a function autoload is a
+    // best-effort load whose errors are ignored.
+    bool ignore_errors = !(kind == Qt || kind == Qmacro) && macro_only && !nilp(*macro_only);
+    extern Value load_with_autoload_queue(Value, bool, bool, bool, bool);
+    {
+      size_t depth = specpdl.size();
+      load_with_autoload_queue(car(cdr(fundef)), ignore_errors, true, false, true);
+      unbind_to(depth);
+    }
+    if (!name || nilp(*name) || ignore_errors) return Qnil;
     Value f = indirect_function(*name);
-    if (nilp(f) || (consp(f) && XCAR(f) == Qautoload))
-      error("Autoloading file %s failed to define function %s",
-            std::string(xstring(car(cdr(fundef)))->sv()).c_str(), std::string(symbol_name(*name)).c_str());
+    if (!nilp(funcall_lisp(Q<"equal">, {f, fundef}))) {
+      Value lh = find_symbol_value(Q<"load-history">);
+      Value file = consp(lh) && consp(XCAR(lh)) ? XCAR(XCAR(lh)) : Qnil;
+      error("Autoloading file %s failed to define function %s", stringp(file) ? std::string(xstring(file)->sv()).c_str() : "nil",
+            std::string(symbol_name(*name)).c_str());
+    }
     return f;
   });
   // Frames are visited innermost first. BASE (a function) skips every frame
