@@ -46,6 +46,34 @@ static std::vector<Coding> codings;
 static std::unordered_map<uint64_t, size_t> coding_index;
 static Value coding_priority = Qnil;
 
+// coding.c coding categories: each category is bound to a coding system
+// (the first one defined in it, then whatever set-coding-system-priority
+// assigns), and coding_priorities orders the categories.
+static const char* const kCategoryNames[] = {
+    "coding-category-iso-7",         "coding-category-iso-7-tight",    "coding-category-iso-8-1",
+    "coding-category-iso-8-2",       "coding-category-iso-7-else",     "coding-category-iso-8-else",
+    "coding-category-utf-8-auto",    "coding-category-utf-8",          "coding-category-utf-8-sig",
+    "coding-category-utf-16-auto",   "coding-category-utf-16-be",      "coding-category-utf-16-le",
+    "coding-category-utf-16-be-nosig", "coding-category-utf-16-le-nosig", "coding-category-charset",
+    "coding-category-sjis",          "coding-category-big5",           "coding-category-ccl",
+    "coding-category-emacs-mule",    "coding-category-raw-text",       "coding-category-undecided"};
+constexpr int kNumCategories = 21;
+static Value category_coding[kNumCategories];   // base name or nil
+static int coding_priorities[kNumCategories] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10,
+                                                11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+static int category_index(Value cat) {
+  if (!symbolp(cat)) return -1;
+  std::string_view n = symbol_name(cat);
+  for (int i = 0; i < kNumCategories; ++i)
+    if (n == kCategoryNames[i]) return i;
+  return -1;
+}
+static void update_category_list() {
+  Value l = Qnil;
+  for (int i = kNumCategories; i-- > 0;) l = cons(intern(kCategoryNames[coding_priorities[i]]), l);
+  set_default(Q<"coding-category-list">, l);
+}
+
 static Coding* find_coding(Value sym) {
   if (nilp(sym)) sym = Q<"no-conversion">;
   if (!symbolp(sym)) return nullptr;
@@ -170,6 +198,18 @@ static void define_coding(Rest a) {
   if (idx == codings.size()) codings.push_back(c);
   else codings[idx] = c;
   register_coding_name(name, idx);
+  // coding.c Fdefine_coding_system_internal: a category's first coding
+  // system (or a redefinition of it) becomes the category's coding.
+  {
+    Value cat = Qnil;
+    for (Value l = codings[idx].plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+      if (XCAR(l) == Q<":category">) cat = XCAR(XCDR(l));
+    int ci = category_index(cat);
+    if (ci >= 0 && (nilp(category_coding[ci]) || category_coding[ci] == name)) {
+      category_coding[ci] = name;
+      set_default(cat, name);
+    }
+  }
   if (c.eol == EOL_DETECT) {
     // Subsidiary NAME-unix, NAME-dos, NAME-mac like Emacs's make_subsidiaries.
     Value subs = make_vector(3, Qnil);
@@ -340,21 +380,52 @@ static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
 }
 
 // Can coding C encode character CH? (coding.c's safe-charsets check.)
+// coding.c char_encodable_p: C is encodable iff some charset in the coding
+// system's :charset-list contains it (whatever the coding type).
+static Value plist_charset_list_uncached(Coding& c) {
+  for (Value l = c.plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+    if (XCAR(l) == Q<":charset-list">) {
+      Value v = XCAR(XCDR(l));
+      // charset.c Viso_2022_charset_list / Vemacs_mule_charset_list: the
+      // charsets with an ISO final char / an emacs-mule id, in definition
+      // order (charset-list is newest first).
+      if (v == Q<"iso-2022"> || v == Q<"emacs-mule">) {
+        Value key = v == Q<"iso-2022"> ? Q<":iso-final-char"> : Q<":emacs-mule-id">;
+        Value out = Qnil;
+        for (Value cl = default_value(Q<"charset-list">); consp(cl); cl = XCDR(cl))
+          if (Charset* cs = find_charset(XCAR(cl)); cs && cs->name == XCAR(cl)) {
+            Value p = funcall_lisp(Q<"plist-get">, {cs->plist, key});
+            if (fixnump(p) && xfixnum(p) >= 0) out = cons(XCAR(cl), out);
+          }
+        return out;
+      }
+      return v;
+    }
+  return Qunbound;
+}
+// Resolved :charset-list per coding name, rebuilt when charset-list grows.
+static Value charset_list_cache = Qnil;   // hash table name -> list
+static Value charset_list_cache_key = Qnil;
+static Value plist_charset_list(Coding& c) {
+  Value cl = default_value(Q<"charset-list">);
+  if (nilp(charset_list_cache) || !(charset_list_cache_key == cl)) {
+    charset_list_cache = funcall_lisp(Q<"make-hash-table">, {Q<":test">, Q<"eq">});
+    charset_list_cache_key = cl;
+  }
+  Value hit = funcall_lisp(Q<"gethash">, {c.name, charset_list_cache, Qunbound});
+  if (!(hit == Qunbound)) return hit;
+  Value v = plist_charset_list_uncached(c);
+  funcall_lisp(Q<"puthash">, {c.name, v, charset_list_cache});
+  return v;
+}
 static bool coding_can_encode(Coding& c, int64_t ch) {
   if (ch < 0x80) return true;
-  switch (c.type) {
-    case CodingType::Utf8:
-    case CodingType::Other: return true;
-    case CodingType::Utf16: return !char_byte8_p(ch);
-    case CodingType::RawText:
-    case CodingType::Undecided: return char_byte8_p(ch);
-    case CodingType::Charset:
-      if (char_byte8_p(ch)) return false;
-      for (Value l = c.charset_list; consp(l); l = XCDR(l))
-        if (Charset* cs = find_charset(XCAR(l)); cs && fixnump(encode_char(*cs, ch))) return true;
-      return false;
-  }
-  return true;
+  if (char_byte8_p(ch)) return c.type == CodingType::RawText || c.type == CodingType::Undecided;
+  Value list = c.type == CodingType::Charset ? c.charset_list : plist_charset_list(c);
+  if (list == Qunbound) return c.type != CodingType::Charset && c.type != CodingType::RawText && c.type != CodingType::Undecided;
+  for (Value l = list; consp(l); l = XCDR(l))
+    if (Charset* cs = find_charset(XCAR(l)); cs && fixnump(encode_char(*cs, ch))) return true;
+  return false;
 }
 
 static bool ascii_compatible(Coding& c) {
@@ -666,10 +737,15 @@ static Value coding_root_holder = Qnil;
 
 EL_INIT_PRIO(init_coding, 40) {
   staticpro(&coding_priority);
+  staticpro(&charset_list_cache);
+  staticpro(&charset_list_cache_key);
+  for (Value& v : category_coding) { v = Qnil; staticpro(&v); }
   staticpro(&coding_root_holder);
   defvar_lisp("coding-system-list", Qnil);
   defvar_lisp("coding-system-alist", Qnil);
   defvar_lisp("coding-category-list", Qnil);
+  update_category_list();
+  for (const char* n : kCategoryNames) defvar_lisp(n, Qnil);
   defvar_lisp("last-coding-system-used", Qnil);
   defvar_lisp("last-code-conversion-error", Qnil);
   defvar_lisp("inhibit-eol-conversion", Qnil);
@@ -764,10 +840,43 @@ EL_INIT_PRIO(init_coding, 40) {
     return funcall_lisp(Q<"copy-sequence">, {cs.aliases});
   });
   DEFUN("coding-system-priority-list", (Opt<Value> highest) -> Value {
-    Value l = nilp(coding_priority) ? list2(Q<"utf-8">, Q<"undecided">) : coding_priority;
-    return highest ? car(l) : funcall_lisp(Q<"copy-sequence">, {l});
+    // coding.c: the coding systems bound to the categories, in priority
+    // order.
+    Value val = Qnil;
+    for (int i = 0; i < kNumCategories; ++i) {
+      Value cs = category_coding[coding_priorities[i]];
+      if (nilp(cs)) continue;
+      Coding* c = find_coding(cs);
+      Value base = c ? c->base : cs;
+      if (highest && !nilp(*highest)) return base;
+      val = cons(base, val);
+    }
+    return nreverse_list(val);
   });
   DEFUN("set-coding-system-priority", (Rest cs) -> Value {
+    // coding.c Fset_coding_system_priority: move the categories of CS to
+    // the front (in order) and bind each to its coding system.
+    bool changed[kNumCategories] = {};
+    int prios[kNumCategories];
+    int j = 0;
+    for (int64_t i = 0; i < cs.n; ++i) {
+      Coding& c = check_coding(cs[i]);
+      Value cat = Qnil;
+      for (Value l = c.plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+        if (XCAR(l) == Q<":category">) cat = XCAR(XCDR(l));
+      int ci = category_index(cat);
+      if (ci < 0 || changed[ci]) continue;
+      changed[ci] = true;
+      prios[j++] = ci;
+      category_coding[ci] = c.base;
+      set_default(cat, cs[i]);
+    }
+    for (int i = 0; i < kNumCategories; ++i) {
+      int ci = coding_priorities[i];
+      if (!changed[ci]) prios[j++] = ci;
+    }
+    std::copy(prios, prios + kNumCategories, coding_priorities);
+    update_category_list();
     Value l = Qnil;
     for (int64_t i = cs.n; i-- > 0;) l = cons(check_coding(cs[i]).base, l);
     coding_priority = l;
@@ -824,7 +933,39 @@ EL_INIT_PRIO(init_coding, 40) {
     Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
     return funcall_lisp(Q<"detect-coding-string">, {s, highest.value_or(Qnil)});
   });
-  DEFUN("find-coding-systems-region-internal", (Value a, Value b, Opt<Value> exclude) -> Value { return Qt; });
+  // coding.c: t if the text is all ASCII (or unibyte), else the base coding
+  // systems (not in EXCLUDE) that can encode every non-ASCII char, in
+  // coding-system-list order, followed by raw-text and no-conversion.
+  DEFUN("find-coding-systems-region-internal", (Value a, Value b, Opt<Value> exclude) -> Value {
+    std::vector<int64_t> chars;
+    if (stringp(a)) {
+      if (!xstring(a)->multibyte() || xstring(a)->size == xstring(a)->size_byte) return Qt;
+      chars = string_to_chars(a);
+    } else {
+      if (nilp(find_symbol_value(Q<"enable-multibyte-characters">))) return Qt;
+      Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+      if (xstring(s)->size == xstring(s)->size_byte) return Qt;
+      chars = string_to_chars(s);
+    }
+    std::sort(chars.begin(), chars.end());
+    chars.erase(std::unique(chars.begin(), chars.end()), chars.end());
+    std::erase_if(chars, [](int64_t c) { return c < 0x80; });
+    Value ex = exclude.value_or(Qnil);
+    std::vector<Value> safe;
+    for (Value l = default_value(Q<"coding-system-list">); consp(l); l = XCDR(l)) {
+      Value name = XCAR(l);
+      if (!nilp(ex) && !nilp(memq_value(name, ex))) continue;
+      Coding* c = find_coding(name);
+      if (!c || !(c->base == name)) continue;
+      bool ok = true;
+      for (int64_t ch : chars)
+        if (!coding_can_encode(*c, ch)) { ok = false; break; }
+      if (ok) safe.push_back(name);
+    }
+    Value out = list2(Q<"raw-text">, Q<"no-conversion">);
+    for (size_t i = safe.size(); i-- > 0;) out = cons(safe[i], out);
+    return out;
+  });
   DEFUN("check-coding-systems-region", (Value a, Value b, Value cs) -> Value {
     // Per coding system, the positions of characters it can't encode.
     std::vector<int64_t> chars;

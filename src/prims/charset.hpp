@@ -8,6 +8,31 @@
 namespace el {
 
 struct Tracer;
+struct Charset;
+
+// A charset map (charset.c load_charset_map): runs of consecutive code
+// indices mapped to consecutive chars, searchable both ways. Individual
+// entries (vector :map / :unify-map) are runs of length 1.
+struct CodeMap {
+  struct Run { int64_t idx_from, idx_to, char_from, order; };
+  std::vector<Run> by_idx, by_char;   // sorted by idx_from / char_from
+  std::vector<int64_t> idx_reach, char_reach;   // prefix max of run ends
+  bool sorted = true;
+  int64_t next_order = 0;
+  void add(int64_t idx_from, int64_t idx_to, int64_t char_from) {
+    by_idx.push_back({idx_from, idx_to, char_from, next_order});
+    by_char.push_back({idx_from, idx_to, char_from, next_order});
+    ++next_order;
+    sorted = false;
+  }
+  void finish();
+  bool empty() const { return by_idx.empty(); }
+  void clear() { by_idx.clear(); by_char.clear(); idx_reach.clear(); char_reach.clear(); sorted = true; next_order = 0; }
+  // Char for code index IDX (the last run defined over it wins), or -1.
+  int64_t decode(int64_t idx) const;
+  // Code index for char C (the first run defined over it wins), or -1.
+  int64_t encode(int64_t c) const;
+};
 
 enum class CharsetMethod : uint8_t { Offset, Map, Subset, Superset };
 
@@ -22,11 +47,11 @@ struct Charset {
   Value map_name = Qnil, unify_map = Qnil;
   Value subset = Qnil;     // (PARENT MIN MAX OFFSET)
   Value superset = Qnil;   // list of CHARSET or (CHARSET . OFFSET)
-  // Loaded lazily from etc/charsets/NAME.map: code -> char and back.
+  // Loaded lazily from etc/charsets/NAME.map (code index -> char runs).
   bool map_loaded = false;
-  std::unordered_map<int64_t, int64_t> decode_map, encode_map;
+  CodeMap code_map;
   bool unify_loaded = false;
-  std::unordered_map<int64_t, int64_t> unify_decode, unify_encode;
+  CodeMap unify_code_map;
 
   bool in_code_space(int64_t code) const;
   int64_t code_index(int64_t code) const;     // linear index in the code space

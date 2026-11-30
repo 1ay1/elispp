@@ -72,11 +72,57 @@ int64_t Charset::index_to_code(int64_t idx) const {
   return code;
 }
 
+// ------------------------------------------------------------ code maps
+// charset.c load_charset_map: the decoder is filled in definition order
+// (a later entry overwrites an index), the encoder keeps the first entry
+// for each char. Runs are sorted by start with prefix-max ends, so all
+// runs covering a point are found by scanning back until the prefix max
+// falls below it.
+void CodeMap::finish() {
+  if (sorted) return;
+  sorted = true;
+  std::stable_sort(by_idx.begin(), by_idx.end(), [](const Run& a, const Run& b) { return a.idx_from < b.idx_from; });
+  std::stable_sort(by_char.begin(), by_char.end(), [](const Run& a, const Run& b) { return a.char_from < b.char_from; });
+  idx_reach.resize(by_idx.size());
+  char_reach.resize(by_char.size());
+  int64_t m = INT64_MIN;
+  for (size_t i = 0; i < by_idx.size(); ++i) idx_reach[i] = m = std::max(m, by_idx[i].idx_to);
+  m = INT64_MIN;
+  for (size_t i = 0; i < by_char.size(); ++i)
+    char_reach[i] = m = std::max(m, by_char[i].char_from + (by_char[i].idx_to - by_char[i].idx_from));
+}
+int64_t CodeMap::decode(int64_t idx) const {
+  size_t i = size_t(std::upper_bound(by_idx.begin(), by_idx.end(), idx,
+                                     [](int64_t v, const Run& r) { return v < r.idx_from; }) - by_idx.begin());
+  int64_t best = -1, best_order = -1;
+  while (i > 0 && idx_reach[i - 1] >= idx) {
+    const Run& r = by_idx[--i];
+    if (idx <= r.idx_to && r.order > best_order) {
+      best_order = r.order;
+      best = r.char_from + (idx - r.idx_from);
+    }
+  }
+  return best;
+}
+int64_t CodeMap::encode(int64_t c) const {
+  size_t i = size_t(std::upper_bound(by_char.begin(), by_char.end(), c,
+                                     [](int64_t v, const Run& r) { return v < r.char_from; }) - by_char.begin());
+  int64_t best = -1, best_order = INT64_MAX;
+  while (i > 0 && char_reach[i - 1] >= c) {
+    const Run& r = by_char[--i];
+    if (c <= r.char_from + (r.idx_to - r.idx_from) && r.order < best_order) {
+      best_order = r.order;
+      best = r.idx_from + (c - r.char_from);
+    }
+  }
+  return best;
+}
+
 // ------------------------------------------------------------ map files
 // Format: lines "0xCODE[-0xCODE2] 0xCHAR" ('#' comments). A range maps
-// consecutive codes to consecutive chars.
-static bool load_map_file(Value name, std::unordered_map<int64_t, int64_t>& dec,
-                          std::unordered_map<int64_t, int64_t>& enc) {
+// consecutive code *indices* of the charset's code space to consecutive
+// chars (charset.c load_charset_map); codes outside the space are skipped.
+static bool load_map_file(Charset& cs, Value name, CodeMap& map) {
   if (!stringp(name)) return false;
   std::vector<std::string> dirs;
   for (Value l = find_symbol_value(Q<"charset-map-path">); consp(l); l = XCDR(l))
@@ -84,22 +130,48 @@ static bool load_map_file(Value name, std::unordered_map<int64_t, int64_t>& dec,
   Value dd = find_symbol_value(Q<"data-directory">);
   if (stringp(dd)) dirs.push_back(std::string(xstring(dd)->sv()) + "charsets");
   std::string base(xstring(name)->sv());
-  for (auto& d : dirs) {
-    std::ifstream in(d + "/" + base + ".map");
-    if (!in) continue;
-    std::string line;
-    while (std::getline(in, line)) {
-      if (line.empty() || line[0] == '#') continue;
-      unsigned long long a = 0, b = 0, c = 0;
-      if (std::sscanf(line.c_str(), "0x%llx-0x%llx 0x%llx", &a, &b, &c) == 3) {}
-      else if (std::sscanf(line.c_str(), "0x%llx 0x%llx", &a, &c) == 2) b = a;
-      else continue;
-      for (unsigned long long k = a; k <= b; ++k) {
-        int64_t ch = int64_t(c + (k - a));
-        dec[int64_t(k)] = ch;
-        enc.emplace(ch, int64_t(k));
-      }
+  auto hex = [](const char*& p, const char* e, unsigned long long* out) {
+    if (e - p < 3 || p[0] != '0' || (p[1] != 'x' && p[1] != 'X')) return false;
+    p += 2;
+    unsigned long long v = 0;
+    const char* s = p;
+    for (; p < e; ++p) {
+      char ch = *p;
+      int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+      if (d < 0) break;
+      v = v * 16 + unsigned(d);
     }
+    *out = v;
+    return p > s;
+  };
+  for (auto& d : dirs) {
+    std::ifstream in(d + "/" + base + ".map", std::ios::binary);
+    if (!in) continue;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const char* p = text.data();
+    const char* end = p + text.size();
+    while (p < end) {
+      const char* eol = static_cast<const char*>(std::memchr(p, '\n', size_t(end - p)));
+      if (!eol) eol = end;
+      const char* q = p;
+      p = eol + 1;
+      if (q == eol || *q == '#') continue;
+      unsigned long long a = 0, b = 0, c = 0;
+      if (!hex(q, eol, &a)) continue;
+      if (q < eol && *q == '-') {
+        ++q;
+        if (!hex(q, eol, &b)) continue;
+      } else {
+        b = a;
+      }
+      while (q < eol && (*q == ' ' || *q == '\t')) ++q;
+      if (!hex(q, eol, &c)) continue;
+      if (!cs.in_code_space(int64_t(a)) || !cs.in_code_space(int64_t(b))) continue;
+      int64_t ia = cs.code_index(int64_t(a)), ib = cs.code_index(int64_t(b));
+      if (ib < ia) continue;
+      map.add(ia, ib, int64_t(c));
+    }
+    map.finish();
     return true;
   }
   return false;
@@ -108,20 +180,31 @@ static bool load_map_file(Value name, std::unordered_map<int64_t, int64_t>& dec,
 static void ensure_map(Charset& cs) {
   if (cs.map_loaded) return;
   cs.map_loaded = true;
-  load_map_file(cs.map_name, cs.decode_map, cs.encode_map);
+  load_map_file(cs, cs.map_name, cs.code_map);
+  if (vectorp(cs.map_name)) {
+    // :map [CODE CHAR ...]
+    Vector* v = xvector(cs.map_name);
+    for (uint64_t i = 0; i + 1 < v->size; i += 2)
+      if (fixnump(v->items()[i]) && fixnump(v->items()[i + 1]) && cs.in_code_space(xfixnum(v->items()[i]))) {
+        int64_t ix = cs.code_index(xfixnum(v->items()[i]));
+        cs.code_map.add(ix, ix, xfixnum(v->items()[i + 1]));
+      }
+    cs.code_map.finish();
+  }
 }
 
 static void ensure_unify(Charset& cs) {
   if (cs.unify_loaded) return;
   cs.unify_loaded = true;
-  if (stringp(cs.unify_map)) load_map_file(cs.unify_map, cs.unify_decode, cs.unify_encode);
+  if (stringp(cs.unify_map)) load_map_file(cs, cs.unify_map, cs.unify_code_map);
   else if (vectorp(cs.unify_map)) {
     Vector* v = xvector(cs.unify_map);
     for (uint64_t i = 0; i + 1 < v->size; i += 2)
-      if (fixnump(v->items()[i]) && fixnump(v->items()[i + 1])) {
-        cs.unify_decode[xfixnum(v->items()[i])] = xfixnum(v->items()[i + 1]);
-        cs.unify_encode.emplace(xfixnum(v->items()[i + 1]), xfixnum(v->items()[i]));
+      if (fixnump(v->items()[i]) && fixnump(v->items()[i + 1]) && cs.in_code_space(xfixnum(v->items()[i]))) {
+        int64_t ix = cs.code_index(xfixnum(v->items()[i]));
+        cs.unify_code_map.add(ix, ix, xfixnum(v->items()[i + 1]));
       }
+    cs.unify_code_map.finish();
   }
 }
 
@@ -132,23 +215,26 @@ Value decode_char(Charset& cs, int64_t code) {
     case CharsetMethod::Offset: {
       if (cs.unified) {
         ensure_unify(cs);
-        auto it = cs.unify_decode.find(code);
-        if (it != cs.unify_decode.end()) return make_fixnum(it->second);
+        int64_t ch = cs.unify_code_map.decode(cs.code_index(code));
+        if (ch >= 0) return make_fixnum(ch);
       }
       int64_t c = cs.code_offset + cs.code_index(code);
       return c >= 0 && c <= MAX_CHAR ? make_fixnum(c) : Qnil;
     }
     case CharsetMethod::Map: {
       ensure_map(cs);
-      auto it = cs.decode_map.find(code);
-      return it == cs.decode_map.end() ? Qnil : make_fixnum(it->second);
+      int64_t ch = cs.code_map.decode(cs.code_index(code));
+      return ch < 0 ? Qnil : make_fixnum(ch);
     }
     case CharsetMethod::Subset: {
       Value l = cs.subset;
       Charset* parent = find_charset(car(l));
       int64_t mn = xfixnum(car(cdr(l))), mx = xfixnum(car(cdr(cdr(l)))), off = xfixnum(car(cdr(cdr(cdr(l)))));
-      if (!parent || code < mn || code > mx) return Qnil;
-      return decode_char(*parent, code + off);
+      // charset.c decode_char: CODE - OFFSET is the parent's code, which
+      // must be within [MIN, MAX].
+      int64_t pcode = code - off;
+      if (!parent || pcode < mn || pcode > mx) return Qnil;
+      return decode_char(*parent, pcode);
     }
     case CharsetMethod::Superset:
       for (Value l = cs.superset; consp(l); l = XCDR(l)) {
@@ -169,8 +255,8 @@ Value encode_char(Charset& cs, int64_t c) {
     case CharsetMethod::Offset: {
       if (cs.unified) {
         ensure_unify(cs);
-        auto it = cs.unify_encode.find(c);
-        if (it != cs.unify_encode.end()) return make_fixnum(it->second);
+        int64_t ix = cs.unify_code_map.encode(c);
+        if (ix >= 0) return make_fixnum(cs.index_to_code(ix));
       }
       int64_t idx = c - cs.code_offset;
       if (idx < 0 || idx >= cs.code_count()) return Qnil;
@@ -179,8 +265,8 @@ Value encode_char(Charset& cs, int64_t c) {
     }
     case CharsetMethod::Map: {
       ensure_map(cs);
-      auto it = cs.encode_map.find(c);
-      return it == cs.encode_map.end() ? Qnil : make_fixnum(it->second);
+      int64_t ix = cs.code_map.encode(c);
+      return ix < 0 ? Qnil : make_fixnum(cs.index_to_code(ix));
     }
     case CharsetMethod::Subset: {
       Value l = cs.subset;
@@ -190,7 +276,8 @@ Value encode_char(Charset& cs, int64_t c) {
       if (nilp(pc)) return Qnil;
       int64_t mn = xfixnum(car(cdr(l))), mx = xfixnum(car(cdr(cdr(l)))), off = xfixnum(car(cdr(cdr(cdr(l)))));
       int64_t code = xfixnum(pc);
-      return code >= mn && code <= mx ? make_fixnum(code - off) : Qnil;
+      // charset.c encode_char: the parent's code plus OFFSET.
+      return code >= mn && code <= mx ? make_fixnum(code + off) : Qnil;
     }
     case CharsetMethod::Superset:
       for (Value l = cs.superset; consp(l); l = XCDR(l)) {
@@ -394,7 +481,7 @@ EL_INIT_PRIO(init_charsets, 38) {
   DEFUN("clear-charset-maps", () -> Value {
     for (auto& c : charsets) {
       c->map_loaded = c->unify_loaded = false;
-      c->decode_map.clear(); c->encode_map.clear(); c->unify_decode.clear(); c->unify_encode.clear();
+      c->code_map.clear(); c->unify_code_map.clear();
     }
     return Qnil;
   });
