@@ -18,6 +18,9 @@ int expansion_load_block = 0;             // >0: macro expansion ahead of execut
 
 Value Vtoplevel_specials = Qnil;   // file-level (defvar x) declarations (rooted in eval.cpp)
 bool is_toplevel_special(Value sym);
+extern bool symbols_with_pos_enabled_flag;
+static Value strip_code_positions(Value x, int depth);
+static bool has_code_positions(Value x, int depth);
 
 namespace {
 
@@ -845,6 +848,11 @@ struct Compiler {
             if (!c->ahead) throw;
             return deferred(c, form);
           }
+          // A symbol with position inside quoted data (`',x' is
+          // (quote (\, x))) can become code once a macro expands; Emacs's
+          // evaluator treats it as its bare symbol, so strip it here too.
+          if (symbols_with_pos_enabled_flag && has_code_positions(form, 0)) [[unlikely]]
+            form = strip_code_positions(form, 0);
           if (head == Q<"`"> && !expanded_once(c)) {
             // Emacs's interpreter re-expands an unexpanded backquote each time
             // it runs, so the lists backquote-process builds are fresh per

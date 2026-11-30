@@ -3,25 +3,100 @@
 #include "prims/defun.hpp"
 #include "runtime/runtime.hpp"
 #include <string>
-#include <unordered_map>
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <vector>
 
 namespace el {
 
 constinit SymSlot* sym_slot_head = nullptr;
 Value Qunbound;
 
-struct SvHash {
-  using is_transparent = void;
-  size_t operator()(std::string_view s) const noexcept {
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
-    return size_t(h);
+// fns.c hash_char_array (64-bit EMACS_UINT).
+static uint64_t hash_char_array(const char* ptr, size_t len) {
+  auto combine = [](uint64_t x, uint64_t y) { return (x << 4) + (x >> 60) + y; };
+  const char* p = ptr;
+  const char* end = ptr + len;
+  uint64_t hash = len;
+  size_t step = std::max<size_t>(sizeof hash, len >> 3);
+  if (p + sizeof hash <= end) {
+    do {
+      uint64_t c;
+      std::memcpy(&c, p, sizeof c);
+      p += step;
+      hash = combine(hash, c);
+    } while (p + sizeof hash <= end);
+    uint64_t c;
+    std::memcpy(&c, end - sizeof c, sizeof c);
+    hash = combine(hash, c);
+  } else {
+    uint64_t tail = 0;
+    if (end - p >= 4) { uint32_t c; std::memcpy(&c, p, 4); tail = (tail << 32) + c; p += 4; }
+    if (end - p >= 2) { uint16_t c; std::memcpy(&c, p, 2); tail = (tail << 16) + c; p += 2; }
+    if (p < end) tail = (tail << 8) + static_cast<unsigned char>(*p);
+    hash = combine(hash, tail);
   }
-};
+  return hash;
+}
 
+// lread.c obarray: 2^bits buckets, each a chain with the newest symbol
+// first; it doubles when count exceeds the bucket count, rehashing old
+// buckets in order. mapatoms walks buckets in index order, so iteration
+// order matches GNU Emacs for obarrays built the same way (cc-langs's
+// c-kwds-lang-consts is a mapatoms over `c-lang-constants').
+// Each bucket vector stores its chain oldest-first (push_back = new head).
 struct Obarray : NativeObj {
-  std::unordered_map<std::string, Value, SvHash, std::equal_to<>> map;
-  void trace(Tracer& t) override { for (auto& [k, v] : map) t.mark(v); }
+  std::vector<std::vector<Value>> buckets;
+  int bits = 3;
+  size_t count = 0;
+  explicit Obarray(int b = 3) : buckets(size_t(1) << b), bits(b) {}
+  void trace(Tracer& t) override {
+    for (auto& b : buckets) for (Value v : b) t.mark(v);
+  }
+  size_t index(std::string_view name) const {
+    uint64_t h = hash_char_array(name.data(), name.size());
+    uint32_t hh = uint32_t(h ^ (h >> 32));   // reduce_emacs_uint_to_hash_hash
+    uint32_t product = hh * 2654435769u;      // knuth_hash
+    return size_t(uint64_t(product) >> (32 - bits));
+  }
+  Value* find(std::string_view name) {
+    auto& b = buckets[index(name)];
+    for (size_t i = b.size(); i-- > 0;)
+      if (symbol_name(b[i]) == name) return &b[i];
+    return nullptr;
+  }
+  void insert(Value sym) {
+    buckets[index(symbol_name(sym))].push_back(sym);
+    if (++count > buckets.size()) grow();
+  }
+  void grow() {
+    std::vector<std::vector<Value>> old;
+    old.swap(buckets);
+    ++bits;
+    buckets.assign(size_t(1) << bits, {});
+    for (auto& b : old)
+      for (size_t i = b.size(); i-- > 0;) buckets[index(symbol_name(b[i]))].push_back(b[i]);
+  }
+  bool erase(Value sym) {
+    auto& b = buckets[index(symbol_name(sym))];
+    for (size_t i = b.size(); i-- > 0;)
+      if (b[i] == sym) {
+        b.erase(b.begin() + ptrdiff_t(i));
+        --count;
+        return true;
+      }
+    return false;
+  }
+  template <class F> void each(F&& f) const {
+    for (auto& b : buckets)
+      for (size_t i = b.size(); i-- > 0;) f(b[i]);
+  }
+  void clear() {
+    buckets.assign(size_t(1) << 3, {});
+    bits = 3;
+    count = 0;
+  }
 };
 
 static Obarray* initial_obarray = nullptr;
@@ -40,8 +115,7 @@ static Symbol* alloc_symbol(Value name) {
 Value make_uninterned_symbol(Value name) { return make_symbol_value(alloc_symbol(name)); }
 
 static Value intern_in(Obarray* ob, std::string_view name, Value name_str, bool initial) {
-  auto it = ob->map.find(name);
-  if (it != ob->map.end()) return it->second;
+  if (Value* found = ob->find(name)) return *found;
   if (nilp(name_str) || !stringp(name_str)) name_str = make_string_auto(name);
   Symbol* s = alloc_symbol(name_str);
   Value v = make_symbol_value(s);
@@ -51,16 +125,16 @@ static Value intern_in(Obarray* ob, std::string_view name, Value name_str, bool 
     s->trap = Trap::NoWrite;
     s->special = true;
   }
-  ob->map.emplace(std::string(name), v);
+  ob->insert(v);
   return v;
 }
 
 Value intern(std::string_view name) { return intern_in(initial_obarray, name, Qnil, true); }
 
 bool intern_soft(std::string_view name, Value* out) {
-  auto it = initial_obarray->map.find(name);
-  if (it == initial_obarray->map.end()) return false;
-  *out = it->second;
+  Value* found = initial_obarray->find(name);
+  if (!found) return false;
+  *out = *found;
   return true;
 }
 
@@ -97,11 +171,12 @@ bool expand_shorthand(std::string_view name, std::string* out) {
 // Debugging aid: the symbol whose function cell holds FN (directly or as a macro).
 Value function_owner(Value fn) {
   if (nilp(fn)) return Qnil;
-  for (auto& [k, v] : initial_obarray->map) {
+  Value owner = Qnil;
+  initial_obarray->each([&](Value v) {
     Value f = xsymbol(v)->function;
-    if (f == fn || (consp(f) && XCDR(f) == fn)) return v;
-  }
-  return Qnil;
+    if (nilp(owner) && (f == fn || (consp(f) && XCDR(f) == fn))) owner = v;
+  });
+  return owner;
 }
 
 static void init_static_symbol(Symbol& s, const char* name) {
@@ -126,10 +201,10 @@ void init_symbols() {
   xsymbol(Qunbound)->function = Qnil;
   xsymbol(Qunbound)->plist = Qnil;
 
-  initial_obarray = new Obarray;
+  initial_obarray = new Obarray(15);   // lread.c init_obarray_once
   Vobarray = make_native(PVec::Obarray, initial_obarray);
-  initial_obarray->map.emplace("nil", Qnil);
-  initial_obarray->map.emplace("t", Qt);
+  initial_obarray->insert(Qnil);
+  initial_obarray->insert(Qt);
   // Every Q<"..."> literal in the program registered a slot at static-init time.
   for (SymSlot* s = sym_slot_head; s; s = s->next) s->v = intern(s->name);
 }
@@ -152,7 +227,7 @@ static Obarray* obarray_arg(Value ob) {
   wrong_type(intern("obarrayp"), ob);
 }
 
-Value obarray_count(Value ob) { return make_fixnum(int64_t(obarray_arg(ob)->map.size())); }
+Value obarray_count(Value ob) { return make_fixnum(int64_t(obarray_arg(ob)->count)); }
 
 EL_INIT_PRIO(init_obarray_subrs, 10) {
   defvar_lisp("obarray", Vobarray);
@@ -175,10 +250,10 @@ EL_INIT_PRIO(init_obarray_subrs, 10) {
     else if (stringp(name)) n = xstring(name)->sv();
     else wrong_type(Qstringp, name);
     if (stringp(name) && expand_shorthand(n, &longhand)) n = longhand;
-    auto it = o->map.find(n);
-    if (it == o->map.end()) return Qnil;
-    if (symbolp(name) && !(it->second == name)) return Qnil;
-    return it->second;
+    Value* found = o->find(n);
+    if (!found) return Qnil;
+    if (symbolp(name) && !(*found == name)) return Qnil;
+    return *found;
   });
   DEFUN("unintern", (Value name, Opt<Value> ob) -> Value {
     Obarray* o = obarray_arg(ob.value_or(Qnil));
@@ -188,36 +263,53 @@ EL_INIT_PRIO(init_obarray_subrs, 10) {
     else if (stringp(name)) n = xstring(name)->sv();
     else wrong_type(Qstringp, name);
     if (stringp(name) && expand_shorthand(n, &longhand)) n = longhand;
-    auto it = o->map.find(n);
-    if (it == o->map.end()) return Qnil;
-    if (symbolp(name) && !(it->second == name)) return Qnil;
-    xsymbol(it->second)->interned = 0;
-    o->map.erase(it);
+    Value* found = o->find(n);
+    if (!found) return Qnil;
+    if (symbolp(name) && !(*found == name)) return Qnil;
+    Value sym = *found;
+    xsymbol(sym)->interned = 0;
+    o->erase(sym);
     return Qt;
   });
   DEFUN("mapatoms", (Value fn, Opt<Value> ob) -> Value {
     Obarray* o = obarray_arg(ob.value_or(Qnil));
     GcVec syms;
-    for (auto& [k, v] : o->map) syms.push_back(v);
+    o->each([&](Value v) { syms.push_back(v); });
     for (Value s : syms) funcall_lisp(fn, {s});
     return Qnil;
   });
   DEFUN("obarray-make", (Opt<Value> size) -> Value {
     // lread.c Fobarray_make: SIZE must be nil or a natural number.
     if (size && !nilp(*size) && !(fixnump(*size) && xfixnum(*size) >= 0)) wrong_type(Qwholenump, *size);
-    return make_native(PVec::Obarray, new Obarray);
+    int bits = 3;
+    if (size && fixnump(*size)) {
+      uint64_t n = uint64_t(xfixnum(*size));
+      bits = n ? std::bit_width(n - 1) : 0;   // stdc_bit_width (n - 1)
+    }
+    return make_native(PVec::Obarray, new Obarray(bits));
   });
   DEFUN("obarrayp", (Value x) -> bool { return pvecp(x, PVec::Obarray); });
   DEFUN("obarray-clear", (Value ob) -> Value {
     Obarray* o = obarray_arg(ob);
-    for (auto& [k, v] : o->map) xsymbol(v)->interned = 0;
-    o->map.clear();
+    o->each([](Value v) { xsymbol(v)->interned = 0; });
+    o->clear();
     return Qnil;
   });
   DEFUN("make-symbol", (Str name) -> Value { return make_uninterned_symbol(name.value()); });
 
   DEFUN("symbol-name", (Sym s) -> Value { return s->name; });
-  DEFUN("internal--obarray-size", (Value ob) -> int64_t { return int64_t(obarray_arg(ob)->map.size()); });
+  DEFUN("internal--obarray-size", (Value ob) -> int64_t { return int64_t(obarray_arg(ob)->count); });
+  DEFUN("internal--obarray-buckets", (Value ob) -> Value {
+    Obarray* o = obarray_arg(ob);
+    Value ret = Qnil;
+    GcRoot keep(ret);
+    for (auto& b : o->buckets) {
+      Value bucket = Qnil;
+      for (Value s : b) bucket = cons(s, bucket);   // newest first
+      ret = cons(bucket, ret);
+    }
+    return funcall_lisp(Q<"nreverse">, {ret});
+  });
 }
 
 }  // namespace el
