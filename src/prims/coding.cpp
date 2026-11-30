@@ -52,6 +52,7 @@ struct Coding {
   Value bom_auto = Qnil;              // utf-8 :bom (WITH-SIGNATURE . WITHOUT): detect
   Value subsidiaries = Qnil;          // [unix dos mac] or nil
   Value ccl_decoder = Qnil, ccl_encoder = Qnil;   // ccl: programs (symbol or code)
+  bool for_unibyte = false;           // :for-unibyte (CODING_FOR_UNIBYTE)
 };
 static std::vector<Coding> codings;
 static std::unordered_map<uint64_t, size_t> coding_index;
@@ -132,6 +133,7 @@ static void define_coding(Rest a) {
   c.spec_type = a[2];
   c.type = type_of(a[2]);
   c.plist = a[11];
+  c.for_unibyte = !nilp(a[10]);   // coding_arg_for_unibyte
   {
     // coding.c: the plist is prefixed with :ascii-compatible-p and :category.
     Value t = a[2];
@@ -199,7 +201,11 @@ static void define_coding(Rest a) {
   }
   c.aliases = list1(name);
   Value eol = a[12];
-  c.eol = fixnump(eol) ? int8_t(xfixnum(eol)) : EOL_DETECT;
+  c.eol = fixnump(eol) ? int8_t(xfixnum(eol))
+          : eol == Q<"unix"> ? EOL_UNIX
+          : eol == Q<"dos"> ? EOL_DOS
+          : eol == Q<"mac"> ? EOL_MAC
+                             : EOL_DETECT;
   if (c.type == CodingType::Utf8 && a.n > 13) {
     c.bom = !nilp(a[13]);
     if (consp(a[13])) c.bom_auto = a[13];
@@ -1169,20 +1175,39 @@ EL_INIT_PRIO(init_coding, 40) {
   defvar_lisp("translation-table-vector", make_vector(16, Qnil));
   defvar_lisp("auto-composition-mode", Qt);
 
-  // `no-conversion' and `undecided' exist before mule-conf.el.
-  auto mk = [](const char* n, const char* type, Value eol) {
+  // `no-conversion' and `undecided' exist before mule-conf.el
+  // (coding.c syms_of_coding).
+  {
     Value args[13];
     for (Value& a : args) a = Qnil;
-    args[0] = intern(n);
+    args[0] = Q<"no-conversion">;
     args[1] = make_fixnum('=');
-    args[2] = intern(type);
-    args[4] = Qt;   // coding.c: raw-text and undecided are ASCII compatible
-    args[11] = list({Q<":name">, args[0], Q<":coding-type">, args[2]});
-    args[12] = eol;
+    args[2] = Q<"raw-text">;
+    args[4] = Qt;
+    args[9] = make_fixnum(0);    // coding_arg_default_char
+    args[10] = Qt;               // coding_arg_for_unibyte
+    args[12] = Q<"unix">;
+    args[11] = list({Q<":name">, args[0], Q<":mnemonic">, args[1], Q<":coding-type">, args[2],
+                     Q<":ascii-compatible-p">, Qt, Q<":default-char">, args[9], Q<":for-unibyte">, Qt,
+                     Q<":docstring">,
+                     make_string_auto("Do no conversion.\n\nWhen you visit a file with this coding, the file is "
+                                      "read into a\nunibyte buffer as is, thus each byte of a file is "
+                                      "treated as a\ncharacter."),
+                     Q<":eol-type">, args[12]});
     define_coding(Rest{args, 13});
-  };
-  mk("no-conversion", "raw-text", make_fixnum(0));
-  mk("undecided", "undecided", Qnil);
+    args[0] = Q<"undecided">;
+    args[1] = make_fixnum('-');
+    args[2] = Q<"undecided">;
+    args[3] = list1(Q<"ascii">);
+    args[10] = Qnil;
+    args[12] = Qnil;
+    args[11] = list({Q<":name">, args[0], Q<":mnemonic">, args[1], Q<":coding-type">, args[2],
+                     Q<":ascii-compatible-p">, Qt, Q<":charset-list">, args[3], Q<":for-unibyte">, Qnil,
+                     Q<":docstring">,
+                     make_string_auto("No conversion on encoding, automatic conversion on decoding."),
+                     Q<":eol-type">, Qnil});
+    define_coding(Rest{args, 13});
+  }
 
   // coding systems
   DEFUN("define-coding-system-internal", (Rest a) -> Value { define_coding(a); return Qnil; });
@@ -1423,6 +1448,10 @@ EL_INIT_PRIO(init_coding, 40) {
     }
     Value used;
     Value r = decode_bytes(bytes_of(s), c, &used);
+    // coding.c decode_coding_object: a :for-unibyte coding produces a
+    // unibyte string (dst_multibyte = !CODING_FOR_UNIBYTE).
+    if (!to_buffer && c.for_unibyte && stringp(r) && xstring(r)->multibyte())
+      r = funcall_lisp(Q<"string-to-unibyte">, {r});
     // coding.c: an alias has its own id, so last-coding-system-used names
     // the alias when decoding didn't settle on something else.
     if (used == c.name && symbolp(coding)) used = coding;
