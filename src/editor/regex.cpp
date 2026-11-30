@@ -181,6 +181,17 @@ struct RegexCompiler {
       begline = false;
       if (c == '$' && dollar_special()) { ++i; atom.push_back({EOL}); out.insert(out.end(), atom.begin(), atom.end()); start = false; continue; }
       if ((c == '*' || c == '+' || c == '?') && start) { ++i; atom.push_back({CHAR, int32_t(c)}); }
+      else if (start && at2('\\', '{')) {
+        // regex-emacs.c unfetch_interval: an interval with no preceding
+        // expression is parsed (and must be valid), then "\{" matches a
+        // literal `{' and the rest is reparsed.
+        size_t beg = i;
+        i += 2;
+        int64_t lo, hi;
+        parse_interval(lo, hi);
+        i = beg + 2;
+        atom.push_back({CHAR, '{'});
+      }
       else if (at2('\\', '`')) {
         // regex-emacs.c: like ^, \` leaves laststart unset, so a postfix
         // operator right after it is an ordinary character.
@@ -204,17 +215,8 @@ struct RegexCompiler {
         }
         if (at2('\\', '{')) {
           i += 2;
-          int64_t lo = 0, hi = -1;
-          bool have_lo = false;
-          while (at('0') || (i < p.size() && p[i] > '0' && p[i] <= '9')) { lo = lo * 10 + (p[i++] - '0'); have_lo = true; }
-          if (at(',')) {
-            ++i;
-            if (i < p.size() && p[i] >= '0' && p[i] <= '9') { hi = 0; while (i < p.size() && p[i] >= '0' && p[i] <= '9') hi = hi * 10 + (p[i++] - '0'); }
-          } else hi = have_lo ? lo : 0;
-          if (!at2('\\', '}')) bad("Invalid content of \\{\\}");
-          i += 2;
-          if (hi >= 0 && hi < lo) bad("Invalid content of \\{\\}");
-          if (lo > 65535 || hi > 65535) bad("Regular expression too big");
+          int64_t lo, hi;
+          parse_interval(lo, hi);
           atom = repeat(atom, lo, hi, false);
           continue;
         }
@@ -223,6 +225,34 @@ struct RegexCompiler {
       out.insert(out.end(), atom.begin(), atom.end());
     }
     return out;
+  }
+
+  // regex-emacs.c `\{': parse "N", "N,", "N,M" or ",M" up to and
+  // including the closing "\}" (i is just past "\{"); HI = -1 means no
+  // upper bound.
+  void parse_interval(int64_t& lo, int64_t& hi) {
+    constexpr int64_t RE_DUP_MAX = 0xFFFF;
+    int64_t c = 0;
+    // GET_INTERVAL_COUNT
+    auto count = [&](int64_t& num) {
+      if (i >= p.size()) bad("Unmatched \\{");
+      c = p[i++];
+      while ('0' <= c && c <= '9') {
+        if (num < 0) num = 0;
+        if (RE_DUP_MAX / 10 - (RE_DUP_MAX % 10 < c - '0') < num) bad("Invalid content of \\{\\}");
+        num = num * 10 + c - '0';
+        if (i >= p.size()) bad("Unmatched \\{");
+        c = p[i++];
+      }
+    };
+    lo = 0;
+    hi = -1;
+    count(lo);
+    if (c == ',') count(hi);
+    else hi = lo;
+    if (lo < 0 || (0 <= hi && hi < lo) || c != '\\') bad("Invalid content of \\{\\}");
+    if (i >= p.size()) bad("Trailing backslash");
+    if (p[i++] != '}') bad("Invalid content of \\{\\}");
   }
 
   bool dollar_special() const {
@@ -267,14 +297,20 @@ struct RegexCompiler {
       case '(': {
         int group = 0;
         bool shy = false;
-        if (at('?')) {
+        if (at('?') && i + 1 < p.size()) {
           ++i;
           if (at(':')) { ++i; shy = true; }
           else {
+            // Only (?:...) and (?N:...) with N not starting with 0.
             int n = 0;
-            while (i < p.size() && p[i] >= '0' && p[i] <= '9') n = n * 10 + int(p[i++] - '0');
-            if (!at(':') || n == 0) bad("Invalid \\(? construct");
-            ++i;
+            for (;;) {
+              if (i >= p.size()) bad("Premature end of regular expression");
+              int64_t ch = p[i++];
+              if (ch == ':') break;
+              if (ch < '0' || ch > '9' || (ch == '0' && n == 0)) bad("Invalid regular expression");
+              n = n * 10 + int(ch - '0');
+            }
+            if (n == 0) bad("Invalid regular expression");
             // regex-emacs.c: an explicitly numbered group still open is invalid.
             if (std::find(open_groups.begin(), open_groups.end(), n) != open_groups.end())
               bad("Invalid regular expression");
@@ -303,21 +339,22 @@ struct RegexCompiler {
       case '<': out.push_back({WORDBEG}); return true;
       case '>': out.push_back({WORDEND}); return true;
       case '_':
+        if (i >= p.size()) bad("Premature end of regular expression");
         if (at('<')) { ++i; out.push_back({SYMBEG}); return true; }
         if (at('>')) { ++i; out.push_back({SYMEND}); return true; }
-        bad("Invalid \\_ construct");
+        bad("Invalid regular expression");
       case 'w': out.push_back({SYNTAX, 2}); return true;
       case 'W': out.push_back({NSYNTAX, 2}); return true;
       case 's':
       case 'S': {
-        if (i >= p.size()) bad("Invalid syntax designator");
+        if (i >= p.size()) bad("Premature end of regular expression");
         int cls = syntax_code(p[i++]);
         out.push_back({d == 's' ? SYNTAX : NSYNTAX, cls});
         return true;
       }
       case 'c':
       case 'C': {
-        if (i >= p.size()) bad("Invalid category designator");
+        if (i >= p.size()) bad("Premature end of regular expression");
         out.push_back({d == 'c' ? CATEGORY : NCATEGORY, int32_t(p[i++])});
         return true;
       }
@@ -353,7 +390,9 @@ struct RegexCompiler {
       case '@': return 13;
       case '!': return 14;
       case '|': return 15;
-      default: bad("Invalid syntax designator");
+      // syntax.c syntax_spec_code: 0377 for anything else, a class no
+      // character has.
+      default: return 0377;
     }
   }
 

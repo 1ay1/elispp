@@ -388,6 +388,19 @@ static int64_t backtrace_start(Value base) {
   return -1;
 }
 
+// Frames hold the callee object; Emacs reports the symbol it was called by.
+Value backtrace_frame_function(Value fnv) {
+  extern Value function_owner(Value);
+  if (closurep(fnv)) {
+    Value owner = function_owner(fnv);
+    if (symbolp(owner) && !nilp(owner) && indirect_function(owner) == fnv) return owner;
+  } else if (subrp(fnv)) {
+    Value s = intern(xsubr(fnv)->name);
+    if (indirect_function(s) == fnv) return s;
+  }
+  return fnv;
+}
+
 // eval.c backtrace_frame_apply: (FUNCTION EVALD FUNC ARGS FLAGS).
 static Value backtrace_frame_apply(Value function, size_t i) {
   BtFrame fr = bt_base[i];
@@ -396,16 +409,7 @@ static Value backtrace_frame_apply(Value function, size_t i) {
   Value args = Qnil;
   for (int64_t k = fr.nargs - 1; k >= 0; --k) args = cons(fr.args[k], args);
   GcRoot ka(args);
-  // Frames hold the callee object; Emacs reports the symbol it was called by.
-  extern Value function_owner(Value);
-  Value fnv = fr.fn;
-  if (closurep(fnv)) {
-    Value owner = function_owner(fnv);
-    if (symbolp(owner) && !nilp(owner) && indirect_function(owner) == fnv) fnv = owner;
-  } else if (subrp(fnv)) {
-    Value s = intern(xsubr(fnv)->name);
-    if (indirect_function(s) == fnv) fnv = s;
-  }
+  Value fnv = backtrace_frame_function(fr.fn);
   Value flags = i < debug_on_exit.size() && debug_on_exit[i] == fr.fn && !nilp(fr.fn)
                     ? list2(Q<":debug-on-exit">, Qt) : Qnil;
   return funcall_lisp(function, {Qt, fnv, args, flags});

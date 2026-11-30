@@ -148,7 +148,7 @@ Value Fconcat(Value* args, int64_t n) {
       if (consp(a)) {
         Value l = a;
         for (TailCheck tc(a); consp(l); l = XCDR(l), tc.step(l)) chk(XCAR(l));
-        if (!nilp(l)) wrong_type(Qlistp, a);
+        if (!nilp(l)) wrong_type(Qlistp, l);   // CHECK_LIST_END (tail, tail)
       } else for (uint64_t k = 0; k < xvector(a)->size; ++k) chk(xvector(a)->items()[k]);
     } else if (!nilp(a)) wrong_type(Qsequencep, a);
   }

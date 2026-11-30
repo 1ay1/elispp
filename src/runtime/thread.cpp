@@ -619,12 +619,15 @@ EL_INIT_PRIO(init_threads, 150) {
     ThreadObj* t = thread_of(tv);
     if (t == cur) return funcall_lisp(Q<"backtrace-frames">, {});
     // Frames of a suspended thread: (EVALD FUNC ARGS FLAGS) innermost first.
+    extern Value backtrace_frame_function(Value);
     Value out = Qnil;
+    GcRoot ko(out);
     for (BtFrame* b = t->st.bt_base; b && b < t->st.bt_top; ++b) {
       if (b->nargs < 0) { out = cons(cons(Qnil, list3(b->fn, *b->args, Qnil)), out); continue; }
       Value args = Qnil;
       for (int64_t k = b->nargs - 1; k >= 0; --k) args = cons(b->args[k], args);
-      out = cons(cons(Qt, list3(b->fn, args, Qnil)), out);
+      GcRoot ka(args);
+      out = cons(cons(Qt, list3(backtrace_frame_function(b->fn), args, Qnil)), out);
     }
     return out;
   });

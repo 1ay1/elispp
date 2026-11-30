@@ -32,7 +32,7 @@ static void for_each_elt(Value seq, F&& f) {
       [&](Ref<List> l) {
         Value x = l;
         for (TailCheck tc(l); consp(x); x = XCDR(x), tc.step(x)) f(XCAR(x));
-        if (!nilp(x)) wrong_type(Qlistp, l);
+        if (!nilp(x)) wrong_type(Qlistp, x);   // fns.c CHECK_LIST_END (tail, tail)
       },
       [&](Ref<Vector> v) {
         for (uint64_t i = 0; i < v->size; ++i) f(v->items()[i]);
@@ -86,11 +86,25 @@ static Value copy_list(Value l) {
   if (!nilp(tail)) xcons(tail)->cdr = l;
   return head;
 }
+// fns.c Fcopy_sequence on a list: a proper list is required.
+static Value copy_proper_list(Value l) {
+  Value head = Qnil, tail = Qnil;
+  GcRoot kh(head);
+  Value x = l;
+  for (TailCheck tc(l); consp(x); x = XCDR(x), tc.step(x)) {
+    Value c = cons(XCAR(x), Qnil);
+    if (nilp(head)) head = c;
+    else xcons(tail)->cdr = c;
+    tail = c;
+  }
+  if (!nilp(x)) wrong_type(Qlistp, x);   // CHECK_LIST_END (tail, tail)
+  return head;
+}
 
 static Value copy_sequence(Value s) {
   return match(
       s,
-      [](Ref<List> l) { return copy_list(l); },
+      [](Ref<List> l) { return copy_proper_list(l); },
       [](Ref<String> x) {
         Value r = make_string(x->sv(), x->multibyte());
         xstring(r)->plist = copy_list(x->plist);
@@ -121,8 +135,11 @@ static Value copy_sequence(Value s) {
 static Value mapcar(Value fn, Value seq, bool collect) {
   GcVec out;
   if (listp(seq)) {
-    // Must tolerate the list being modified by FN (Emacs semantics).
-    for (Value l = seq; consp(l); l = XCDR(l)) {
+    // fns.c: Flength first (signals on a dotted or circular list), then
+    // at most that many elements, tolerating FN modifying the list.
+    int64_t n = list_length(seq);
+    Value l = seq;
+    for (int64_t k = 0; k < n && consp(l); ++k, l = XCDR(l)) {
       Value r = funcall_lisp(fn, {XCAR(l)});
       if (collect) out.push_back(r);
     }
@@ -378,7 +395,7 @@ EL_INIT(init_lists) {
       if (consp(seq)) {
         TailCheck tc(seq);
         for (; consp(l); l = XCDR(l)) { xs.push_back(XCAR(l)); tc.step(XCDR(l)); }
-        if (!nilp(l)) wrong_type(Qlistp, r[i]);
+        if (!nilp(l)) wrong_type(Qlistp, l);   // CHECK_LIST_END (arg, arg)
       }
       if (!listp(seq)) wrong_type(Qsequencep, r[i]);
       for (size_t k = xs.size(); k-- > 0;) result = cons(xs[k], result);
@@ -405,7 +422,7 @@ EL_INIT(init_lists) {
       Value r = Qnil;
       TailCheck tc(s); Value l = s;
       for (; consp(l); l = XCDR(l)) { r = cons(XCAR(l), r); tc.step(XCDR(l)); }
-      tc.end(l);
+      if (!nilp(l)) wrong_type(Qlistp, l);   // CHECK_LIST_END (seq, seq)
       return r;
     }
     if (vectorp(s)) {
@@ -429,8 +446,18 @@ EL_INIT(init_lists) {
   });
   DEFUN("nreverse", (Value s) -> Value {
     if (listp(s)) {
-      Value r = nreverse_list(s);
-      return r;
+      // fns.c: reverse in place, then CHECK_LIST_END (tail, seq) with SEQ
+      // (now the last cell of the reversed part); circular lists signal.
+      Value prev = Qnil, tail = s;
+      while (consp(tail)) {
+        Value next = XCDR(tail);
+        if (next == s) xsignal1(Qcircular_list, s);
+        xcons(tail)->cdr = prev;
+        prev = tail;
+        tail = next;
+      }
+      if (!nilp(tail)) wrong_type(Qlistp, s);
+      return prev;
     }
     if (vectorp(s)) {
       Vector* v = xvector(s);

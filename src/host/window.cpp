@@ -630,6 +630,9 @@ EL_INIT_PRIO(init_windows, 125) {
   DEFUN("window-end", (Opt<Value> w, Opt<Value> update) -> int64_t {
     WindowObj* x = live_window(w.value_or(Qnil));
     BufferObj* b = native_of<BufferObj>(x->contents);
+    // Batch Emacs never redisplays: window_end_pos stays 0, so the value
+    // is BUF_Z (window.c), whatever the narrowing or window start.
+    if (!nilp(find_symbol_value(Q<"noninteractive">))) return b->z();
     int64_t p = marker_pos(x->start, 1), lines = body_lines(x);
     for (int64_t k = 0; k < lines && p < b->zv; ++p)
       if (b->text[size_t(p - 1)] == U'\n') ++k;
