@@ -254,12 +254,18 @@ Value get(Value sym, Value prop) {
   return Qnil;
 }
 
+// fns.c Fput: plist_put appends a new property at the end of the plist.
 void put(Value sym, Value prop, Value val) {
   check_symbol(sym);
   Symbol* s = xsymbol(sym);
-  for (Value l = s->plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+  Value prev = Qnil;
+  for (Value l = s->plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
     if (XCAR(l) == prop) { xcons(XCDR(l))->car = val; return; }
-  s->plist = cons(prop, cons(val, s->plist));
+    prev = XCDR(l);
+  }
+  Value cell = cons(prop, cons(val, Qnil));
+  if (nilp(prev)) s->plist = cell;
+  else xcons(prev)->cdr = cell;
 }
 
 // ---------------------------------------------------------------- variables

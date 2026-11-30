@@ -73,6 +73,9 @@ struct Code : NativeObj {
   // Per-capture info for env materialization.
   std::vector<Value> cap_syms;
   std::vector<uint8_t> cap_boxed;
+  // Rank of each capture's binding in the enclosing scope, innermost first:
+  // the order cconv lists a closure's environment in.
+  std::vector<int32_t> cap_order;
   Value arglist = Qnil;
   Value body_forms = Qnil;
   // Bytecode functions: shared decoded program + this closure's constants.

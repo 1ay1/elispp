@@ -449,7 +449,18 @@ EL_INIT_PRIO(init_control, 20) {
     vm_sp = base;
     return res;
   });
-  DEFUN("eval", (Value form, Opt<Value> lex) -> Value { return eval_form(form, lex.value_or(Qnil)); });
+  // eval.c Feval binds Vinternal_interpreter_environment: (defvar X) forms
+  // evaluated inside stay local to this `eval'.
+  DEFUN("eval", (Value form, Opt<Value> lex) -> Value {
+    extern Value Vtoplevel_specials;
+    Value saved = Vtoplevel_specials;
+    GcRoot keep(saved);
+    // A lexical ENV (an alist or t) starts without file-level declarations;
+    // a dynamic eval doesn't use them anyway.
+    Vtoplevel_specials = Qnil;
+    struct Restore { Value& v; Value old; ~Restore() { v = old; } } restore{Vtoplevel_specials, saved};
+    return eval_form(form, lex.value_or(Qnil));
+  });
   DEFUN("macroexpand", (Value form, Opt<Value> env) -> Value { return macroexpand(form, env.value_or(Qnil)); });
   DEFUN("functionp", (Value f) -> bool { return functionp(f); });
   DEFUN("func-arity", (Value f) -> Value { return func_arity(f); });

@@ -31,6 +31,7 @@ struct Fix {
 
 struct VarRoot {
   Value sym;
+  int32_t serial = 0;   // creation order (binding order in the source)
   bool captured = false, mutated = false, forced_box = false;
   std::vector<Fix> fixes;
   std::vector<std::pair<Code*, int32_t>> cap_fix;
@@ -103,8 +104,10 @@ struct Compiler {
   VarRoot* new_root(Value sym) {
     roots.emplace_back();
     roots.back().sym = sym;
+    roots.back().serial = ++root_serial;
     return &roots.back();
   }
+  int32_t root_serial = 0;
 
   static void finalize(VarRoot* r) {
     bool b = r->boxed();
@@ -352,7 +355,7 @@ struct Compiler {
     Value rest = cdr(args);
     if (!is_const && nilp(rest)) {
       // (defvar x): locally special for the rest of the scope / file.
-      if (!c->parent && c->binds.empty()) {
+      if (!c->parent && std::all_of(c->binds.begin(), c->binds.end(), [](const Bind& b) { return !b.root; })) {
         if (!is_toplevel_special(sym)) Vtoplevel_specials = cons(sym, Vtoplevel_specials);
       }
       c->binds.push_back({sym, nullptr, false, 0});
@@ -502,6 +505,13 @@ struct Compiler {
         for (Ctx* x = c; x; x = x->parent)
           for (const Bind& b : x->binds)
             if (!b.root) env = cons(b.sym, env);
+        // cconv-make-interpreted-closure: declarations recorded by the
+        // enclosing macroexpansion (macroexp--dynvars) are dynamic too.
+        static Value dynvars = intern("macroexp--dynvars");
+        Value dv = find_symbol_value(dynvars);
+        if (dv != Qunbound)
+          for (Value l = dv; consp(l); l = XCDR(l))
+            if (symbolp(XCAR(l)) && nilp(memq_value(XCAR(l), env))) env = cons(XCAR(l), env);
       }
       node->env = K(c, env);
       return node;
@@ -536,6 +546,15 @@ struct Compiler {
     node->src_idx = A(c).array<int32_t>(ncap);
     code->cap_syms.resize(ncap);
     code->cap_boxed.assign(ncap, 0);
+    code->cap_order.assign(ncap, 0);
+    {
+      // An env alist lists bindings innermost first; bindings are created in
+      // scope order, so a later-created root is an inner (or later) one.
+      for (int32_t j = 0; j < ncap; ++j) {
+        VarRoot* r = inner.caps[j].root;
+        code->cap_order[j] = r ? -r->serial : INT32_MAX;
+      }
+    }
     for (int32_t j = 0; j < ncap; ++j) {
       node->src_cap[j] = inner.cap_src[j].first;
       node->src_idx[j] = inner.cap_src[j].second;
@@ -1107,7 +1126,14 @@ Value closure_env(Value fn) {
   Code* code = xcode(c->code);
   Value env = Qnil;
   Value* caps = c->caps();
-  for (int64_t j = int64_t(c->ncaps()) - 1; j >= 0; --j) {
+  std::vector<int64_t> idx(size_t(c->ncaps()));
+  for (size_t j = 0; j < idx.size(); ++j) idx[j] = int64_t(j);
+  if (code->cap_order.size() == idx.size())
+    std::stable_sort(idx.begin(), idx.end(), [&](int64_t a, int64_t b) {
+      return code->cap_order[size_t(a)] < code->cap_order[size_t(b)];
+    });
+  for (size_t k = idx.size(); k-- > 0;) {
+    int64_t j = idx[k];
     Value cell = code->cap_boxed[j] ? caps[j] : cons(code->cap_syms[j], caps[j]);
     env = cons(cell, env);
   }
@@ -1237,7 +1263,8 @@ Value compile_deferred(NDeferred* n) {
     Compiler C;
     C.expand_now = 1;
     Ctx ctx{nullptr, code, n->lexical, {}, {}, {}};
-    for (int32_t i = 0; i < n->nsnap; ++i) {
+    // snap is innermost first; push outermost first so binds keep scope order.
+    for (int32_t i = n->nsnap - 1; i >= 0; --i) {
       VarRoot* r = C.new_root(n->snap[i].sym);
       r->forced_box = true;
       ctx.binds.push_back({n->snap[i].sym, r, true, i});

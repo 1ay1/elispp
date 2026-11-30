@@ -143,6 +143,11 @@ void eval_text(std::string_view text, Value filename, bool lexical_default) {
   bool lexical = r.lexical_cookie() || lexical_default;
   size_t depth = specpdl.size();
   specbind(Qlexical_binding, boolv(lexical));
+  {
+    // lread.c readevalloop: top-level defvars macroexp records stay local.
+    Value dv = find_symbol_value(Q<"macroexp--dynvars">);
+    if (dv != Qunbound) specbind(Q<"macroexp--dynvars">, dv);
+  }
   extern Value Vtoplevel_specials;
   Value saved_specials = Vtoplevel_specials;
   Vtoplevel_specials = Qnil;
@@ -200,6 +205,11 @@ static void readevalloop_buffer(Value buf, Value sourcename, bool printflag, Val
   Value macroexpand = Q<"internal-macroexpand-for-load">;
   if (nilp(xsymbol(macroexpand)->function)) macroexpand = Qnil;
   specbind(Qcurrent_load_list, Qnil);
+  {
+    // lread.c readevalloop: top-level defvars macroexp records stay local.
+    Value dv = find_symbol_value(Q<"macroexp--dynvars">);
+    if (dv != Qunbound) specbind(Q<"macroexp--dynvars">, dv);
+  }
   Value lex = find_symbol_value(Qlexical_binding);
   bool lexical = !(nilp(lex) || lex == Qunbound);
   extern Value Vtoplevel_specials;
