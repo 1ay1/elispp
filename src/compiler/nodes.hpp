@@ -24,6 +24,14 @@ struct NConst : Node {
   NODE_EV(NConst) return n->v; END_EV
 };
 
+// A constant list Emacs's interpreter would rebuild at each evaluation
+// (an unexpanded backquote): copy its conses, sharing those in KEEP.
+Value fresh_const_copy(Value v, Value keep);   // compiler.cpp
+struct NFreshConst : Node {
+  Value v, keep;
+  NODE_EV(NFreshConst) return fresh_const_copy(n->v, n->keep); END_EV
+};
+
 // ---------------------------------------------------------------- variables
 enum AK : uint8_t { AK_LocalRaw, AK_LocalBox, AK_CapRaw, AK_CapBox };
 
@@ -574,6 +582,7 @@ struct NDeferred : Node {
   int32_t nsnap;
   SnapEntry* snap;
   bool lexical;
+  bool expanded;   // inside a body cconv would have macroexpanded
   Value code;
   Value env;   // interpreter env of specials (... t), or nil
   NODE_EV(NDeferred)

@@ -5,6 +5,7 @@
 #include <deque>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace el {
 
@@ -54,6 +55,9 @@ struct Ctx {
   std::vector<Bind> caps;
   std::vector<std::pair<uint8_t, int32_t>> cap_src;
   bool ahead = false;   // compiling code that is not executing yet (a function body)
+  // Body of a closure that Emacs's cconv-make-interpreted-closure would have
+  // macroexpanded once at creation (it captures lexical variables).
+  bool cconv_expanded = false;
   // Root only: the interpreter environment this code runs in (eval's LEXICAL
   // list, a closure's env); nil means (t).
   Value base_env = Qnil;
@@ -98,6 +102,29 @@ struct Compiler {
   // Real calls compiled so far: a special form whose subtree adds one gets
   // a backtrace frame (NSpecialFrame).
   uint64_t ncalls = 0;
+  // While compiling a backquote expansion that Emacs would re-expand at every
+  // evaluation: the conses of the source form (shared, not copied).
+  std::unordered_set<uint64_t>* bq_src = nullptr;
+  static bool expanded_once(Ctx* c) {
+    for (Ctx* x = c; x; x = x->parent)
+      if (x->cconv_expanded) return true;
+    return false;
+  }
+  // A quoted list built by backquote-process: copied at each evaluation,
+  // except for the source conses it contains.
+  Node* fresh_konst(Ctx* c, Value v) {
+    Value keep = Qnil;
+    std::vector<Value> todo{v};
+    while (!todo.empty()) {
+      Value x = todo.back();
+      todo.pop_back();
+      if (!consp(x)) continue;
+      if (bq_src->count(x.bits)) { keep = cons(x, keep); continue; }
+      todo.push_back(XCAR(x));
+      todo.push_back(XCDR(x));
+    }
+    return A(c).make<NFreshConst>(NFreshConst{{NFreshConst::run}, K(c, v), K(c, keep)});
+  }
 
   Arena& A(Ctx* c) { return c->code->arena; }
   Value K(Ctx* c, Value v) {
@@ -546,6 +573,7 @@ struct Compiler {
     K(c, cv);
     Ctx inner{c, code, c->lexical, {}, {}, {}};
     inner.ahead = true;
+    inner.cconv_expanded = true;   // captures lexical variables
     compile_function(inner, arglist, cdrv, iform);
     if (keep_context) {
       // Reference every visible lexical variable so it is captured.
@@ -716,6 +744,7 @@ struct Compiler {
         if (head == Qquote) {
           if (!consp(args) || !nilp(XCDR(args)))
             xsignal2(Qwrong_number_of_arguments, Qquote, make_fixnum(list_length(args)));
+          if (bq_src && consp(XCAR(args)) && !bq_src->count(XCAR(args).bits)) return fresh_konst(c, XCAR(args));
           return konst(c, XCAR(args));
         }
         if (head == Qfunction) return c_function(c, args);
@@ -808,12 +837,38 @@ struct Compiler {
         }
         if (consp(fn) && XCAR(fn) == Qmacro) {
           if (lazy_macros || (!c->ahead && !top) || (c->ahead && is_redefined(head))) return deferred(c, form);
+          Value src = form;
           try {
             form = expand_macro(c, XCDR(fn), args);
           } catch (LispSignal&) {
             // Executing now (top level / deferred form): a real error, like Emacs.
             if (!c->ahead) throw;
             return deferred(c, form);
+          }
+          if (head == Q<"`"> && !expanded_once(c)) {
+            // Emacs's interpreter re-expands an unexpanded backquote each time
+            // it runs, so the lists backquote-process builds are fresh per
+            // evaluation (callers may nconc them). Conses taken from the
+            // source (vectors, ,'X) stay shared.
+            std::unordered_set<uint64_t> srcset;
+            std::vector<Value> todo{src};
+            while (!todo.empty()) {
+              Value x = todo.back();
+              todo.pop_back();
+              for (; consp(x) && srcset.insert(x.bits).second; x = XCDR(x)) todo.push_back(XCAR(x));
+            }
+            auto* saved = bq_src;
+            bq_src = &srcset;
+            expand_now = top ? 1 : 0;
+            Node* n;
+            try {
+              n = compile_form(c, form);
+            } catch (...) {
+              bq_src = saved;
+              throw;
+            }
+            bq_src = saved;
+            return n;
           }
           continue;
         }
@@ -832,6 +887,7 @@ struct Compiler {
     node->lexical = c->lexical;
     node->code = Qnil;
     node->env = Qnil;
+    node->expanded = expanded_once(c);
     if (!c->lexical) return node;
     // The interpreter env (eval's LEXICAL list, local defvars) must survive
     // until the form is compiled: closures made there print it.
@@ -963,6 +1019,28 @@ Node* mkfold(Compiler& C, Ctx* c, Value args, int32_t n) {
 inline Value num_identity(Value a) { return check_number(a); }
 
 }  // namespace
+
+Value fresh_const_copy(Value v, Value keep) {
+  if (!consp(v)) return v;
+  for (Value k = keep; consp(k); k = XCDR(k))
+    if (XCAR(k) == v) return v;
+  Value head = Qnil, tail = Qnil;
+  GcRoot r1(head);
+  Value l = v;
+  for (; consp(l); l = XCDR(l)) {
+    if (!(l == v))
+      for (Value k = keep; consp(k); k = XCDR(k))
+        if (XCAR(k) == l) goto done;
+    {
+      Value cell = cons(fresh_const_copy(XCAR(l), keep), Qnil);
+      if (nilp(tail)) head = cell; else xcons(tail)->cdr = cell;
+      tail = cell;
+    }
+  }
+done:
+  xcons(tail)->cdr = l;
+  return head;
+}
 
 EL_INIT_PRIO(init_compiler, 900) {
   Compiler::S = {intern("progn"), intern("inline"), intern("if"), intern("setq"), intern("let"),
@@ -1114,6 +1192,10 @@ Code* ensure_compiled(Value fn) {
   C.lazy_macros = reentrant;
   Ctx ctx{nullptr, code, !nilp(env), {}, {}, {}};
   ctx.ahead = true;
+  // cconv-make-interpreted-closure macroexpanded the body of a closure that
+  // captured lexical variables (an alist entry in its env).
+  for (Value l = env; consp(l); l = XCDR(l))
+    if (consp(XCAR(l))) { ctx.cconv_expanded = true; break; }
   add_env_binds(C, ctx, code, env);
   compiling.push_back(fn);
   GcRoot keepfn(fn);
@@ -1292,6 +1374,7 @@ Value compile_deferred(NDeferred* n) {
     Compiler C;
     C.expand_now = 1;
     Ctx ctx{nullptr, code, n->lexical, {}, {}, {}};
+    ctx.cconv_expanded = n->expanded;
     if (consp(n->env)) {
       for (Value l = n->env; consp(l); l = XCDR(l))
         if (symbolp(XCAR(l)) && XCAR(l) != Qt) ctx.binds.push_back({XCAR(l), nullptr, false, 0, true});

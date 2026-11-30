@@ -489,7 +489,33 @@ EL_INIT_PRIO(init_charsets, 38) {
   DEFUN("encode-char", (Char c, Value cs) -> Value { return encode_char(check_charset(cs), c.get()); });
   DEFUN("decode-char", (Value cs, Value code) -> Value {
     if (cs == Q<"ucs">) cs = Q<"unicode">;
-    return decode_char(check_charset(cs), as<Natnum>(code).get());
+    Charset& s = check_charset(cs);
+    // charset.c: cons_to_unsigned (CODE, UINT_MAX) — an integer, an
+    // integral float or (HIGH . LOW16) / (HIGH MID24 . LOW16).
+    auto bad = [] { error("Not an in-range integer, integral float, or cons of integers"); };
+    uint64_t v = 0;
+    if (floatp(code)) {
+      double d = xfloat(code);
+      if (!(d >= 0 && d < 4294967296.0) || double(uint64_t(d)) != d) bad();
+      v = uint64_t(d);
+    } else {
+      Value hi = consp(code) ? XCAR(code) : code;
+      if (!fixnump(hi) || xfixnum(hi) < 0) bad();
+      v = uint64_t(xfixnum(hi));
+      if (consp(code)) {
+        Value rest = XCDR(code);
+        if (consp(rest) && fixnump(XCAR(rest)) && fixnump(XCDR(rest)) && xfixnum(XCAR(rest)) >= 0 &&
+            xfixnum(XCAR(rest)) < (1 << 24) && xfixnum(XCDR(rest)) >= 0 && xfixnum(XCDR(rest)) < (1 << 16)) {
+          v = v << 40 | uint64_t(xfixnum(XCAR(rest))) << 16 | uint64_t(xfixnum(XCDR(rest)));
+        } else {
+          if (consp(rest)) rest = XCAR(rest);
+          if (!fixnump(rest) || xfixnum(rest) < 0 || xfixnum(rest) >= (1 << 16)) bad();
+          v = v << 16 | uint64_t(xfixnum(rest));
+        }
+      }
+    }
+    if (v > 0xFFFFFFFFu) bad();
+    return decode_char(s, int64_t(v));
   });
   DEFUN("make-char", (Value cs, Opt<Value> c1, Opt<Value> c2, Opt<Value> c3, Opt<Value> c4) -> Value {
     Charset& s = check_charset(cs);
@@ -509,7 +535,34 @@ EL_INIT_PRIO(init_charsets, 38) {
     // Collect decoded characters in code order, then report maximal runs.
     std::vector<int64_t> chars;
     int64_t n = s.code_count();
-    if (s.method == CharsetMethod::Offset && !s.unified) {
+    if (s.method == CharsetMethod::Offset) {
+      bool partial = lo > s.min_code || hi < s.max_code;
+      if (s.unified) {
+        // charset.c: map the deunifier table (the unify map's Unicode chars)
+        // through one reused range cons, as map_char_table_for_charset does,
+        // then report the whole upper offset range below.
+        ensure_unify(s);
+        std::vector<int64_t> uni;
+        for (const CodeMap::Run& r : s.unify_code_map.by_char)
+          for (int64_t k = 0; k <= r.idx_to - r.idx_from; ++k) {
+            int64_t code = s.index_to_code(r.idx_from + k);
+            if (partial && (code < lo || code > hi)) continue;
+            uni.push_back(r.char_from + k);
+          }
+        std::sort(uni.begin(), uni.end());
+        uni.erase(std::unique(uni.begin(), uni.end()), uni.end());
+        Value range = cons(Qnil, Qnil);
+        GcRoot keep(range);
+        for (size_t i = 0; i < uni.size();) {
+          size_t j = i;
+          while (j + 1 < uni.size() && uni[j + 1] == uni[j] + 1) ++j;
+          xcons(range)->car = make_fixnum(uni[i]);
+          xcons(range)->cdr = make_fixnum(uni[j]);
+          funcall_lisp(fn, {range, arg.value_or(Qnil)});
+          xcons(range)->car = Qnil;
+          i = j + 1;
+        }
+      }
       int64_t a = s.code_offset + s.code_index(std::max(lo, s.min_code));
       int64_t b = s.code_offset + std::min(s.code_index(std::min(hi, s.max_code)), n - 1);
       if (a <= b) funcall_lisp(fn, {cons(make_fixnum(a), make_fixnum(std::min<int64_t>(b, MAX_CHAR))), arg.value_or(Qnil)});
