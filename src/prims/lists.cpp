@@ -263,9 +263,27 @@ tail:
 static Value sort_impl(Value seq, Value pred, Value key, bool reverse, bool in_place) {
   GcVec v;
   for_each_elt(seq, [&](Value x) { v.push_back(x); });
-  std::stable_sort(v.begin(), v.end(), [&](Value a, Value b) { return sort_less(pred, key, reverse, a, b); });
-  if (reverse) {
-    // stable_sort with swapped args reverses equal-element order; undo for stability.
+  // Stable bottom-up merge sort. std::stable_sort's scratch buffer is not
+  // a GC root, and the predicate runs Lisp (which can collect): elements
+  // only in that buffer were swept, corrupting the heap.
+  {
+    GcVec tmp;
+    tmp.resize(v.size());
+    size_t n = v.size();
+    for (size_t width = 1; width < n; width *= 2) {
+      for (size_t lo = 0; lo < n; lo += 2 * width) {
+        size_t mid = std::min(lo + width, n), hi = std::min(lo + 2 * width, n);
+        size_t i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) {
+          // Take from the right run only when strictly less: stability.
+          if (sort_less(pred, key, reverse, v[j], v[i])) tmp[k++] = v[j++];
+          else tmp[k++] = v[i++];
+        }
+        while (i < mid) tmp[k++] = v[i++];
+        while (j < hi) tmp[k++] = v[j++];
+      }
+      v.swap(tmp);
+    }
   }
   if (listp(seq)) {
     if (in_place) {
