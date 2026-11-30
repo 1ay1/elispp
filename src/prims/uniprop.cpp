@@ -100,6 +100,54 @@ static Value table_for(Value prop) {
   // sure a range is populated.
   ct->extras[1] = xsymbol(Q<"elispp--uniprop-decode">)->function;
   ct->extras[2] = xsymbol(Q<"elispp--uniprop-encode">)->function;
+  // unidata-gen.el: extra slot 3 is a function describing a value
+  // (char-code-property-description).
+  {
+    static const char* describers =
+        "((general-category . (lambda (val) (cdr (assq val '((nil . \"Unknown\") (Lu . \"Letter, Uppercase\") "
+        "(Ll . \"Letter, Lowercase\") (Lt . \"Letter, Titlecase\") (Lm . \"Letter, Modifier\") "
+        "(Lo . \"Letter, Other\") (Mn . \"Mark, Nonspacing\") (Mc . \"Mark, Spacing Combining\") "
+        "(Me . \"Mark, Enclosing\") (Nd . \"Number, Decimal Digit\") (Nl . \"Number, Letter\") "
+        "(No . \"Number, Other\") (Pc . \"Punctuation, Connector\") (Pd . \"Punctuation, Dash\") "
+        "(Ps . \"Punctuation, Open\") (Pe . \"Punctuation, Close\") (Pi . \"Punctuation, Initial quote\") "
+        "(Pf . \"Punctuation, Final quote\") (Po . \"Punctuation, Other\") (Sm . \"Symbol, Math\") "
+        "(Sc . \"Symbol, Currency\") (Sk . \"Symbol, Modifier\") (So . \"Symbol, Other\") "
+        "(Zs . \"Separator, Space\") (Zl . \"Separator, Line\") (Zp . \"Separator, Paragraph\") "
+        "(Cc . \"Other, Control\") (Cf . \"Other, Format\") (Cs . \"Other, Surrogate\") "
+        "(Co . \"Other, Private Use\") (Cn . \"Other, Not Assigned\"))))))"
+        " (canonical-combining-class . (lambda (val) (cdr (assq val '((0 . \"Spacing, split, enclosing, reordrant, and Tibetan subjoined\") "
+        "(1 . \"Overlays and interior\") (7 . \"Nuktas\") (8 . \"Hiragana/Katakana voicing marks\") "
+        "(9 . \"Viramas\") (10 . \"Start of fixed position classes\") (199 . \"End of fixed position classes\") "
+        "(200 . \"Below left attached\") (202 . \"Below attached\") (204 . \"Below right attached\") "
+        "(208 . \"Left attached (reordrant around single base character)\") (210 . \"Right attached\") "
+        "(212 . \"Above left attached\") (214 . \"Above attached\") (216 . \"Above right attached\") "
+        "(218 . \"Below left\") (220 . \"Below\") (222 . \"Below right\") "
+        "(224 . \"Left (reordrant around single base character)\") (226 . \"Right\") (228 . \"Above left\") "
+        "(230 . \"Above\") (232 . \"Above right\") (233 . \"Double below\") (234 . \"Double above\") "
+        "(240 . \"Below (iota subscript)\"))))))"
+        " (bidi-class . (lambda (val) (cdr (assq val '((L . \"Left-to-Right\") (LRE . \"Left-to-Right Embedding\") "
+        "(LRO . \"Left-to-Right Override\") (R . \"Right-to-Left\") (AL . \"Right-to-Left Arabic\") "
+        "(RLE . \"Right-to-Left Embedding\") (RLO . \"Right-to-Left Override\") (PDF . \"Pop Directional Format\") "
+        "(LRI . \"Left-to-Right Isolate\") (RLI . \"Right-to-Left Isolate\") (FSI . \"First Strong Isolate\") "
+        "(PDI . \"Pop Directional Isolate\") (EN . \"European Number\") (ES . \"European Number Separator\") "
+        "(ET . \"European Number Terminator\") (AN . \"Arabic Number\") (CS . \"Common Number Separator\") "
+        "(NSM . \"Non-Spacing Mark\") (BN . \"Boundary Neutral\") (B . \"Paragraph Separator\") "
+        "(S . \"Segment Separator\") (WS . \"Whitespace\") (ON . \"Other Neutrals\"))))))"
+        " (decomposition . (lambda (val) (mapconcat (lambda (x) (if (symbolp x) (symbol-name x) "
+        "(concat (string ?') (compose-string (string x) 0 1 (string ?\\t x ?\\t)) (string ?')))) val \" \")))"
+        " (bracket-type . (lambda (val) (cdr (assq val '((n . \"Not a paired bracket character.\") "
+        "(o . \"Opening paired bracket character.\") (c . \"Closing paired bracket character.\")))))))";
+    static Value alist = [] {
+      Value a = Reader(std::string_view(describers), true).read_one();
+      staticpro(new Value(a));
+      return a;
+    }();
+    Value e = funcall_lisp(Q<"assq">, {prop, alist});
+    if (consp(e)) {
+      if (ct->extras.size() < 4) ct->extras.resize(4, Qnil);
+      ct->extras[3] = eval_form(XCDR(e), Qt);
+    }
+  }
   // unidata-gen: general-category values are stored as indexes into the
   // vector in extra slot 4 (unicode-category-table exposes the integers).
   if (name == "general-category") {

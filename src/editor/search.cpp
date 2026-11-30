@@ -92,6 +92,13 @@ static Value buffer_search(Value re, Value bound, Value noerror, Value count, bo
   if (!regexp) pattern = funcall_lisp(Q<"regexp-quote">, {re});
   auto rx = Regex::compile(pattern, case_fold());
   std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
+  // regex-emacs.c: in a unibyte buffer bytes >= 0x80 are raw-byte chars.
+  std::u32string mapped;
+  if (!b->multibyte && std::any_of(view.begin(), view.end(), [](char32_t c) { return c >= 0x80 && c < 0x100; })) {
+    mapped.assign(view);
+    for (char32_t& c : mapped) if (c >= 0x80 && c < 0x100) c += 0x3FFF00;
+    view = mapped;
+  }
   Subject s{view, b->pt - b->begv, true};
   subject_lookup_props(s, b, b->begv);
   int64_t origin = b->begv;
@@ -350,6 +357,12 @@ EL_INIT(init_search) {
     BufferObj* b = current_buffer();
     auto rx = Regex::compile(re, case_fold());
     std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
+    std::u32string mapped;
+    if (!b->multibyte && std::any_of(view.begin(), view.end(), [](char32_t c) { return c >= 0x80 && c < 0x100; })) {
+      mapped.assign(view);
+      for (char32_t& c : mapped) if (c >= 0x80 && c < 0x100) c += 0x3FFF00;
+      view = mapped;
+    }
     Subject s{view, b->pt - b->begv, true};
     subject_lookup_props(s, b, b->begv);
     std::vector<int64_t> g;

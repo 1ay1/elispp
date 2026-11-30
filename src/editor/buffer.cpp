@@ -83,7 +83,14 @@ static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool p
     bytes.reserve(cs.size());
     for (int64_t c : cs) bytes.push_back(char(c < 0x100 ? c : char_byte8_p(c) ? char_to_byte8(c) : c & 0xFF));
     s = make_string(bytes, false);
-  } else s = chars_to_string(cs);
+  } else {
+    // insdel.c make_buffer_string_both: the string follows the buffer's
+    // multibyteness, even when the text is ASCII.
+    std::string bytes;
+    bytes.reserve(cs.size());
+    for (int64_t c : cs) append_char(bytes, c);
+    s = make_string(bytes, true);
+  }
   if (props && !b->props.empty()) set_string_props(s, b->props.slice(from - 1, to - 1));
   return s;
 }

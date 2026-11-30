@@ -76,9 +76,12 @@ static bool class_bit_test(uint32_t bit, int64_t c) {
     case C_SPACE: return syntax_class_of(c) == 0;
     case C_WORD: return syntax_class_of(c) == 2;
     case C_ASCII: return ascii;
-    case C_NONASCII: return !ascii;
-    case C_UNIBYTE: return single_byte_char_p(c);
-    case C_MULTIBYTE: return !single_byte_char_p(c);
+    // regex-emacs.c, multibyte matching: a non-ASCII character matches
+    // [:nonascii:] and [:multibyte:] through BIT_MULTIBYTE; a raw byte
+    // (0x3FFF80..) matches none of nonascii/multibyte/unibyte.
+    case C_NONASCII: return !ascii && !(c >= 0x3FFF80);
+    case C_UNIBYTE: return ascii;
+    case C_MULTIBYTE: return !ascii && !(c >= 0x3FFF80);
   }
   return false;
 }

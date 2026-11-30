@@ -657,7 +657,8 @@ EL_INIT(init_strings) {
   });
   DEFUN("unibyte-char-to-multibyte", (Char c) -> int64_t { return c.get() >= 0x80 && c.get() < 0x100 ? byte8_to_char(int(c.get())) : c.get(); });
   DEFUN("multibyte-char-to-unibyte", (Char c) -> int64_t {
-    if (c.get() < 0x80) return c.get();
+    // character.c: a char < 256 may be a byte from a unibyte buffer.
+    if (c.get() < 256) return c.get();
     if (char_byte8_p(c.get())) return char_to_byte8(c.get());
     return -1;
   });
