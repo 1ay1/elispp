@@ -262,11 +262,15 @@ void resize_frame_windows(Value frame, int64_t cols, int64_t lines) {
 // ------------------------------------------------------------ select
 static void select_window(Value w, bool norecord) {
   WindowObj* nw = live_window(w);
+  extern void record_buffer(Value buffer);
   // window.c select_window: make the window's buffer current; if it is
   // already the selected window, point is not swapped from window-point.
   funcall_lisp(Q<"set-buffer">, {nw->contents});
   if (selected_win == w) {
-    if (!norecord) nw->use_time = ++use_time_counter;
+    if (!norecord) {
+      nw->use_time = ++use_time_counter;
+      record_buffer(nw->contents);
+    }
     return;
   }
   if (pvecp(selected_win, PVec::Window) && xwin(selected_win)->is_live()) {
@@ -279,7 +283,11 @@ static void select_window(Value w, bool norecord) {
   live_frame(nw->frame)->selected_window = w;
   BufferObj* b = native_of<BufferObj>(nw->contents);
   b->pt = std::clamp(marker_pos(nw->pointm, b->pt), b->begv, b->zv);
-  if (!norecord) nw->use_time = ++use_time_counter;
+  if (!norecord) {
+    // window.c: record_buffer moves the buffer to the front of buffer-list.
+    nw->use_time = ++use_time_counter;
+    record_buffer(nw->contents);
+  }
 }
 
 // ------------------------------------------------------------ split / delete
@@ -850,8 +858,16 @@ EL_INIT_PRIO(init_windows, 125) {
       fr->selected_window = c->selected;
       selected_win = c->selected;
       funcall_lisp(Q<"set-buffer">, {xwin(c->selected)->contents});
+      // window.c: as documented for current-window-configuration, point
+      // is not restored in the buffer that was current when the
+      // configuration was recorded.
       for (const SavedWindow& s : c->windows)
-        if (s.window == c->selected && pvecp(s.buffer, PVec::Buffer)) native_of<BufferObj>(s.buffer)->pt = s.point;
+        if (s.window == c->selected && pvecp(s.buffer, PVec::Buffer)) {
+          BufferObj* sb = native_of<BufferObj>(s.buffer);
+          if (s.buffer == c->current_buffer)
+            funcall_lisp(Q<"set-marker">, {xwin(c->selected)->pointm, make_fixnum(sb->pt), s.buffer});
+          else sb->pt = std::clamp(s.point, sb->begv, sb->zv);
+        }
     }
     if (pvecp(c->current_buffer, PVec::Buffer) && native_of<BufferObj>(c->current_buffer)->live)
       funcall_lisp(Q<"set-buffer">, {c->current_buffer});

@@ -116,14 +116,23 @@ EL_INIT_PRIO(init_frame_more, 126) {
   });
   DEFUN("other-buffer", (Opt<Value> buffer, Opt<Value> visible_ok, Opt<Value> frame) -> Value {
     Value cur = buffer.value_or(current_buffer_value());
-    for (Value l = funcall_lisp(Q<"buffer-list">, {}); consp(l); l = XCDR(l)) {
+    Value fr = funcall_lisp(Q<"window-normalize-frame">, {frame.value_or(Qnil)});
+    Value pred = funcall_lisp(Q<"frame-parameter">, {fr, Q<"buffer-predicate">});
+    Value notsogood = Qnil;
+    GcRoot k1(pred), k2(notsogood);
+    for (Value l = funcall_lisp(Q<"buffer-list">, {fr}); consp(l); l = XCDR(l)) {
       Value b = XCAR(l);
+      // buffer.c candidate_buffer: live, not BUFFER, not hidden.
       if (b == cur) continue;
       Value name = funcall_lisp(Q<"buffer-name">, {b});
-      if (stringp(name) && xstring(name)->nbytes() && xstring(name)->data[0] == ' ') continue;
-      return b;
+      if (!stringp(name) || (xstring(name)->nbytes() && xstring(name)->data[0] == ' ')) continue;
+      if (!nilp(pred) && nilp(funcall_lisp(pred, {b}))) continue;
+      if ((visible_ok && !nilp(*visible_ok)) || nilp(funcall_lisp(Q<"get-buffer-window">, {b, Q<"visible">})))
+        return b;
+      if (nilp(notsogood)) notsogood = b;
     }
-    return funcall_lisp(Q<"get-buffer-create">, {make_string_auto("*scratch*")});
+    if (!nilp(notsogood)) return notsogood;
+    return funcall_lisp(Q<"get-scratch-buffer-create">, {});
   });
   DEFUN("window-discard-buffer-from-window", (Value buffer, Value window, Opt<Value> all) -> Value {
     Value prev = funcall_lisp(Q<"window-prev-buffers">, {window});

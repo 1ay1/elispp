@@ -543,6 +543,30 @@ Value nconc_append(Value list, Value x) {
   return list;
 }
 
+// Remove BUFFER's cell from buffer_list, returning it (or nil).
+static Value unlink_buffer_cell(Value buffer) {
+  Value prev = Qnil;
+  for (Value l = buffer_list; consp(l); prev = l, l = XCDR(l)) {
+    if (!(XCAR(l) == buffer)) continue;
+    if (nilp(prev)) buffer_list = XCDR(l);
+    else xcons(prev)->cdr = XCDR(l);
+    xcons(l)->cdr = Qnil;
+    return l;
+  }
+  return Qnil;
+}
+
+// buffer.c record_buffer: move BUFFER to the front of the buffer list
+// (select-window, switch-to-buffer & co. without NORECORD).
+void record_buffer(Value buffer) {
+  if (!bufferp(buffer)) wrong_type(Q<"bufferp">, buffer);
+  Value cell = unlink_buffer_cell(buffer);
+  if (nilp(cell)) return;
+  xcons(cell)->cdr = buffer_list;
+  buffer_list = cell;
+  run_buffer_list_update(native_of<BufferObj>(buffer));
+}
+
 static Value buffer_arg(Value b) {
   if (nilp(b)) return current_buffer_v;
   if (stringp(b)) {
@@ -952,7 +976,20 @@ EL_INIT_PRIO(init_buffers, 30) {
                               cons(list3(Q<"apply">, Q<"set-buffer-multibyte">, to ? Qnil : Qt), ul)});
     return flag;
   });
-  DEFUN("bury-buffer-internal", (Value b) -> Value { return Qnil; });
+  // buffer.c: move BUFFER to the end of the buffer list.
+  DEFUN("bury-buffer-internal", (Value b) -> Value {
+    if (!bufferp(b)) wrong_type(Q<"bufferp">, b);
+    Value cell = unlink_buffer_cell(b);
+    if (nilp(cell)) return Qnil;
+    if (nilp(buffer_list)) buffer_list = cell;
+    else {
+      Value t = buffer_list;
+      while (consp(XCDR(t))) t = XCDR(t);
+      xcons(t)->cdr = cell;
+    }
+    run_buffer_list_update(native_of<BufferObj>(b));
+    return Qnil;
+  });
 
   // text
   DEFUN("point", () -> int64_t { return cur()->pt; });

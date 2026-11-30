@@ -512,9 +512,28 @@ EL_INIT(init_fileio) {
       coding = Qnil;
       Value sacf = find_symbol_value(Q<"set-auto-coding-function">);
       if (regular && !nilp(sacf) && !(sacf == Qunbound) && !text.empty()) {
-        std::string probe = text.size() <= 4096 ? text : text.substr(0, 1024) + text.substr(text.size() - 3072);
+        // fileio.c: read up to 4 KiB; if the file is longer, keep the
+        // first 1 KiB and append what follows from max(4 KiB, size - 3 KiB)
+        // (at most 15 KiB, the rest of the 16 KiB read buffer).
+        std::string probe;
+        if (text.size() <= 4096) probe = text;
+        else {
+          size_t tail = std::max<size_t>(4096, text.size() - 3072);
+          probe = text.substr(0, 1024) + text.substr(tail, std::min<size_t>(text.size() - tail, 16384 - 1024));
+        }
         Value saved = current_buffer_value();
-        Value work = funcall_lisp(Q<"get-buffer-create">, {make_string_auto(" *code-converting-work*"), Qt});
+        // fileio.c uses " *code-converting-work*" only when the current
+        // buffer is not empty; into an empty buffer it inserts and decides
+        // in place, leaving no extra buffer behind. Use a buffer that is
+        // killed afterwards for that case.
+        bool reuse = !current_buffer()->text.empty();
+        Value work = reuse ? funcall_lisp(Q<"get-buffer-create">, {make_string_auto(" *code-converting-work*"), Qt})
+                           : funcall_lisp(Q<"generate-new-buffer">, {make_string_auto(" *code-conversion-work*"), Qt});
+        GcRoot kw(work);
+        auto done = [&] {
+          funcall_lisp(Q<"set-buffer">, {saved});
+          if (!reuse) funcall_lisp(Q<"kill-buffer">, {work});
+        };
         funcall_lisp(Q<"set-buffer">, {work});
         try {
           size_t depth = specpdl.size();
@@ -527,10 +546,10 @@ EL_INIT(init_fileio) {
           unbind_to(depth);
           coding = funcall_lisp(sacf, {make_string_auto(p), make_fixnum(int64_t(probe.size()))});
         } catch (...) {
-          funcall_lisp(Q<"set-buffer">, {saved});
+          done();
           throw;
         }
-        funcall_lisp(Q<"set-buffer">, {saved});
+        done();
       }
       if (nilp(coding)) {
         Value ops[6] = {Q<"insert-file-contents">, make_string_auto(p), visit.value_or(Qnil), beg.value_or(Qnil),
