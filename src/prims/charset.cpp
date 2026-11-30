@@ -322,6 +322,9 @@ Charset* char_charset_in(int64_t c, Value list, int64_t* code) {
   return nullptr;
 }
 Value charset_ordered_list() { return charset_priority; }
+Charset* charset_from_id(int64_t id) {
+  return id >= 0 && id < int64_t(charsets.size()) ? charsets[size_t(id)].get() : nullptr;
+}
 Charset* iso_charset_table[3][2][128];
 Charset* emacs_mule_charset[256];
 

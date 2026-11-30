@@ -71,6 +71,7 @@ extern Charset* emacs_mule_charset[256];
 Charset* char_charset_in(int64_t c, Value list, int64_t* code);
 // The charset ordered list (charset-priority-list) as symbols.
 Value charset_ordered_list();
+Charset* charset_from_id(int64_t id);   // charset.c CHARSET_FROM_ID; null if none
 Charset& check_charset(Value sym);
 Value decode_char(Charset& cs, int64_t code);   // nil if none
 Value encode_char(Charset& cs, int64_t c);      // nil if none

@@ -31,7 +31,10 @@ Value symbol_name_string(Value sym);
 Value nconc_append(Value list, Value x);
 
 // ------------------------------------------------------------ coding systems
-enum class CodingType : uint8_t { Utf8, Utf16, Charset, RawText, Undecided, Iso2022, Sjis, Big5, EmacsMule, Other };
+enum class CodingType : uint8_t { Utf8, Utf16, Charset, RawText, Undecided, Iso2022, Sjis, Big5, EmacsMule, Ccl, Other };
+// libs/ccl.cpp: coding.c decode_coding_ccl / encode_coding_ccl.
+bool ccl_decode(Value prog, const std::vector<int64_t>& src, Value charset_list, std::vector<int64_t>& out);
+bool ccl_encode(Value prog, const std::vector<int64_t>& src, Value charset_list, std::string& out);
 enum Eol : int8_t { EOL_UNIX = 0, EOL_DOS = 1, EOL_MAC = 2, EOL_DETECT = -1 };
 
 struct Coding {
@@ -48,6 +51,7 @@ struct Coding {
   int64_t iso_flags = 0;
   Value bom_auto = Qnil;              // utf-8 :bom (WITH-SIGNATURE . WITHOUT): detect
   Value subsidiaries = Qnil;          // [unix dos mac] or nil
+  Value ccl_decoder = Qnil, ccl_encoder = Qnil;   // ccl: programs (symbol or code)
 };
 static std::vector<Coding> codings;
 static std::unordered_map<uint64_t, size_t> coding_index;
@@ -114,6 +118,7 @@ static CodingType type_of(Value t) {
   if (t == Q<"shift-jis">) return CodingType::Sjis;
   if (t == Q<"big5">) return CodingType::Big5;
   if (t == Q<"emacs-mule">) return CodingType::EmacsMule;
+  if (t == Q<"ccl">) return CodingType::Ccl;
   return CodingType::Other;
 }
 
@@ -204,6 +209,17 @@ static void define_coding(Rest a) {
     c.big_endian = !(a[14] == Q<"little">);
   }
   if (c.type == CodingType::Charset) c.charset_list = a[3];
+  if (c.type == CodingType::Ccl) {
+    // coding.c: :ccl-decoder / :ccl-encoder must be CCL programs; code
+    // vectors are copied.
+    c.charset_list = a[3];
+    for (int k = 0; k < 2; ++k) {
+      Value p = a.n > 13 + k ? a[13 + k] : Qnil;
+      if (nilp(funcall_lisp(Q<"ccl-program-p">, {p}))) wrong_type(Q<"cclp">, p);
+      if (vectorp(p)) p = funcall_lisp(Q<"copy-sequence">, {p});
+      (k == 0 ? c.ccl_decoder : c.ccl_encoder) = p;
+    }
+  }
   if (c.type == CodingType::Sjis || c.type == CodingType::Big5) c.charset_list = a[3];
   if (c.type == CodingType::Iso2022 && a.n > 16) {
     c.iso_initial = a[13];
@@ -514,6 +530,19 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
       mb_props = !runs.empty();
       break;
     }
+    case CodingType::Ccl: {
+      // coding.c decode_coding_ccl sees the raw bytes; EOL conversion
+      // (decode_eol) runs on its output.
+      std::vector<int64_t> src(raw.begin(), raw.end());
+      for (int64_t& b : src) b &= 0xFF;
+      std::vector<int64_t> chars;
+      if (!ccl_decode(c->ccl_decoder, src, c->charset_list, chars)) error("Invalid CCL program");
+      std::string dec;
+      for (int64_t ch : chars)
+        if (ch >= 0 && ch <= MAX_CHAR) append_char(dec, ch);
+      out = decode_eol(dec, eol_used, nullptr);
+      break;
+    }
     default:
       for (unsigned char b : in) {
         if (b < 0x80) out.push_back(char(b));
@@ -741,6 +770,22 @@ static Value encode_chars_raw(Value s, Coding& c, Value* used) {
     else out += "\xFF\xFE";
   }
   if (c.type == CodingType::Utf8 && c.bom) out += "\xEF\xBB\xBF";
+  if (c.type == CodingType::Ccl) {
+    // coding.c consume_chars converts EOLs before encode_coding_ccl runs.
+    std::vector<int64_t> ec;
+    ec.reserve(chars.size());
+    for (int64_t ch : chars) {
+      if (ch == '\n' && eol != EOL_UNIX) {
+        if (eol == EOL_DOS) ec.push_back('\r');
+        ec.push_back(eol == EOL_MAC ? '\r' : '\n');
+      } else {
+        ec.push_back(ch);
+      }
+    }
+    if (!ccl_encode(c.ccl_encoder, ec, c.charset_list, out)) error("Invalid CCL program");
+    *used = c.name;
+    return make_string(out, false);
+  }
   if (c.type == CodingType::Iso2022 || c.type == CodingType::Sjis || c.type == CodingType::Big5 ||
       c.type == CodingType::EmacsMule || c.type == CodingType::Charset) {
     MbCoding& m = mb_coding(c);
@@ -1074,6 +1119,7 @@ void mark_coding_roots(Tracer& t) {
     t.mark(c.iso_request);
     t.mark(c.iso_usage);
     t.mark(c.bom_auto);
+    t.mark(c.ccl_decoder); t.mark(c.ccl_encoder);
     t.mark(c.name); t.mark(c.base); t.mark(c.plist); t.mark(c.aliases); t.mark(c.spec_type); t.mark(c.subsidiaries);
   }
 }
