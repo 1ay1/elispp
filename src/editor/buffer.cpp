@@ -765,9 +765,27 @@ EL_INIT_PRIO(init_buffers, 30) {
                         "scroll-bar-width", "scroll-bar-height", "horizontal-scroll-bar",
                         "fringe-indicator-alist", "fringe-cursor-alist", "indicate-empty-lines",
                         "indicate-buffer-boundaries", "bidi-paragraph-start-re", "bidi-paragraph-separate-re",
-                        "cursor-face-highlight-nonselected-window", "buffer-local-minor-modes"}) {
+                        "cursor-face-highlight-nonselected-window"}) {
     defvar_lisp(v, Qnil);
     make_localized(intern(v), true);
+  }
+  // More DEFVAR_PER_BUFFER variables (buffer.c, xdisp.c, syntax.c ...):
+  // automatically buffer-local when set.
+  for (auto [v, d] : std::initializer_list<std::pair<const char*, Value>>{
+           {"line-prefix", Qnil}, {"wrap-prefix", Qnil}, {"display-line-numbers", Qnil},
+           {"display-line-numbers-width", Qnil}, {"display-line-numbers-offset", make_fixnum(0)},
+           {"display-line-numbers-widen", Qnil}, {"display-fill-column-indicator", Qnil},
+           {"display-fill-column-indicator-column", Qt}, {"display-fill-column-indicator-character", Qnil},
+           {"comment-end-can-be-escaped", Qnil}, {"deactivate-mark", Qnil},
+           {"expose-hidden-buffer", Qnil}, {"fontification-functions", Qnil},
+           {"make-window-start-visible", Qnil}, {"touch-screen-keyboard-function", Qnil},
+           {"touch-screen-word-select-bounds", Qnil}, {"touch-screen-word-select-initial-word", Qnil},
+           {"text-property-default-nonsticky", list({cons(Q<"composition">, Qt), cons(Q<"syntax-table">, Qt), cons(Q<"display">, Qt)})}}) {
+    Value sym = intern(v);
+    if (xsymbol(sym)->redirect == Redirect::Localized) continue;
+    Value cur = find_symbol_value(sym);
+    defvar_lisp(v, cur == Qunbound ? d : cur);
+    make_localized(sym, true);
   }
   // Remaining always-local per-buffer slots (buffer.c DEFVAR_PER_BUFFER).
   for (auto [n, d] : std::initializer_list<std::pair<const char*, Value>>{

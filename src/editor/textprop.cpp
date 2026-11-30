@@ -466,9 +466,10 @@ static Value get_char_property(Value pos, Value prop, Value object, Value* overl
 EL_INIT(init_textprop) {
   defvar_lisp("char-property-alias-alist", Qnil);
   defvar_lisp("default-text-properties", Qnil);
+  // textprop.c: syntax-table and display are nonsticky; composite.c adds
+  // composition.  The variable is buffer-local when set.
   defvar_lisp("text-property-default-nonsticky",
-              list({cons(Q<"syntax-table">, Qt), cons(Q<"display">, Qt), cons(Q<"composition">, Qt),
-                    cons(Q<"cursor">, Qt)}));
+              list({cons(Q<"composition">, Qt), cons(Q<"syntax-table">, Qt), cons(Q<"display">, Qt)}));
   defvar_lisp("inhibit-point-motion-hooks", Qt);
 
   DEFUN("text-properties-at", (Value pos, Opt<Value> object) -> Value {

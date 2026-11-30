@@ -134,12 +134,34 @@ EL_INIT_PRIO(init_frame_more, 126) {
     if (!nilp(notsogood)) return notsogood;
     return funcall_lisp(Q<"get-scratch-buffer-create">, {});
   });
+  // window.c window_discard_buffer_from_window.
   DEFUN("window-discard-buffer-from-window", (Value buffer, Value window, Opt<Value> all) -> Value {
+    if (nilp(funcall_lisp(Q<"buffer-live-p">, {buffer}))) error("Not a live buffer");
+    if (nilp(funcall_lisp(Q<"window-live-p">, {window}))) error("Not a live window");
     Value prev = funcall_lisp(Q<"window-prev-buffers">, {window});
     Value out = Qnil;
     for (Value l = prev; consp(l); l = XCDR(l))
       if (!(car(XCAR(l)) == buffer)) out = cons(XCAR(l), out);
     funcall_lisp(Q<"set-window-prev-buffers">, {window, nreverse_list(out)});
+    out = Qnil;
+    for (Value l = funcall_lisp(Q<"window-next-buffers">, {window}); consp(l); l = XCDR(l))
+      if (!(XCAR(l) == buffer)) out = cons(XCAR(l), out);
+    funcall_lisp(Q<"set-window-next-buffers">, {window, nreverse_list(out)});
+    if (all && !nilp(*all)) {
+      auto mentions = [&](Value qr) {
+        if (funcall_lisp(Q<"nth">, {make_fixnum(3), qr}) == buffer) return true;
+        Value q = consp(qr) && consp(XCDR(qr)) ? XCAR(XCDR(qr)) : Qnil;
+        return consp(q) && XCAR(q) == buffer;
+      };
+      Value qrp = funcall_lisp(Q<"window-parameter">, {window, Q<"quit-restore-prev">});
+      if (mentions(qrp)) funcall_lisp(Q<"set-window-parameter">, {window, Q<"quit-restore-prev">, Qnil});
+      Value qr = funcall_lisp(Q<"window-parameter">, {window, Q<"quit-restore">});
+      if (mentions(qr)) {
+        funcall_lisp(Q<"set-window-parameter">,
+                     {window, Q<"quit-restore">, funcall_lisp(Q<"window-parameter">, {window, Q<"quit-restore-prev">})});
+        funcall_lisp(Q<"set-window-parameter">, {window, Q<"quit-restore-prev">, Qnil});
+      }
+    }
     return Qnil;
   });
   DEFUN("window-cursor-type", (Opt<Value> w) -> Value { return Qt; });

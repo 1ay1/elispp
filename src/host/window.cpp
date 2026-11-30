@@ -75,11 +75,34 @@ static int64_t marker_pos(Value m, int64_t dflt) {
 
 static void set_window_buffer(WindowObj* w, Value buffer, bool keep_margins) {
   BufferObj* b = native_of<BufferObj>(buffer);
+  bool samebuf = w->contents == buffer;
   w->contents = buffer;
   w->start = new_marker(buffer, b->begv);
   w->pointm = new_marker(buffer, b->pt);
   w->old_pointm = new_marker(buffer, b->pt);
-  w->hscroll = w->min_hscroll = w->vscroll = 0;
+  // window.c: buffer display time stamps.
+  {
+    Value saved = funcall_lisp(Q<"current-buffer">, {});
+    GcRoot ks(saved);
+    funcall_lisp(Q<"set-buffer">, {buffer});
+    Value dc = find_symbol_value(Q<"buffer-display-count">);
+    if (fixnump(dc)) set_internal(Q<"buffer-display-count">, make_fixnum(xfixnum(dc) + 1));
+    set_internal(Q<"buffer-display-time">, funcall_lisp(Q<"current-time">, {}));
+    funcall_lisp(Q<"set-buffer">, {saved});
+  }
+  // window_discard_buffer_from_window: BUFFER leaves the previous and
+  // next buffers.
+  {
+    Value out = Qnil;
+    for (Value l = w->prev_buffers; consp(l); l = XCDR(l))
+      if (!(consp(XCAR(l)) && XCAR(XCAR(l)) == buffer)) out = cons(XCAR(l), out);
+    w->prev_buffers = nreverse_list(out);
+    out = Qnil;
+    for (Value l = w->next_buffers; consp(l); l = XCDR(l))
+      if (!(XCAR(l) == buffer)) out = cons(XCAR(l), out);
+    w->next_buffers = nreverse_list(out);
+  }
+  if (!(keep_margins && samebuf)) w->hscroll = w->min_hscroll = w->vscroll = 0;
   if (!keep_margins) { w->left_margin = w->right_margin = Qnil; }
 }
 
@@ -563,7 +586,15 @@ EL_INIT_PRIO(init_windows, 125) {
     WindowObj* x = live_window(w);
     Value buf = funcall_lisp(Q<"get-buffer">, {buffer});
     if (nilp(buf) || !native_of<BufferObj>(buf)->live) error("Attempt to display deleted buffer");
-    if (!nilp(x->dedicated) && !(x->contents == buf)) error("Window is dedicated to `%s'", std::string(xstring(native_of<BufferObj>(x->contents)->name)->sv()).c_str());
+    if (!(x->contents == buf)) {
+      // window.c: strongly dedicated windows refuse, weak dedication is
+      // reset, and the old buffer is recorded in the previous buffers.
+      if (x->dedicated == Qt)
+        error("Window is dedicated to `%s'", std::string(xstring(native_of<BufferObj>(x->contents)->name)->sv()).c_str());
+      x->dedicated = Qnil;
+      if (pvecp(x->contents, PVec::Buffer) && !nilp(xsymbol(Q<"record-window-buffer">)->function))
+        funcall_lisp(Q<"record-window-buffer">, {x->self});
+    }
     set_window_buffer(x, buf, bool(keep));
     // window.c set_window_buffer sets the buffer current only temporarily
     // (record_unwind_current_buffer), so the caller's buffer stays current.
@@ -912,6 +943,9 @@ EL_INIT_PRIO(init_windows, 125) {
   });
   DEFUN("pos-visible-in-window-p", (Opt<Value> pos, Opt<Value> w, Opt<Value> partial) -> Value {
     WindowObj* x = live_window(w.value_or(Qnil));
+    // Batch Emacs has no glyph matrices, so nothing is ever visible
+    // (window.c consults the display); hosts with a display compute it.
+    if (!nilp(find_symbol_value(Q<"noninteractive">))) return Qnil;
     BufferObj* b = native_of<BufferObj>(x->contents);
     int64_t p = pos && fixnump(*pos) ? xfixnum(*pos) : (x->self == selected_win ? b->pt : marker_pos(x->pointm, 1));
     int64_t s = marker_pos(x->start, 1);

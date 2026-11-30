@@ -354,7 +354,15 @@ EL_INIT(init_insdel) {
     return flag;
   });
   DEFUN("restore-buffer-modified-p", (Value flag) -> Value {
+    // buffer.c: like set-buffer-modified-p without the mode-line update;
+    // it also locks or unlocks the visited file.
     BufferObj* b = current_buffer();
+    if (!hooks_inhibited()) {
+      BufferObj* base = b->base ? b->base : b;
+      bool already = base->save_modiff < base->modiff;
+      if (!already && !nilp(flag)) lock_buffer_file_if_unmodified(b);
+      else if (already && nilp(flag)) unlock_buffer_file(base, buffer_value_of(base));
+    }
     if (nilp(flag)) b->save_modiff = b->modiff;
     else {
       if (b->save_modiff >= b->modiff) ++b->modiff;
