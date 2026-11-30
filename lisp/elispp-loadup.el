@@ -43,6 +43,10 @@
 ;; Load messages from nested loads (loaddefs loads theme-loaddefs.el) went to
 ;; the dump log in Emacs, never to a running session.
 (let ((macroexp--pending-eager-loads '(skip))
+      ;; Emacs's dumped image holds preloaded doc strings as strings (also in
+      ;; nested closures, which bytecomp copies into .elc files when inlining),
+      ;; not as lazy (FILE . POS) references.
+      (load-force-doc-strings t)
       (inhibit-message (not elispp-loadup-verbose))
       (message-log-max (and elispp-loadup-verbose message-log-max)))
   (dolist (f elispp-loadup-files)

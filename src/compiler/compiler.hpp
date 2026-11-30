@@ -120,6 +120,8 @@ Code* ensure_compiled(Value closure);
 // Materializes Emacs's `(aref closure 2)` lexical environment.
 Value closure_env(Value closure);
 Value make_interpreted_closure(Value args, Value body, Value env, Value doc, Value iform);
+// EQ-style view of V: its bare symbol when symbols-with-pos-enabled (symwithpos.cpp).
+Value maybe_bare_symbol(Value v);
 
 // Compile & run a top-level form. `lexical`: nil (dynamic), t, or an alist.
 Value compile_and_eval(Value form, Value lexical);

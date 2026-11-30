@@ -34,6 +34,12 @@ Value bare_symbol_or_signal(Value v) {
   wrong_type(Qsymbolp, v);
 }
 Value symbol_with_pos_sym(Value v) { return sympos(v)->sym; }
+// EQ-style view of V: its bare symbol when symbols-with-pos-enabled.
+Value maybe_bare_symbol(Value v) {
+  if (symbols_with_pos_enabled_flag)
+    if (SymPosObj* o = sympos(v)) return o->sym;
+  return v;
+}
 Value symbol_with_pos_pos(Value v) { return sympos(v)->pos; }
 Value make_symbol_with_pos(Value sym, Value pos) {
   auto* o = new SymPosObj;

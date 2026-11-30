@@ -188,6 +188,16 @@ Value Reader::read0() {
       if (peek() == '@') { ++pos_; return list2(Qcomma_at, read0()); }
       return list2(Qcomma, read0());
     case '#': return read_hash();
+    case '.': {
+      // lread.c: a `.' followed by EOF/whitespace or one of "';([#?`, is
+      // the dot syntax, invalid outside a list.
+      if (pos_ >= s_.size()) invalid(".");
+      unsigned char n = (unsigned char)s_[pos_];
+      if (n <= 32 || n == '"' || n == '\'' || n == ';' || n == '(' || n == '[' || n == '#' || n == '?' ||
+          n == '`' || n == ',' || nbsp_at(s_, pos_))
+        invalid(".");
+      return read_atom(c);
+    }
     default: return read_atom(c);
   }
 }
@@ -202,14 +212,20 @@ Value Reader::read_list(char close) {
     if (c == close) { ++pos_; return head; }
     if (c == ')' || c == ']') invalid(c == ')' ? ")" : "]");
     auto dot_token = [&] {
-      return c == '.' && (pos_ + 1 >= s_.size() || delimiter((unsigned char)s_[pos_ + 1]) || nbsp_at(s_, pos_ + 1));
+      // lread.c: `.' is the dot syntax when followed by EOF, whitespace,
+      // NBSP or one of "';([#?`, (not `)' or `]': `(a .)' has a symbol `.').
+      if (c != '.') return false;
+      if (pos_ + 1 >= s_.size()) return true;
+      unsigned char n = (unsigned char)s_[pos_ + 1];
+      return n <= 32 || n == '"' || n == '\'' || n == ';' || n == '(' || n == '[' || n == '#' || n == '?' ||
+             n == '`' || n == ',' || nbsp_at(s_, pos_ + 1);
     };
     if (dot_token() && !nilp(head)) {
       ++pos_;
       Value last = read0();
       xcons(tail)->cdr = last;
       skip_ws();
-      if (get() != close) invalid(". in wrong context");
+      if (get() != close) invalid("expected )");
       // lread.c: with load-force-doc-strings, (#$ . POS) is the doc string
       // at byte POS of the file being read (^A-quoted, ended by ^_).
       if (close == ')' && XCDR(head) == last && fixnump(last)) {

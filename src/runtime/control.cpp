@@ -550,7 +550,11 @@ EL_INIT_PRIO(init_control, 20) {
     if (!consp(fundef) || !(XCAR(fundef) == Qautoload)) return fundef;
     if (name && !nilp(*name)) check_symbol(*name);
     Value kind = car(cdr(cdr(cdr(cdr(fundef)))));
-    if (macro_only && *macro_only == Qmacro && !(kind == Qt || kind == Qmacro)) return fundef;
+    // eval.c uses EQ, which sees through symbols with position when
+    // symbols-with-pos-enabled (the byte compiler evals `(autoload ... 'macro)').
+    kind = maybe_bare_symbol(kind);
+    Value mo = macro_only ? maybe_bare_symbol(*macro_only) : Qnil;
+    if (macro_only && mo == Qmacro && !(kind == Qt || kind == Qmacro)) return fundef;
     static const bool trace = std::getenv("ELISPP_TRACE_LOAD") != nullptr;
     if (trace && name) fprintf(stderr, "[autoload] %.*s\n", int(symbol_name(*name).size()), symbol_name(*name).data());
     // eval.c: a non-`macro' MACRO-ONLY on a function autoload is a

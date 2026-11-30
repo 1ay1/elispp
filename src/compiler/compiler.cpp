@@ -43,6 +43,7 @@ struct Bind {
   VarRoot* root;   // nullptr => locally special marker
   bool cap;
   int32_t idx;
+  bool from_env = false;   // special entry of the root's base_env
 };
 
 struct Ctx {
@@ -53,6 +54,9 @@ struct Ctx {
   std::vector<Bind> caps;
   std::vector<std::pair<uint8_t, int32_t>> cap_src;
   bool ahead = false;   // compiling code that is not executing yet (a function body)
+  // Root only: the interpreter environment this code runs in (eval's LEXICAL
+  // list, a closure's env); nil means (t).
+  Value base_env = Qnil;
   int32_t next_slot = 0;
   int32_t max_slot = 0;
   int32_t alloc(int32_t n) {
@@ -450,6 +454,28 @@ struct Compiler {
     return false;
   }
 
+  // eval.c Vinternal_interpreter_environment at C, for code with no visible
+  // lexical variable: the base env, then file-level and local (defvar X)
+  // declarations, innermost first.
+  static Value special_env(Ctx* c, bool toplevel = true) {
+    Ctx* root = c;
+    while (root->parent) root = root->parent;
+    Value env = consp(root->base_env) ? root->base_env : list1(Qt);
+    GcRoot keep(env);
+    std::vector<Value> syms;
+    if (toplevel)
+      for (Value l = Vtoplevel_specials; consp(l); l = XCDR(l)) syms.push_back(XCAR(l));
+    std::reverse(syms.begin(), syms.end());
+    std::vector<Ctx*> chain;
+    for (Ctx* x = c; x; x = x->parent) chain.push_back(x);
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+      for (const Bind& b : (*it)->binds)
+        if (!b.root && !b.from_env) syms.push_back(b.sym);
+    for (Value s : syms)
+      if (nilp(memq_value(s, env))) env = cons(s, env);
+    return env;
+  }
+
   Node* c_lambda(Ctx* c, Value lam) {
     // lam = (lambda ARGS . BODY)
     Value rest = cdr(lam);
@@ -500,11 +526,9 @@ struct Compiler {
       // Like Emacs's interpreter env: (SPECIAL... t). Locally special vars
       // ((defvar x) earlier in the file/scope) stay dynamic in the body.
       Value env = list1(Qt);
+      GcRoot keepenv(env);
       if (c->lexical) {
-        for (Value l = Vtoplevel_specials; consp(l); l = XCDR(l)) env = cons(XCAR(l), env);
-        for (Ctx* x = c; x; x = x->parent)
-          for (const Bind& b : x->binds)
-            if (!b.root) env = cons(b.sym, env);
+        env = special_env(c);
         // cconv-make-interpreted-closure: declarations recorded by the
         // enclosing macroexpansion (macroexp--dynvars) are dynamic too.
         static Value dynvars = intern("macroexp--dynvars");
@@ -775,7 +799,7 @@ struct Compiler {
         int guard = 0;
         while (symbolp(fn) && !nilp(fn) && ++guard < 100) fn = xsymbol(fn)->function;
         if (consp(fn) && XCAR(fn) == Qautoload) {
-          Value kind = car(cdr(cdr(cdr(cdr(fn)))));
+          Value kind = maybe_bare_symbol(car(cdr(cdr(cdr(cdr(fn))))));
           if (kind == Qmacro || kind == Qt) {
             if (c->ahead) return deferred(c, form);   // Emacs autoloads when it executes
             funcall_lisp(intern("autoload-do-load"), {fn, head, Qmacro});
@@ -807,7 +831,11 @@ struct Compiler {
     node->form = K(c, form);
     node->lexical = c->lexical;
     node->code = Qnil;
+    node->env = Qnil;
     if (!c->lexical) return node;
+    // The interpreter env (eval's LEXICAL list, local defvars) must survive
+    // until the form is compiled: closures made there print it.
+    node->env = K(c, special_env(c, false));
     std::vector<Value> seen;
     std::vector<Bind> vis;
     for (Ctx* x = c; x; x = x->parent) {
@@ -1056,9 +1084,10 @@ static void add_env_binds(Compiler& C, Ctx& ctx, Code* code, Value env) {
       code->own_caps.push_back(e);
       ctx.binds.push_back({XCAR(e), r, true, j});
     } else if (symbolp(e) && !(e == Qt)) {
-      ctx.binds.push_back({e, nullptr, false, 0});
+      ctx.binds.push_back({e, nullptr, false, 0, true});
     }
   }
+  ctx.base_env = env;
 }
 
 static void finalize_all(Compiler& C) {
@@ -1263,6 +1292,11 @@ Value compile_deferred(NDeferred* n) {
     Compiler C;
     C.expand_now = 1;
     Ctx ctx{nullptr, code, n->lexical, {}, {}, {}};
+    if (consp(n->env)) {
+      for (Value l = n->env; consp(l); l = XCDR(l))
+        if (symbolp(XCAR(l)) && XCAR(l) != Qt) ctx.binds.push_back({XCAR(l), nullptr, false, 0, true});
+      ctx.base_env = n->env;
+    }
     // snap is innermost first; push outermost first so binds keep scope order.
     for (int32_t i = n->nsnap - 1; i >= 0; --i) {
       VarRoot* r = C.new_root(n->snap[i].sym);

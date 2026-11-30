@@ -738,7 +738,7 @@ Value macroexpand(Value form, Value env) {
         sym = def;
       }
       if (consp(def) && XCAR(def) == Qautoload) {
-        Value kind = car(cdr(cdr(cdr(cdr(def)))));
+        Value kind = maybe_bare_symbol(car(cdr(cdr(cdr(cdr(def))))));
         if (!(kind == Qmacro || kind == Qt)) return form;
         funcall_lisp(intern("autoload-do-load"), {def, head, Qmacro});
         continue;

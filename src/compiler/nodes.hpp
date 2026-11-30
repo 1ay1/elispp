@@ -575,6 +575,7 @@ struct NDeferred : Node {
   SnapEntry* snap;
   bool lexical;
   Value code;
+  Value env;   // interpreter env of specials (... t), or nil
   NODE_EV(NDeferred)
     if (nilp(n->code)) n->code = compile_deferred(n);
     Value* caps = static_cast<Value*>(__builtin_alloca(sizeof(Value) * size_t(n->nsnap + 1)));

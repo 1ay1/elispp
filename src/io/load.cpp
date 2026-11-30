@@ -518,7 +518,53 @@ EL_INIT(init_load) {
   defvar_lisp("load-no-native", Qt);
   defvar_lisp("after-load-alist", Qnil);
   defvar_lisp("load-source-file-function", Qnil);
-  defvar_lisp("byte-boolean-vars", Qnil);
+  // lread.c: every DEFVAR_BOOL is pushed onto byte-boolean-vars. The
+  // optimizer consults it (a varref of a boolean var can't be replaced by
+  // the value just stored), so this is GNU Emacs's list in its order.
+  {
+    static const char* const names[] = {
+      "font-use-system-font", "use-default-font-for-symbols", "x-gtk-file-dialog-help-text",
+      "x-gtk-show-hidden-files", "x-gtk-use-old-file-dialog", "x-fast-protocol-requests",
+      "x-dnd-use-unsupported-drop", "x-dnd-disable-motif-protocol", "x-dnd-preserve-selection-data",
+      "x-dnd-disable-motif-drag", "x-dnd-fix-motif-leave", "x-input-grab-touch-events",
+      "x-gtk-use-native-input", "x-gtk-use-window-move", "x-frame-normalize-before-maximize",
+      "x-mouse-click-focus-ignore-position", "x-underline-at-descent-line",
+      "x-use-underline-position-properties", "cross-disabled-images", "query-all-font-backends",
+      "xft-ignore-color-fonts", "inhibit-compacting-font-caches", "composition-break-at-point",
+      "redisplay-adhoc-scroll-in-resize-mini-windows", "redisplay-skip-fontification-on-input",
+      "redisplay-skip-initial-frame", "tab-bar--dragging-in-progress", "mouse-fine-grained-tracking",
+      "display-raw-bytes-as-hex", "redisplay--inhibit-bidi", "display-hourglass", "bidi-inhibit-bpa",
+      "inhibit-bidi-mirroring", "inhibit-free-realized-faces", "inhibit-eval-during-redisplay",
+      "display-fill-column-indicator", "display-line-numbers-widen", "inhibit-menubar-update",
+      "message-truncate-lines", "unibyte-display-via-language-environment", "tab-bar-truncate",
+      "make-window-start-visible", "auto-raise-tool-bar-buttons", "auto-raise-tab-bar-buttons",
+      "multiple-frames", "highlight-nonselected-windows", "word-wrap-by-category",
+      "nobreak-char-ascii-display", "x-stretch-cursor", "inhibit-message",
+      "scroll-minibuffer-conservatively", "window-auto-redraw-on-parameter-change",
+      "fast-but-imprecise-scrolling", "window-resize-pixelwise", "auto-window-vscroll",
+      "mode-line-in-non-selected-windows", "undo-inhibit-record-point", "tty-cursor-movement-use-TAB-BS",
+      "tty-menu-calls-mouse-position-function", "visible-cursor", "system-uses-terminfo",
+      "comment-end-can-be-escaped", "open-paren-in-column-0-is-defun-start", "multibyte-syntax-as-symbol",
+      "words-include-escapes", "parse-sexp-lookup-properties", "parse-sexp-ignore-comments",
+      "use-system-tooltips", "tooltip-reuse-hidden-frame", "frame-resize-pixelwise",
+      "scroll-bar-adjust-thumb-portion", "current-time-list", "fast-read-process-output",
+      "process-prioritize-lower-fds", "delete-exited-processes", "read-minibuffer-restore-windows",
+      "inhibit-interaction", "minibuffer-allow-text-properties", "minibuffer-auto-raise",
+      "enable-recursive-minibuffers", "completion-ignore-case", "history-delete-duplicates",
+      "read-buffer-completion-ignore-case", "inhibit-modification-hooks", "indent-tabs-mode",
+      "create-lockfiles", "inhibit-x-resources", "noninteractive", "internal--text-quoting-flag",
+      "documentation-dynamic-reload", "mouse-prefer-closest-glyph", "cursor-in-echo-area",
+      "no-redraw-on-reenter", "visible-bell", "inverse-video", "case-symbols-as-words",
+      "inhibit-mouse-event-check", "delete-auto-save-files", "kill-buffer-delete-auto-save-files",
+      "backtrace-on-error-noninteractive", "debugger-stack-frame-as-list", "debugger-may-continue",
+      "backtrace-on-redisplay-error", "debug-on-next-call", "debug-on-quit", "print-symbols-bare",
+      "print-quoted", "print-escape-multibyte", "print-escape-nonascii", "print-escape-control-characters",
+      "print-escape-newlines", "print-integers-as-characters", "load-no-native", "load-prefer-newer",
+      "force-load-messages", "load-dangerous-libraries"};
+    Value l = Qnil;
+    for (int i = int(std::size(names)); --i >= 0;) l = cons(intern(names[i]), l);
+    defvar_lisp("byte-boolean-vars", l);
+  }
   defvar_lisp("values", Qnil);
   // lread.c: `values' is not declared special, so it can be a lexical
   // variable name (cl-pairlis, rx--expand-template).
