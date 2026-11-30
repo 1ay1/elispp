@@ -445,10 +445,20 @@ EL_INIT(init_fns_extra) {
     return make_fixnum(bytes);
   });
   DEFUN("byte-to-position", (Int64 byte) -> Value {
+    // editfns.c: nil outside [BEG_BYTE, Z_BYTE]; a byte inside a
+    // multibyte char maps to that char's position.
     BufferObj* b = current_buffer();
+    int64_t target = byte.get();
+    if (target < 1) return Qnil;
     int64_t bytes = 1, p = 1;
-    while (p < b->z() && bytes < byte.get()) { bytes += char_bytes(int64_t(b->text[size_t(p - 1)])); ++p; }
-    return bytes >= byte.get() ? make_fixnum(p) : Qnil;
+    while (p < b->z()) {
+      int64_t nb = bytes + char_bytes(int64_t(b->text[size_t(p - 1)]));
+      if (nb > target) break;
+      bytes = nb;
+      ++p;
+    }
+    if (p == b->z() && bytes < target) return Qnil;
+    return make_fixnum(p);
   });
   DEFUN("get-pos-property-placeholder", () -> Value { return Qnil; });
   DEFUN("ngettext", (Str a, Str b, Int64 n) -> Value { return n.get() == 1 ? a : b; });
