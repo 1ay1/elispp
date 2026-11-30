@@ -615,8 +615,10 @@ static Value call_process(Value program, Value infile, Value dest, Value display
   // DESTINATION: t | nil | 0 | BUFFER | (:file FILE) | (REAL STDERR)
   Value real = dest, err_dest = Qt;   // Qt: stderr goes with stdout
   if (consp(dest) && !(XCAR(dest) == Q<":file">)) {
-    real = car(dest);
-    err_dest = car(cdr(dest));
+    real = XCAR(dest);
+    // callproc.c: only a list (REAL STDERR) names a stderr destination;
+    // (REAL . X) leaves stderr with stdout.
+    if (consp(XCDR(dest))) err_dest = XCAR(XCDR(dest));
   }
   bool discard = nilp(real) || (fixnump(real) && xfixnum(real) == 0);
   bool async = fixnump(real) && xfixnum(real) == 0;
