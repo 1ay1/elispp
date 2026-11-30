@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include "core/chars.hpp"
 #include "prims/mbcodec.hpp"
+#include "prims/detect.hpp"
 #include "editor/buffer.hpp"
 #include "editor/textprop.hpp"
 #include "prims/charset.hpp"
@@ -86,6 +87,7 @@ static Coding* find_coding(Value sym) {
   auto it = coding_index.find(sym.bits);
   return it == coding_index.end() ? nullptr : &codings[it->second];
 }
+static Value detect_with(std::string_view bytes, size_t nchars, bool highest);
 
 static Coding& check_coding(Value sym) {
   Coding* c = find_coding(sym);
@@ -440,6 +442,23 @@ static MbCoding& mb_coding(Coding& c) {
 }
 
 static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
+  // coding.c decode_coding_object with an undecided coding: detect the
+  // coding system (with this coding's EOL if it has one) and decode with it.
+  if (cs.type == CodingType::Undecided) {
+    bool nonascii = std::any_of(raw.begin(), raw.end(), [](char ch) { return uint8_t(ch) >= 0x80 || ch == 0x1B || ch == 0; });
+    if (nonascii) {
+      Value d = detect_with(raw, raw.size(), true);
+      Coding* dc = symbolp(d) ? find_coding(d) : nullptr;
+      if (dc && dc->type != CodingType::Undecided) {
+        // The detected coding keeps this coding's explicit EOL type.
+        if (cs.eol != EOL_DETECT && vectorp(find_coding(dc->base)->subsidiaries)) {
+          Coding* bc = find_coding(dc->base);
+          dc = find_coding(xvector(bc->subsidiaries)->items()[cs.eol]);
+        }
+        if (dc) return decode_bytes_raw(raw, *dc, used);
+      }
+    }
+  }
   Coding* c = &cs;
   CodingType t = c->type;
   if (t == CodingType::Undecided) t = valid_utf8(raw) ? CodingType::Utf8 : CodingType::RawText;
@@ -996,6 +1015,57 @@ static std::string unibyte_bytes(Value s, const char* what) {
   return out;
 }
 
+// coding.c Fdetect_coding_string with coding-system undecided: build the
+// detector's view of the coding categories and run it.
+static Value detect_eol_variant(Value base, int eol) {
+  Coding* c = find_coding(base);
+  if (!c || !vectorp(c->subsidiaries)) return base;
+  int idx = eol == 1 ? 0 : eol == 4 ? 1 : eol == 2 ? 2 : -1;
+  return idx < 0 ? base : xvector(c->subsidiaries)->items()[idx];
+}
+static Value detect_with(std::string_view bytes, size_t nchars, bool highest) {
+  static DetectEnv env;
+  auto truthy = [](Value v) { return !nilp(v) && !(v == Qunbound); };
+  for (int i = 0; i < kNumCategories; ++i) {
+    DetectCategory& dc = env.cats[i];
+    dc = DetectCategory{};
+    Value name = category_coding[i];
+    Coding* c = nilp(name) ? nullptr : find_coding(name);
+    if (!c) continue;
+    dc.defined = true;
+    dc.name = c->base;
+    dc.ascii_compatible = ascii_compatible(*c);
+    dc.iso_flags = c->iso_flags;
+    if (c->type == CodingType::Iso2022 || c->type == CodingType::Charset || c->type == CodingType::Sjis ||
+        c->type == CodingType::Big5 || c->type == CodingType::EmacsMule) {
+      MbCoding& m = mb_coding(*c);
+      dc.charsets = m.charsets;
+      dc.any_iso_charset = m.any_iso_charset;
+      for (int b = 0; b < 256; ++b) dc.valids[b] = m.valids[b];
+    }
+    if (i == 17) {
+      // ccl: the :valids attribute (coding.c CODING_CCL_VALIDS).
+      Value v = coding_prop(*c, Q<":valids">);
+      for (Value l = v; consp(l); l = XCDR(l)) {
+        Value e = XCAR(l);
+        if (fixnump(e) && xfixnum(e) >= 0 && xfixnum(e) < 256) dc.ccl_valids[xfixnum(e)] = 1;
+        else if (consp(e) && fixnump(XCAR(e)) && fixnump(XCDR(e)))
+          for (int64_t b = xfixnum(XCAR(e)); b <= xfixnum(XCDR(e)) && b < 256; ++b)
+            if (b >= 0) dc.ccl_valids[b] = 1;
+      }
+      for (int b = 0x80; b < 256; ++b)
+        if (dc.ccl_valids[b]) dc.ccl_valids[b] = 2;
+    }
+  }
+  std::copy(coding_priorities, coding_priorities + kNumCategories, env.priorities);
+  Coding* und = find_coding(Q<"undecided">);
+  env.inhibit_null_byte_detection = truthy(find_symbol_value(Q<"inhibit-null-byte-detection">));
+  env.inhibit_iso_escape_detection = truthy(find_symbol_value(Q<"inhibit-iso-escape-detection">));
+  env.prefer_utf_8 = false;
+  (void)und;
+  return detect_coding_system(env, bytes, nchars, highest, 20, Q<"undecided">, Qnil, detect_eol_variant);
+}
+
 void mark_coding_roots(Tracer& t) {
   mark_charset_roots(t);
   for (auto& c : codings) {
@@ -1201,12 +1271,14 @@ EL_INIT_PRIO(init_coding, 40) {
     return Qnil;
   });
   DEFUN("detect-coding-string", (Str s, Opt<Value> highest) -> Value {
-    Value r = valid_utf8(bytes_of(s)) ? (string_to_chars(s).empty() || std::all_of(s->data, s->data + s->nbytes(), [](uint8_t b) { return b < 0x80; }) ? Q<"undecided"> : Q<"utf-8">) : Q<"raw-text">;
-    return highest ? r : list1(r);
+    String* st = xstring(s.value());
+    return detect_with(std::string_view(reinterpret_cast<const char*>(st->data), size_t(st->nbytes())),
+                       size_t(st->multibyte() ? st->size : st->nbytes()), highest && !nilp(*highest));
   });
   DEFUN("detect-coding-region", (Value a, Value b, Opt<Value> highest) -> Value {
     Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
-    return funcall_lisp(Q<"detect-coding-string">, {s, highest.value_or(Qnil)});
+    std::string raw = bytes_of(s);
+    return detect_with(raw, raw.size(), highest && !nilp(*highest));
   });
   // coding.c: t if the text is all ASCII (or unibyte), else the base coding
   // systems (not in EXCLUDE) that can encode every non-ASCII char, in
