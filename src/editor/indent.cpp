@@ -270,6 +270,10 @@ EL_INIT(init_indent) {
   });
   DEFUN("display--line-is-continued-p", () -> Value { return Qnil; });
   DEFUN("vertical-motion", (Value lines, Opt<Value> window, Opt<Value> cur_col) -> int64_t {
+    // Batch Emacs has no glyph matrices: indent.c vmotion/compute_motion
+    // (editor/vmotion.cpp). A display host overrides vertical-motion.
+    extern int64_t batch_vertical_motion(Value, Value);
+    if (!nilp(find_symbol_value(Q<"noninteractive">))) return batch_vertical_motion(lines, window.value_or(Qnil));
     // Without a display, a screen line is a buffer line.  LINES may be
     // (COLS . LINES): then stop at column COLS of the target line.
     Value cols = Qnil;

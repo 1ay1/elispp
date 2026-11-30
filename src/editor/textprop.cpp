@@ -410,6 +410,14 @@ template <class Same>
 static Value scan_change(Value pos, Value object, Value limit, bool forward, Same same) {
   PropObj o = PropObj::of(object);
   int64_t p = o.pos(pos);
+  // textprop.c Fnext_property_change: LIMIT t returns the start of the
+  // next interval without comparing properties (ZV/length if none).
+  if (forward && limit == Qt) {
+    PropList& pl0 = o.props();
+    int64_t i = pl0.index_at(p - o.base);
+    int64_t e = i < 0 ? o.hi : std::min(pl0.runs[size_t(i)].end + o.base, o.hi);
+    return make_fixnum(e >= o.hi ? (o.is_string ? o.hi : o.hi) : e);
+  }
   int64_t lim = nilp(limit) ? 0 : (o.is_string ? as<Fixnum>(limit).get() : position_arg(limit));
   PropList& pl = o.props();
   auto at = [&](int64_t q) { return pl.plist_at(q - o.base); };
