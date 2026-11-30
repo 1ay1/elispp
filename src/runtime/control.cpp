@@ -536,7 +536,12 @@ EL_INIT_PRIO(init_control, 20) {
     }
     return flag;
   });
-  DEFUN("backtrace-eval", (Value exp, Value n, Opt<Value> base) -> Value { return eval_form(exp, Qnil); });
+  DEFUN("backtrace-eval", (Value exp, Value n, Opt<Value> base) -> Value {
+    extern bool eval_in_recorded_call(Value exp, Value base, Value* out);
+    Value r;
+    if (base && (nilp(n) || (fixnump(n) && xfixnum(n) == 0)) && eval_in_recorded_call(exp, *base, &r)) return r;
+    return eval_form(exp, Qnil);
+  });
   DEFUN("mapbacktrace", (Value fn, Opt<Value> base) -> Value {
     GcRoot keep(fn);
     for (int64_t i = backtrace_start(base.value_or(Qnil)); i >= 0; --i) {
@@ -548,6 +553,10 @@ EL_INIT_PRIO(init_control, 20) {
   DEFUN("internal--lisp-eval-depth", () -> int64_t { return lisp_eval_depth; });
   DEFUN("internal-interpreter-environment", () -> Value { return Qnil; });
   DEFUN("special-variable-p", (Sym s) -> bool { return s->special; });
+  // edebug.el evaluates expressions in the instrumented function through
+  // (backtrace-eval EXP 0 'edebug-after): calls to these keep their
+  // caller's lexical variables reachable (compiler.cpp NCallRec).
+  put(Q<"edebug-after">, Q<"elispp--record-lexenv">, Qt);
 }
 
 }  // namespace el

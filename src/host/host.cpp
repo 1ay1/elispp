@@ -242,6 +242,18 @@ static void barf_if_interaction_inhibited() {
 static bool timers_pending() {
   return consp(find_symbol_value(Q<"timer-list">)) || consp(find_symbol_value(Q<"timer-idle-list">));
 }
+// Timers that will eventually stop: one-shot ordinary timers (timer slot 4,
+// the repeat delay, is nil). With stdin at EOF only these are worth waiting
+// for: a repeating timer would keep a batch session that can never get
+// input again alive forever, and idle timers (eldoc, show-paren) are not
+// run by this wait at all.
+static bool finite_timers_pending() {
+  for (Value l = find_symbol_value(Q<"timer-list">); consp(l); l = XCDR(l)) {
+    Value t = XCAR(l);
+    if (!vectorp(t) || xvector(t)->size < 5 || nilp(xvector(t)->items()[4])) return true;
+  }
+  return false;
+}
 
 // ------------------------------------------------------------ keyboard state
 // this_command_keys, the keyboard macro being defined, the executing macro.
@@ -351,7 +363,7 @@ Value read_char(bool commandflag, double timeout) {
       handle_special_events();
       if (consp(find_symbol_value(Q<"unread-command-events">))) return read_char(commandflag, timeout);
       if ((ev = host().read_event(0))) break;
-      if (timeout < 0 && elispp::host_input_eof() && !special_events_possible() && !timers_pending() &&
+      if (timeout < 0 && elispp::host_input_eof() && !special_events_possible() && !finite_timers_pending() &&
           !any_process_io())
         xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));
       double rem = std::chrono::duration<double>(end - clock::now()).count();

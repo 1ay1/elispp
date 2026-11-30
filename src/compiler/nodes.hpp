@@ -443,6 +443,23 @@ struct NCallSym : Node {
 };
 
 // (funcall F ARGS...) with F evaluated.
+// A call whose callee wants its caller's lexical variables visible to
+// backtrace-eval (edebug-after & co.): the call site's snapshot and frame
+// are pushed on a side stack for the duration of the call, keyed by the
+// backtrace depth the callee's frame will occupy.
+struct LexRec { size_t depth; struct NCallSym* n; Frame* f; };
+extern std::vector<LexRec> lexrec_stack;
+struct NCallRec : Node {
+  Node* inner;
+  struct NCallSym* call;
+  NODE_EV(NCallRec)
+    lexrec_stack.push_back({backtrace_depth(), n->call, f});
+    struct Pop { ~Pop() { lexrec_stack.pop_back(); } } pop;
+    return EV(n->inner, f);
+  END_EV
+};
+
+// (funcall F ARGS...) with F evaluated.
 struct NFuncall : Node {
   Node* fn;
   int32_t n;

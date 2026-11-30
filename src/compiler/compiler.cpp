@@ -538,6 +538,10 @@ struct Compiler {
       Value fn = xsymbol(head)->function;
       bool known = !nilp(fn) && !(consp(fn) && XCAR(fn) == Qautoload);
       if (!known && c->lexical) make_snapshot(c, node);
+      if (c->lexical && !nilp(get(head, Q<"elispp--record-lexenv">))) [[unlikely]] {
+        if (known) make_snapshot(c, node);
+        return A(c).make<NCallRec>(NCallRec{{NCallRec::run}, node, node});
+      }
       return node;
     }
     if (consp(head) && XCAR(head) == Qlambda) {
@@ -1028,6 +1032,43 @@ Value make_interpreted_closure(Value args, Value body, Value env, Value doc, Val
 }
 
 // Late-bound call: function was not a plain subr/compiled closure.
+std::vector<LexRec> lexrec_stack;
+
+// eval.c backtrace-eval: evaluate EXP with the lexical variables visible
+// at the innermost recorded call of BASE (see NCallRec); writes to plain
+// local variables are copied back to the caller's frame. Returns false if
+// no call of BASE was recorded.
+bool eval_in_recorded_call(Value exp, Value base, Value* out) {
+  for (size_t k = lexrec_stack.size(); k-- > 0;) {
+    LexRec rec = lexrec_stack[k];
+    NCallSym* n = rec.n;
+    if (!(n->sym == base)) continue;
+    Frame* f = rec.f;
+    Value env = Qnil;
+    GcVec cells;
+    for (int32_t i = n->nsnap - 1; i >= 0; --i) {
+      SnapEntry& e = n->snap[i];
+      Value cell;
+      switch (e.kind) {
+        case AK_LocalBox: cell = f->slots[e.idx]; break;
+        case AK_CapBox: cell = f->caps[e.idx]; break;
+        case AK_CapRaw: cell = cons(e.sym, f->caps[e.idx]); break;
+        default: cell = cons(e.sym, f->slots[e.idx]); break;
+      }
+      cells.push_back(cell);
+      env = cons(cell, env);
+    }
+    if (nilp(env)) env = list1(Qt);
+    *out = eval_form(exp, env);
+    for (int32_t i = n->nsnap - 1, j = 0; i >= 0; --i, ++j) {
+      SnapEntry& e = n->snap[i];
+      if (e.kind == AK_LocalRaw) f->slots[e.idx] = XCDR(cells[size_t(j)]);
+    }
+    return true;
+  }
+  return false;
+}
+
 Value eval_lazy_call(NCallSym* n, Frame* f, Value fn) {
   Value sym = n->sym;
   for (int guard = 0;; ++guard) {

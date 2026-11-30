@@ -527,18 +527,31 @@ static void cmd_error(Value data) {
 // The command loop of a recursive edit: runs until a throw to `exit'.
 void command_loop_level_run() {
   for (;;) {
+    // keyboard.c command_loop_2: internal_condition_case (..., Qerror,
+    // cmd_error). Registering the handler matters: handler-bind handlers
+    // outside the command loop (ERT's) must not see errors it handles.
+    HandlerState hs;
+    handlers.push_back({Handler::CondCase, list2(Qerror, Qquit), Qnil});
     try {
       command_loop_1();
+      hs.restore();
       // command_loop_1 returns at the end of a keyboard macro or EOF.
       return;
     } catch (LispSignal& e) {
       Value conds = get(e.sym, Qerror_conditions);
-      if (nilp(memq_value(Qerror, conds)) && nilp(memq_value(Qquit, conds))) throw;
+      if (nilp(memq_value(Qerror, conds)) && nilp(memq_value(Qquit, conds))) {
+        handlers.resize(hs.hand);
+        throw;
+      }
       Value err = e.err();
       GcRoot ke(err);
+      hs.restore();
       // EOF on batch stdin can never recover: leave the loop.
       if (e.sym == Q<"end-of-file">) throw;
       cmd_error(err);
+    } catch (...) {
+      handlers.resize(hs.hand);
+      throw;
     }
   }
 }

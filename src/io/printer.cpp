@@ -447,7 +447,13 @@ struct Printer {
     VecLike* x = xvec(obj);
     switch (x->type) {
       case PVec::Subr: str("#<subr "); str(static_cast<Subr*>(x)->name); out.push_back('>'); return;
-      case PVec::Buffer: str(buffer_print_name(obj)); return;
+      case PVec::Buffer: {
+        // print.c: without escaping, a live buffer prints as its bare name.
+        BufferObj* bo = native_of<BufferObj>(obj);
+        if (!escapeflag && bo->live && stringp(bo->name)) { print_string_raw(bo->name); return; }
+        str(buffer_print_name(obj));
+        return;
+      }
       case PVec::Marker: str(marker_print_desc(obj)); return;
       case PVec::Overlay: str(overlay_print_desc(obj)); return;
       case PVec::Frame: str(frame_print_desc(obj)); return;
