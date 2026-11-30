@@ -3,6 +3,7 @@
 #include "prims/charset.hpp"
 #include <cstdio>
 #include <fstream>
+namespace el { bool read_file(const std::string& path, std::string* out); }   // io/load.cpp
 #include <sstream>
 #include "core/chars.hpp"
 #include "gc/heap.hpp"
@@ -147,9 +148,8 @@ static bool load_map_file(Charset& cs, Value name, CodeMap& map) {
     return p > s;
   };
   for (auto& d : dirs) {
-    std::ifstream in(d + "/" + base + ".map", std::ios::binary);
-    if (!in) continue;
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string text;
+    if (!read_file(d + "/" + base + ".map", &text)) continue;
     const char* p = text.data();
     const char* end = p + text.size();
     while (p < end) {

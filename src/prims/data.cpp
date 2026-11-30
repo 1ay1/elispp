@@ -26,6 +26,7 @@ bool bool_vector_p(Value v);
 int64_t bool_vector_size(Value v);
 bool bool_vector_ref(Value v, int64_t i);
 void bool_vector_set(Value v, int64_t i, bool b);
+const uint8_t* bool_vector_bytes(Value v);
 
 Value Fdefalias_value(Value sym, Value def, Value doc);
 
@@ -132,9 +133,15 @@ static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
             return true;
           }
           case PVec::BoolVector: {
-            if (bool_vector_size(a) != bool_vector_size(b)) return false;
-            for (int64_t i = 0; i < bool_vector_size(a); ++i)
-              if (bool_vector_ref(a, i) != bool_vector_ref(b, i)) return false;
+            int64_t n = bool_vector_size(a);
+            if (n != bool_vector_size(b)) return false;
+            const uint8_t *p = bool_vector_bytes(a), *q = bool_vector_bytes(b);
+            int64_t full = n / 8;
+            if (std::memcmp(p, q, size_t(full)) != 0) return false;
+            if (n % 8) {
+              uint8_t mask = uint8_t((1u << (n % 8)) - 1);
+              if ((p[full] & mask) != (q[full] & mask)) return false;
+            }
             return true;
           }
           case PVec::Marker: {
@@ -271,8 +278,16 @@ uint64_t sxhash_equal(Value v, int depth) {
         return h;
       }
       if (x->type == PVec::BoolVector) {
-        uint64_t h = uint64_t(bool_vector_size(v));
-        for (int64_t i = 0; i < bool_vector_size(v) && i < 64; ++i) h = h * 3 + bool_vector_ref(v, i);
+        // fns.c sxhash_bool_vector: the size and the first words of bits.
+        int64_t n = bool_vector_size(v);
+        uint64_t h = uint64_t(n);
+        const uint8_t* p = bool_vector_bytes(v);
+        int64_t nbytes = std::min<int64_t>((n + 7) / 8, 7 * 8);
+        for (int64_t i = 0; i < nbytes; ++i) {
+          uint8_t byte = p[i];
+          if (i == (n - 1) / 8 && n % 8) byte &= uint8_t((1u << (n % 8)) - 1);
+          h = (h << 4) + (h >> 60) + byte;
+        }
         return h;
       }
       if (x->type == PVec::Marker) return 77;

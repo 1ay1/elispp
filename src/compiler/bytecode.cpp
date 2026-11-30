@@ -97,7 +97,17 @@ static Subr* subr_insert = nullptr;
 // fast checks fail first, then the primitive runs under a frame (and signals,
 // or handles the rare non-error case such as aref on a string).
 [[gnu::cold, gnu::noinline]] static Value op_slow(Value sym, Value* args, int64_t n) {
-  Subr* s = xsubr(xsymbol(sym)->function);
+  // bytecode.c calls the C primitive (Faset, Fcar ...) directly, whatever
+  // the symbol's current definition is: advice or redefinition must not be
+  // dereferenced as a subr.
+  static std::unordered_map<uint64_t, Subr*> prims;
+  Subr*& s = prims[sym.bits];
+  if (!s) {
+    extern Value primitive_function(std::string_view name);
+    Value o = primitive_function(symbol_name(sym));
+    if (!subrp(o)) return funcall(sym, args, n);
+    s = xsubr(o);
+  }
   SubrFrame bt(sym, args, n);
   return s->fn(args, n);
 }

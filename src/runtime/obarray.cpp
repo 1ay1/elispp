@@ -228,6 +228,9 @@ static Obarray* obarray_arg(Value ob) {
 }
 
 Value obarray_count(Value ob) { return make_fixnum(int64_t(obarray_arg(ob)->count)); }
+void obarray_symbols(Value ob, GcVec& out) {
+  obarray_arg(ob)->each([&](Value v) { out.push_back(v); });
+}
 
 EL_INIT_PRIO(init_obarray_subrs, 10) {
   defvar_lisp("obarray", Vobarray);

@@ -310,6 +310,8 @@ Value make_bool_vector(int64_t n, bool init) {
   return make_vec_value(b);
 }
 bool bool_vector_p(Value v) { return pvecp(v, PVec::BoolVector); }
+// Raw bit storage (bit I is byte I/8, bit I%8); bits past nbits may be set.
+const uint8_t* bool_vector_bytes(Value v) { return static_cast<BoolVector*>(xvec(v))->bytes(); }
 int64_t bool_vector_size(Value v) { return static_cast<BoolVector*>(xvec(v))->nbits; }
 bool bool_vector_ref(Value v, int64_t i) { return (static_cast<BoolVector*>(xvec(v))->bytes()[i / 8] >> (i % 8)) & 1; }
 void bool_vector_set(Value v, int64_t i, bool b) {

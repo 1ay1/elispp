@@ -186,7 +186,20 @@ std::string bytes_to_multibyte(std::string_view in, bool* any_nonascii) {
   size_t n = in.size(), i = 0;
   while (i < n) {
     uint8_t c = p[i];
-    if (c < 0x80) { out.push_back(char(c)); ++i; continue; }
+    if (c < 0x80) {
+      // Copy the whole ASCII run at once (8 bytes per step).
+      size_t j = i + 1;
+      while (j + 8 <= n) {
+        uint64_t w;
+        std::memcpy(&w, p + j, 8);
+        if (w & 0x8080808080808080ull) break;
+        j += 8;
+      }
+      while (j < n && p[j] < 0x80) ++j;
+      out.append(reinterpret_cast<const char*>(p + i), j - i);
+      i = j;
+      continue;
+    }
     na = true;
     int len = head_len(c);
     bool ok = c >= 0xC0 && i + len <= n && c != 0xC0 && c != 0xC1 ? true : false;

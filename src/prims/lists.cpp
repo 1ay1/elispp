@@ -157,15 +157,6 @@ static Value mapcar(Value fn, Value seq, bool collect) {
 }
 
 // ------------------------------------------------------------ sorting
-static bool sort_less(Value pred, Value key, bool reverse, Value a, Value b) {
-  if (!nilp(key)) { a = funcall_lisp(key, {a}); b = funcall_lisp(key, {b}); }
-  if (reverse) std::swap(a, b);
-  if (nilp(pred)) {
-    extern bool value_less(Value, Value);
-    return value_less(a, b);
-  }
-  return !nilp(funcall_lisp(pred, {a, b}));
-}
 
 static int value_cmp(Value a, Value b, int depth);
 bool value_less(Value a, Value b) { return value_cmp(a, b, 200) < 0; }
@@ -260,31 +251,14 @@ tail:
   xsignal2(Q<"type-mismatch">, a, b);
 }
 
+void tim_sort(Value predicate, Value keyfunc, Value* seq, ptrdiff_t length, bool reverse);   // timsort.cpp
+
+// fns.c sort_list / sort_vector: copy into a (rooted) array, tim_sort it
+// exactly like sort.c, then write back or build the result.
 static Value sort_impl(Value seq, Value pred, Value key, bool reverse, bool in_place) {
   GcVec v;
   for_each_elt(seq, [&](Value x) { v.push_back(x); });
-  // Stable bottom-up merge sort. std::stable_sort's scratch buffer is not
-  // a GC root, and the predicate runs Lisp (which can collect): elements
-  // only in that buffer were swept, corrupting the heap.
-  {
-    GcVec tmp;
-    tmp.resize(v.size());
-    size_t n = v.size();
-    for (size_t width = 1; width < n; width *= 2) {
-      for (size_t lo = 0; lo < n; lo += 2 * width) {
-        size_t mid = std::min(lo + width, n), hi = std::min(lo + 2 * width, n);
-        size_t i = lo, j = mid, k = lo;
-        while (i < mid && j < hi) {
-          // Take from the right run only when strictly less: stability.
-          if (sort_less(pred, key, reverse, v[j], v[i])) tmp[k++] = v[j++];
-          else tmp[k++] = v[i++];
-        }
-        while (i < mid) tmp[k++] = v[i++];
-        while (j < hi) tmp[k++] = v[j++];
-      }
-      v.swap(tmp);
-    }
-  }
+  if (v.size() >= 2) tim_sort(pred, key, v.data(), ptrdiff_t(v.size()), reverse);
   if (listp(seq)) {
     if (in_place) {
       size_t i = 0;

@@ -410,21 +410,45 @@ EL_INIT_PRIO(init_unidata, 25) {
     int64_t from, to;
     if (consp(range)) { from = as<Character>(XCAR(range)).get(); to = as<Character>(XCDR(range)).get(); }
     else from = to = as<Character>(range).get();
-    // Rewrite each run of shared sets once (sets stay shared like Emacs's).
-    std::vector<std::pair<Value, Value>> memo;
+    // category.c: walk the runs, copy each set that lacks/has CATEGORY,
+    // and intern it in the table's `equal' hash table (extra slot 1) so
+    // equal sets are shared table-wide (hash_get_category_set).
+    if (ct->extras.size() < 2) ct->extras.resize(2, Qnil);
+    extern Value make_equal_hash_table();
+    extern Value hash_table_get(Value h, Value k, Value dflt);
+    extern void hash_table_put(Value h, Value k, Value v);
+    if (nilp(ct->extras[1])) ct->extras[1] = make_equal_hash_table();
+    Value h = ct->extras[1];
+    GcRoot kh(h);
+    auto intern_set = [&](Value old) {
+      Value nv = make_bool_vector(128, false);
+      if (pvecp(old, PVec::BoolVector))
+        for (int64_t i = 0; i < 128; ++i) bool_vector_set(nv, i, bool_vector_ref(old, i));
+      bool_vector_set(nv, cat.get(), !reset);
+      Value found = hash_table_get(h, nv, Qunbound);
+      if (found == Qunbound) hash_table_put(h, nv, nv);
+      else nv = found;
+      return nv;
+    };
+    if (from == to) {   // common case: one character
+      Value v = ct->get_own(from);
+      Value old = nilp(v) ? ct->dflt : v;
+      if (pvecp(old, PVec::BoolVector) && bool_vector_ref(old, cat.get()) == !reset) return Qnil;
+      ct->set(from, intern_set(old));
+      return Qnil;
+    }
+    std::vector<std::pair<Value, Value>> memo;   // old set -> new set, this call
     GcVec keep;
     std::vector<std::tuple<int64_t, int64_t, Value>> runs;
     ct->for_each_run_in(from, to, [&](int64_t a, int64_t b, Value v) { runs.push_back({a, b, v}); });
     for (auto& [a, b, v] : runs) {
       Value old = nilp(v) ? ct->dflt : v;
+      if (pvecp(old, PVec::BoolVector) && bool_vector_ref(old, cat.get()) == !reset) continue;
       Value nv = Qnil;
-      for (auto& [o, n] : memo) if (o == old) nv = n;
+      for (auto& [o, n] : memo) if (o == old) { nv = n; break; }
       if (nilp(nv)) {
-        nv = make_bool_vector(128, false);
-        if (pvecp(old, PVec::BoolVector))
-          for (int64_t i = 0; i < 128; ++i) bool_vector_set(nv, i, bool_vector_ref(old, i));
-        bool_vector_set(nv, cat.get(), !reset);
-        memo.push_back({old, nv});
+        nv = intern_set(old);
+        if (memo.size() < 64) memo.push_back({old, nv});
         keep.push_back(nv);
       }
       ct->set_range(a, b, nv);

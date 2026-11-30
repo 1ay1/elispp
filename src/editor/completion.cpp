@@ -49,8 +49,23 @@ static bool regexps_match(Value s) {
 template <class F>
 static void each_match(Value coll, Value pred, const std::vector<int64_t>& prefix, F&& f) {
   bool fold = ignore_case();
+  // Fast reject (no case folding): compare the internal bytes of the
+  // prefix first. Equal chars have equal internal encodings, so a byte
+  // mismatch within the prefix's bytes means no match.
+  std::string pbytes;
+  bool fast = !fold;
+  if (fast) {
+    for (int64_t c : prefix) {
+      if (c < 0x80) pbytes.push_back(char(c));
+      else { fast = false; break; }   // keep the exact path for non-ASCII prefixes
+    }
+  }
   auto consider = [&](Value elt_str, std::initializer_list<Value> pred_args) {
     if (!stringp(elt_str)) return;
+    if (fast) {
+      std::string_view sv = xstring(elt_str)->sv();
+      if (sv.size() < pbytes.size() || sv.compare(0, pbytes.size(), pbytes) != 0) return;
+    }
     std::vector<int64_t> cs = string_to_chars(elt_str);
     if (cs.size() < prefix.size()) return;
     if (!(compare_prefix(cs, prefix, prefix.size(), fold) == Qt)) return;
@@ -69,12 +84,10 @@ static void each_match(Value coll, Value pred, const std::vector<int64_t>& prefi
       consider(cand_string(consp(e) ? XCAR(e) : e), {e});
     }
   } else if (pvecp(coll, PVec::Obarray)) {
-    Value syms = Qnil;
-    funcall_lisp(Q<"mapatoms">, {Q<"elispp--collect-sym">, coll});
-    syms = find_symbol_value(Q<"elispp--collected">);
-    set_internal(Q<"elispp--collected">, Qnil);
-    GcRoot keep(syms);
-    for (Value l = syms; consp(l); l = XCDR(l)) consider(cand_string(XCAR(l)), {XCAR(l)});
+    extern void obarray_symbols(Value ob, GcVec& out);   // obarray.cpp, mapatoms order
+    GcVec syms;
+    obarray_symbols(coll, syms);
+    for (Value s : syms) consider(cand_string(s), {s});
   } else if (pvecp(coll, PVec::HashTable)) {
     Value pairs = Qnil;
     funcall_lisp(Q<"maphash">, {Q<"elispp--collect-pair">, coll});

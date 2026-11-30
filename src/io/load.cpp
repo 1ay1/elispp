@@ -152,12 +152,23 @@ void eval_text(std::string_view text, Value filename, bool lexical_default) {
   Value saved_specials = Vtoplevel_specials;
   Vtoplevel_specials = Qnil;
   try {
+    static const bool timing = [] { const char* e = std::getenv("ELISPP_TRACE_LOAD"); return e && e[0] == 't'; }();
+    double t_read = 0, t_eval = 0;
+    using clk = std::chrono::steady_clock;
     Value form;
-    while (r.next(&form)) {
+    for (;;) {
+      auto a = clk::now();
+      bool more = r.next(&form);
+      auto b = clk::now();
+      t_read += std::chrono::duration<double>(b - a).count();
+      if (!more) break;
       GcRoot keep(form);
       Value lex = find_symbol_value(Qlexical_binding);
       eager_eval(form, nilp(lex) ? Qnil : Qt, 0);
+      t_eval += std::chrono::duration<double>(clk::now() - b).count();
     }
+    if (timing) fprintf(stderr, "[read] %8.2f ms read %8.2f ms eval  %s\n", t_read * 1e3, t_eval * 1e3,
+                        stringp(filename) ? std::string(xstring(filename)->sv()).c_str() : "?");
   } catch (...) {
     Vtoplevel_specials = saved_specials;
     unbind_to(depth);
@@ -421,12 +432,23 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
     specbind(Q<"read-symbol-shorthands">, sh);
   }
   // (lread--unescaped-character-literals is bound above.)
+  // ELISPP_TRACE_LOAD=t: per-file wall time (exclusive of nested loads).
+  static const bool timing = trace && std::getenv("ELISPP_TRACE_LOAD")[0] == 't';
+  static double nested = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  double nested0 = nested;
   try {
     eval_text(text, pathv, false);
   } catch (...) {
     try { warn_unescaped(); } catch (...) {}
     unbind_to(warn_depth);
     throw;
+  }
+  if (timing) {
+    double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    double self = total - (nested - nested0);
+    nested = nested0 + total;
+    fprintf(stderr, "[time] %8.2f ms self %8.2f ms total  %s\n", self * 1e3, total * 1e3, path.c_str());
   }
   warn_unescaped();
   // load-history: (FILE . ENTRIES), replacing an older entry for FILE.
