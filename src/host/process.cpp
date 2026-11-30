@@ -1374,8 +1374,6 @@ EL_INIT_PRIO(init_process, 150) {
     return Qnil;
   });
   DEFUN("waiting-for-user-input-p", () -> bool { return false; });
-  DEFUN("list-system-processes", () -> Value { return Qnil; });
-  DEFUN("process-attributes", (Value pid) -> Value { return Qnil; });
   DEFUN("num-processors", (Opt<Value> query) -> int64_t { return sysconf(_SC_NPROCESSORS_ONLN); });
   DEFUN("make-pipe-process", (Rest r) -> Value { return make_pipe_process(r); });
 }
