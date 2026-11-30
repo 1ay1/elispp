@@ -584,18 +584,27 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
         case BOL:
           if (pos == 0 || text[size_t(pos - 1)] == U'\n') ++pc; else ok = false;
           break;
+        // regex-emacs.c AT_STRINGS_END is the end of the text (end2), not
+        // the stop position that bounds how far a match may extend.
         case EOL:
-          if (pos == limit || pos == int64_t(text.size()) || text[size_t(pos)] == U'\n') ++pc; else ok = false;
+          if (pos == int64_t(text.size()) || text[size_t(pos)] == U'\n') ++pc; else ok = false;
           break;
         case BUFBEG: if (pos == 0) ++pc; else ok = false; break;
-        case BUFEND: if (pos == limit) ++pc; else ok = false; break;
+        case BUFEND: if (pos == int64_t(text.size())) ++pc; else ok = false; break;
         case POINT: if (pos == s.point) ++pc; else ok = false; break;
         case WORDB:
-          if (word_at(s, pos - 1) != word_at(s, pos)) ++pc; else ok = false;
+        case NWORDB: {
+          // Case 1: at the beginning or end of the subject \b matches.
+          bool at_edge = pos == 0 || pos == int64_t(text.size());
+          bool w1 = !at_edge && word_at(s, pos - 1), w2 = !at_edge && word_at(s, pos);
+          extern bool word_boundary_p(int64_t c1, int64_t c2);   // prims/fns_extra.cpp
+          // Case 3: two word chars of different scripts (WORD_BOUNDARY_P).
+          bool bound = at_edge || w1 != w2 ||
+                       (w1 && text[size_t(pos - 1)] >= 0x80 && text[size_t(pos)] >= 0x80 &&
+                        word_boundary_p(text[size_t(pos - 1)], text[size_t(pos)]));
+          if (bound == (in.op == WORDB)) ++pc; else ok = false;
           break;
-        case NWORDB:
-          if (word_at(s, pos - 1) == word_at(s, pos)) ++pc; else ok = false;
-          break;
+        }
         case WORDBEG:
           if (!word_at(s, pos - 1) && word_at(s, pos)) ++pc; else ok = false;
           break;

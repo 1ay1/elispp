@@ -13,6 +13,7 @@
 #include <cmath>
 #include "editor/buffer.hpp"
 #include "libs/treesit.hpp"
+#include "prims/chartab.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -49,23 +50,104 @@ static Value bv_op(Value a, Value b, Value c, F f) {
   return changed || nilp(c) ? dest : Qnil;
 }
 
+// category.c word_boundary_p
+bool word_boundary_p(int64_t c1, int64_t c2) {
+  Value cst = find_symbol_value(Q<"char-script-table">);
+  auto script = [&](int64_t c) { return pvecp(cst, PVec::CharTable) ? aref_value(cst, make_fixnum(c)) : Qnil; };
+  Value tail;
+  bool dflt;
+  if (script(c1) == script(c2)) {
+    tail = find_symbol_value(Q<"word-separating-categories">);
+    dflt = false;
+  } else {
+    tail = find_symbol_value(Q<"word-combining-categories">);
+    dflt = true;
+  }
+  if (!consp(tail)) return dflt;
+  Value s1 = funcall_lisp(Q<"char-category-set">, {make_fixnum(c1)});
+  Value s2 = funcall_lisp(Q<"char-category-set">, {make_fixnum(c2)});
+  auto member = [&](Value cat, Value set) {
+    return fixnump(cat) && bool_vector_ref(set, xfixnum(cat));
+  };
+  for (; consp(tail); tail = XCDR(tail)) {
+    Value e = XCAR(tail);
+    if (!consp(e)) continue;
+    Value a = XCAR(e), d = XCDR(e);
+    bool ok1 = nilp(a) || (fixnump(a) && member(a, s1) && !member(a, s2));
+    bool ok2 = nilp(d) || (fixnump(d) && !member(d, s1) && member(d, s2));
+    if (ok1 && ok2) return !dflt;
+  }
+  return dflt;
+}
+
+// syntax.c scan_words: the position COUNT words from FROM, or -1.
 int64_t scan_words(int64_t from, int64_t count) {
   BufferObj* b = current_buffer();
-  auto word = [&](int64_t p) { return syntax_class_of(int64_t(b->text[size_t(p - 1)])) == 2; };
-  int64_t p = from;
+  int64_t beg = b->begv, end = b->zv;
+  bool wie = !nilp(find_symbol_value(Q<"words-include-escapes">));
+  Value fwbt = find_symbol_value(Q<"find-word-boundary-function-table">);
+  extern int syntax_class_at(BufferObj* b, int64_t pos, int64_t c, int64_t* done);
+  bool lookup = !nilp(find_symbol_value(Q<"parse-sexp-lookup-properties">));
+  int64_t done = INT64_MAX;
+  auto ch = [&](int64_t p) { return int64_t(b->text[size_t(p - 1)]); };
+  auto syn = [&](int64_t p) { return lookup ? syntax_class_at(b, p, ch(p), &done) : syntax_class_of(ch(p)); };
+  auto wordish = [&](int code) { return code == 2 || (wie && (code == 9 || code == 10)); };
+  auto boundary_fn = [&](int64_t c) {
+    Value f = pvecp(fwbt, PVec::CharTable) ? aref_value(fwbt, make_fixnum(c)) : Qnil;
+    return symbolp(f) && !nilp(f) && !nilp(xsymbol(f)->function) ? f : Qnil;
+  };
   while (count > 0) {
-    while (p < b->zv && !word(p)) ++p;
-    if (p >= b->zv) return -1;
-    while (p < b->zv && word(p)) ++p;
+    int64_t ch0;
+    for (;;) {
+      if (from == end) return -1;
+      int code = syn(from);
+      ch0 = ch(from);
+      ++from;
+      if (wordish(code)) break;
+    }
+    Value func = boundary_fn(ch0);
+    if (!nilp(func)) {
+      Value pos = funcall_lisp(func, {make_fixnum(from - 1), make_fixnum(end)});
+      if (fixnump(pos) && from < xfixnum(pos) && xfixnum(pos) <= b->zv) from = xfixnum(pos);
+    } else {
+      while (from != end) {
+        int64_t ch1 = ch(from);
+        int code = syn(from);
+        if (!wordish(code) || word_boundary_p(ch0, ch1)) break;
+        ++from;
+        ch0 = ch1;
+      }
+    }
     --count;
   }
   while (count < 0) {
-    while (p > b->begv && !word(p - 1)) --p;
-    if (p <= b->begv) return -1;
-    while (p > b->begv && word(p - 1)) --p;
+    int64_t ch1;
+    for (;;) {
+      if (from == beg) return -1;
+      --from;
+      int code = syn(from);
+      ch1 = ch(from);
+      if (wordish(code)) break;
+    }
+    Value func = boundary_fn(ch1);
+    if (!nilp(func)) {
+      Value pos = funcall_lisp(func, {make_fixnum(from), make_fixnum(beg)});
+      if (fixnump(pos) && b->begv <= xfixnum(pos) && xfixnum(pos) < from) from = xfixnum(pos);
+    } else {
+      while (from != beg) {
+        --from;
+        int64_t ch0 = ch(from);
+        int code = syn(from);
+        if (!wordish(code) || word_boundary_p(ch0, ch1)) {
+          ++from;
+          break;
+        }
+        ch1 = ch0;
+      }
+    }
     ++count;
   }
-  return p;
+  return from;
 }
 
 // fns.c/sysdep.c str_collate: wcscoll in LOCALE (or the current LC_COLLATE
@@ -113,6 +195,8 @@ EL_INIT(init_fns_extra) {
   setlocale(LC_ALL, "");
   setlocale(LC_NUMERIC, "C");   // Emacs keeps C numeric formatting
   defvar_lisp("words-include-escapes", Qnil);
+  // syntax.c: a char-table of functions finding word boundaries (subword-mode).
+  defvar_lisp("find-word-boundary-function-table", make_char_table(Qnil, Qnil));
 
   DEFUN("car-less-than-car", (Value a, Value b) -> bool { return arith_cmp(car(a), car(b)) == -1; });
   DEFUN("find-buffer", (Sym var, Value value) -> Value {

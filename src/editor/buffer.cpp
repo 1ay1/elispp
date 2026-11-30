@@ -903,16 +903,25 @@ EL_INIT_PRIO(init_buffers, 30) {
   });
   DEFUN("rename-buffer", (Str name, Opt<Value> uniq) -> Value {
     if (xstring(name.value())->size == 0) error("Empty string is invalid as a buffer name");
-    Value n = name.value();
+    Value n = name.value(), requested = n;
+    GcRoot keepr(requested);
+    bool unique = uniq && !nilp(*uniq);
     Value f = find_buffer(n);
-    if (!nilp(f) && !(f == current_buffer_v)) {
-      if (uniq && !nilp(*uniq)) n = generate_name(name, cur()->name);
+    if (!nilp(f)) {
+      // UNIQUE t renames even when NEWNAME is the current name.
+      if (!unique && f == current_buffer_v) return cur()->name;
+      if (unique) n = funcall_lisp(Q<"generate-new-buffer-name">, {n, cur()->name});
       else error("Buffer name `%s' is in use", std::string(xstring(n)->sv()).c_str());
     }
     cur()->last_name = cur()->name;
     cur()->name = n;
+    if (nilp(find_symbol_value(Q<"buffer-file-name">)) && !nilp(find_symbol_value(Q<"buffer-auto-save-file-name">)))
+      funcall_lisp(Q<"rename-auto-save-file">, {});
     run_buffer_list_update(cur());
-    return n;
+    // buffer.c calls uniquify directly.
+    if (!nilp(xsymbol(Q<"uniquify--rename-buffer-advice">)->function))
+      funcall_lisp(Q<"uniquify--rename-buffer-advice">, {requested, uniq.value_or(Qnil)});
+    return cur()->name;
   });
   DEFUN("buffer-list", (Opt<Value> frame) -> Value {
     Value r = Qnil;

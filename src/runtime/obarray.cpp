@@ -202,7 +202,11 @@ EL_INIT_PRIO(init_obarray_subrs, 10) {
     for (Value s : syms) funcall_lisp(fn, {s});
     return Qnil;
   });
-  DEFUN("obarray-make", (Opt<Value> size) -> Value { return make_native(PVec::Obarray, new Obarray); });
+  DEFUN("obarray-make", (Opt<Value> size) -> Value {
+    // lread.c Fobarray_make: SIZE must be nil or a natural number.
+    if (size && !nilp(*size) && !(fixnump(*size) && xfixnum(*size) >= 0)) wrong_type(Qwholenump, *size);
+    return make_native(PVec::Obarray, new Obarray);
+  });
   DEFUN("obarrayp", (Value x) -> bool { return pvecp(x, PVec::Obarray); });
   DEFUN("obarray-clear", (Value ob) -> Value {
     Obarray* o = obarray_arg(ob);
