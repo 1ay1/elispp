@@ -65,6 +65,25 @@ struct Ctx {
 struct Compiler {
   std::deque<VarRoot> roots;
   bool lazy_macros = false;   // expand macros at run time (re-entrant compilation)
+  // Symbols whose function cell code compiled ahead of time sets (defun,
+  // defmacro, defalias, fset with a quoted name).  The interpreter expands a
+  // macro call when it evaluates it, so a call to one of these that runs after
+  // the redefinition must see the new definition: such calls are deferred.
+  std::vector<Value> redefined;
+  void note_redefinition(Value form) {
+    if (!consp(form) || !symbolp(XCAR(form))) return;
+    Value h = XCAR(form);
+    Value a = consp(XCDR(form)) ? XCAR(XCDR(form)) : Qnil;
+    if (h == Q<"defun"> || h == Q<"defmacro"> || h == Q<"define-inline">) {
+      if (symbolp(a) && !nilp(a)) redefined.push_back(a);
+    } else if (h == Q<"defalias"> || h == Q<"fset">) {
+      if (consp(a) && XCAR(a) == Qquote && consp(XCDR(a)) && symbolp(XCAR(XCDR(a))))
+        redefined.push_back(XCAR(XCDR(a)));
+    }
+  }
+  bool is_redefined(Value sym) const {
+    return std::find(redefined.begin(), redefined.end(), sym) != redefined.end();
+  }
   // In code that executes as soon as it is compiled (top level, `eval'),
   // only the outermost form is expanded eagerly. Nested macro calls are
   // deferred until execution reaches them, reproducing the interpreter's
@@ -164,7 +183,10 @@ struct Compiler {
   Node* body(Ctx* c, Value forms, bool scoped = false) {
     std::vector<Node*> xs;
     size_t mark = c->binds.size();
-    for (Value l = forms; consp(l); l = XCDR(l)) xs.push_back(compile(c, XCAR(l)));
+    for (Value l = forms; consp(l); l = XCDR(l)) {
+      if (c->ahead) note_redefinition(XCAR(l));
+      xs.push_back(compile(c, XCAR(l)));
+    }
     // (defvar x) markers are scoped to the enclosing body.
     if (scoped)
       while (c->binds.size() > mark && !c->binds.back().root) c->binds.pop_back();
@@ -370,7 +392,7 @@ struct Compiler {
   }
 
   // Compile a lambda body into `code`; parent may be null.
-  void compile_function(Ctx& inner, Value arglist, Value bodyf) {
+  void compile_function(Ctx& inner, Value arglist, Value bodyf, Value iform = Qnil) {
     Code* code = inner.code;
     code->arglist = arglist;
     code->body_forms = bodyf;
@@ -385,13 +407,26 @@ struct Compiler {
     code->param_mode.assign(np, PMode::Raw);
     for (int32_t i = 0; i < np; ++i) {
       Value s = params[i];
-      if (binds_dynamically(&inner, s)) code->param_mode[i] = PMode::Special;
+      // eval.c funcall_lambda: a lexical closure binds every parameter
+      // lexically, even one named after a special variable (bug#47552).
+      if (!inner.lexical) code->param_mode[i] = PMode::Special;
       else {
         rs[i] = new_root(s);
         inner.binds.push_back({s, rs[i], false, i});
       }
     }
     code->body = body(&inner, bodyf);
+    // cconv: the interactive spec is evaluated in the closure's environment
+    // (callint.c), so its free variables must be captured too.  The spec is
+    // compiled only for that effect, outside the parameters' scope.
+    if (consp(iform) && consp(XCDR(iform)) && !stringp(XCAR(XCDR(iform)))) {
+      std::vector<Bind> saved(inner.binds);
+      inner.binds.erase(std::remove_if(inner.binds.begin(), inner.binds.end(),
+                                       [](const Bind& b) { return b.root && b.idx >= 0; }),
+                        inner.binds.end());
+      (void)body(&inner, XCDR(iform));
+      inner.binds = std::move(saved);
+    }
     for (int32_t i = 0; i < np; ++i)
       if (rs[i]) {
         code->param_mode[i] = rs[i]->boxed() ? PMode::Box : PMode::Raw;
@@ -436,6 +471,14 @@ struct Compiler {
       }
     }
     if (nilp(cdrv)) cdrv = list1(Qnil);
+    // cconv-make-interpreted-closure: a body starting with the marker
+    // :closure-dont-trim-context (and more forms) keeps its whole lexical
+    // context; the marker itself is dropped.
+    bool keep_context = false;
+    if (consp(cdrv) && XCAR(cdrv) == Q<":closure-dont-trim-context"> && consp(XCDR(cdrv))) {
+      cdrv = XCDR(cdrv);
+      keep_context = true;
+    }
 
     // No lexical variable is visible: nothing to capture, so defer compiling
     // the body until the first call (like Emacs, which never touches a
@@ -469,7 +512,21 @@ struct Compiler {
     K(c, cv);
     Ctx inner{c, code, c->lexical, {}, {}, {}};
     inner.ahead = true;
-    compile_function(inner, arglist, cdrv);
+    compile_function(inner, arglist, cdrv, iform);
+    if (keep_context) {
+      // Reference every visible lexical variable so it is captured.
+      std::vector<Value> seen;
+      for (Ctx* x = c; x; x = x->parent) {
+        for (auto it = x->binds.rbegin(); it != x->binds.rend(); ++it)
+          if (it->root && std::find(seen.begin(), seen.end(), it->sym) == seen.end()) seen.push_back(it->sym);
+        for (auto it = x->caps.rbegin(); it != x->caps.rend(); ++it)
+          if (std::find(seen.begin(), seen.end(), it->sym) == seen.end()) seen.push_back(it->sym);
+      }
+      std::vector<Bind> saved(inner.binds);
+      inner.binds.clear();
+      for (Value s : seen) (void)var_ref(&inner, s);
+      inner.binds = std::move(saved);
+    }
     int32_t ncap = int32_t(inner.caps.size());
     auto* node = A(c).make<NMakeClosure>();
     node->ev = NMakeClosure::run;
@@ -707,7 +764,7 @@ struct Compiler {
           }
         }
         if (consp(fn) && XCAR(fn) == Qmacro) {
-          if (lazy_macros || (!c->ahead && !top)) return deferred(c, form);
+          if (lazy_macros || (!c->ahead && !top) || (c->ahead && is_redefined(head))) return deferred(c, form);
           try {
             form = expand_macro(c, XCDR(fn), args);
           } catch (LispSignal&) {
@@ -762,6 +819,22 @@ struct Compiler {
   Value expand_macro(Ctx* c, Value mfn, Value args) {
     size_t depth = specpdl.size();
     specbind(Qlexical_binding, boolv(c->lexical));
+    // macroexp--expand-all records local (defvar X) forms in
+    // macroexp--dynvars, which macroexp--dynamic-variable-p consults.
+    {
+      static Value dynvars = intern("macroexp--dynvars");
+      Value dv = find_symbol_value(dynvars);
+      Value extra = dv == Qunbound ? Qnil : dv;
+      bool any = false;
+      for (Ctx* x = c; x; x = x->parent)
+        for (const Bind& b : x->binds)
+          if (!b.root) { extra = cons(b.sym, extra); any = true; }
+      for (Value l = Vtoplevel_specials; consp(l); l = XCDR(l)) {
+        extra = cons(XCAR(l), extra);
+        any = true;
+      }
+      if (any && dv != Qunbound) specbind(dynvars, extra);
+    }
     // Expansion ahead of execution must not load files (Emacs would only
     // expand this when it runs); load_file signals and we defer the form.
     struct Block {
