@@ -14,6 +14,7 @@ namespace el {
 static std::vector<std::unique_ptr<Charset>> charsets;
 static std::unordered_map<uint64_t, Charset*> charset_index;   // symbol bits -> charset (aliases too)
 static Value charset_priority = Qnil;
+static Value charset_non_preferred_head = Qnil;   // charset.c Vcharset_non_preferred_head
 Value nconc_append(Value list, Value x);
 
 void mark_charset_roots(Tracer& t) {
@@ -22,6 +23,7 @@ void mark_charset_roots(Tracer& t) {
     t.mark(c->subset); t.mark(c->superset);
   }
   t.mark(charset_priority);
+  t.mark(charset_non_preferred_head);
 }
 
 Charset* find_charset(Value sym) {
@@ -299,15 +301,29 @@ Value char_charset(int64_t c, Value restriction) {
       if (Charset* cs = find_charset(XCAR(l)); cs && !nilp(encode_char(*cs, c))) return XCAR(l);
     return Qnil;
   }
-  if (c < 0x80) return Q<"ascii">;
-  if (char_byte8_p(c)) return Q<"eight-bit">;
+  // charset.c char_charset over the ordered list: once the non-preferred
+  // head is reached, a Unicode char is attributed to `unicode'.
   for (Value l = charset_priority; consp(l); l = XCDR(l)) {
+    if (c <= MAX_UNICODE_CHAR && l == charset_non_preferred_head) return Q<"unicode">;
     Charset* cs = find_charset(XCAR(l));
-    if (!cs || XCAR(l) == Q<"ascii"> || XCAR(l) == Q<"eight-bit">) continue;
-    if (!nilp(encode_char(*cs, c))) return XCAR(l);
+    if (cs && !nilp(encode_char(*cs, c))) return XCAR(l);
   }
-  return c <= MAX_UNICODE_CHAR ? Q<"unicode"> : Q<"emacs">;
+  return c <= 0x3FFF7F ? Q<"emacs"> : Q<"eight-bit">;
 }
+Charset* char_charset_in(int64_t c, Value list, int64_t* code) {
+  for (Value l = list; consp(l); l = XCDR(l))
+    if (Charset* cs = find_charset(XCAR(l))) {
+      Value v = encode_char(*cs, c);
+      if (fixnump(v)) {
+        if (code) *code = xfixnum(v);
+        return cs;
+      }
+    }
+  return nullptr;
+}
+Value charset_ordered_list() { return charset_priority; }
+Charset* iso_charset_table[3][2][128];
+Charset* emacs_mule_charset[256];
 
 // ------------------------------------------------------------ definition
 static void define(Value name, Value* a) {
@@ -344,12 +360,40 @@ static void define(Value name, Value* a) {
   else if (!nilp(a[13])) { cs->method = CharsetMethod::Superset; cs->superset = a[13]; }
   cs->unify_map = a[14];
   cs->plist = a[15];
-  if (fresh && !(name == Q<"ascii">) && !(name == Q<"eight-bit">))
-    charset_priority = nconc_append(charset_priority, name);
+  // charset.c: ISO-2022 and emacs-mule attributes, and the per-dimension
+  // ISO_CHARSET_TABLE / emacs_mule_charset lookups.
+  cs->iso_final = fixnump(a[4]) ? xfixnum(a[4]) : -1;
+  cs->iso_revision = fixnump(a[5]) ? xfixnum(a[5]) : -1;
+  cs->emacs_mule_id = fixnump(a[6]) ? xfixnum(a[6]) : -1;
+  cs->iso_chars_96 = cs->code_space[1] - cs->code_space[0] + 1 == 96;
+  if (cs->iso_final >= 0 && cs->dimension >= 1 && cs->dimension <= 3)
+    iso_charset_table[cs->dimension - 1][cs->iso_chars_96][cs->iso_final & 127] = cs;
+  if (cs->emacs_mule_id >= 0 && cs->emacs_mule_id < 256) emacs_mule_charset[cs->emacs_mule_id] = cs;
+  if (fresh) {
+    // charset.c: a new non-supplementary charset goes before the first
+    // supplementary one in the ordered list; supplementary ones go last.
+    Value cell = list1(name);
+    if (cs->supplementary || nilp(charset_priority)) {
+      charset_priority = nconc_append(charset_priority, name);
+    } else {
+      Value prev = Qnil, tail = charset_priority;
+      for (; consp(tail); prev = tail, tail = XCDR(tail)) {
+        Charset* o = find_charset(XCAR(tail));
+        if (o && o->supplementary) break;
+      }
+      if (nilp(prev)) {
+        xcons(cell)->cdr = charset_priority;
+        charset_priority = cell;
+      } else {
+        xcons(cell)->cdr = tail;
+        xcons(prev)->cdr = cell;
+      }
+    }
+  }
 }
 
 static void builtin(const char* n, int64_t dim, std::initializer_list<int64_t> space, int64_t offset,
-                    const char* doc, bool ascii_compat) {
+                    const char* doc, bool ascii_compat, bool supplementary = false, int64_t max_code = -1) {
   Value name = intern(n);
   Value a[16];
   for (Value& x : a) x = Qnil;
@@ -359,6 +403,8 @@ static void builtin(const char* n, int64_t dim, std::initializer_list<int64_t> s
   for (int64_t s : space) xvector(cs)->items()[i++] = make_fixnum(s);
   a[1] = cs;
   a[7] = boolv(ascii_compat);
+  a[8] = boolv(supplementary);
+  if (max_code >= 0) a[3] = make_fixnum(max_code);
   a[10] = make_fixnum(offset);
   a[15] = list({Q<":name">, name, Q<":dimension">, make_fixnum(dim), Q<":code-space">, cs, Q<":code-offset">,
                 make_fixnum(offset), Q<":docstring">, make_string_auto(doc), Q<":short-name">,
@@ -375,9 +421,11 @@ EL_INIT_PRIO(init_charsets, 38) {
   defvar_lisp("emacs-mule-charset-table", make_vector(256, Qnil));
   builtin("ascii", 1, {0, 127}, 0, "ASCII (ISO646 IRV)", true);
   builtin("iso-8859-1", 1, {0, 255}, 0, "Latin-1 (ISO/IEC 8859-1)", true);
-  builtin("unicode", 3, {0, 255, 0, 255, 0, 16}, 0, "Unicode (ISO10646)", true);
-  builtin("emacs", 3, {0, 255, 0, 255, 0, 63}, 0, "Full Emacs character set", true);
-  builtin("eight-bit", 1, {128, 255}, 0x3FFF00, "Raw bytes 128-255", false);
+  builtin("unicode", 3, {0, 255, 0, 255, 0, 16}, 0, "Unicode (ISO10646)", true, false, 0x10FFFF);
+  // charset.c syms_of_charset: emacs and eight-bit are supplementary;
+  // eight-bit's code 128 is char MAX_5_BYTE_CHAR + 1.
+  builtin("emacs", 3, {0, 255, 0, 255, 0, 63}, 0, "Full Emacs character set", true, true, 0x3FFF7F);
+  builtin("eight-bit", 1, {128, 255}, 0x3FFF80, "Raw bytes 128-255", false, true);
 
   DEFUN("define-charset-internal", (Rest r) -> Value {
     if (r.n != 17) xsignal2(Qwrong_number_of_arguments, Q<"define-charset-internal">, make_fixnum(r.n));
@@ -394,20 +442,24 @@ EL_INIT_PRIO(init_charsets, 38) {
   DEFUN("set-charset-plist", (Value c, Value pl) -> Value { check_charset(c).plist = pl; return pl; });
   DEFUN("charset-id-internal", (Opt<Value> c) -> int64_t { return check_charset(c.value_or(Qnil)).id; });
   DEFUN("charset-priority-list", (Opt<Value> highest) -> Value {
-    Value l = cons(Q<"ascii">, charset_priority);
-    if (highest) return Q<"ascii">;
-    return funcall_lisp(Q<"copy-sequence">, {l});
+    if (highest && !nilp(*highest)) return car(charset_priority);
+    return funcall_lisp(Q<"copy-sequence">, {charset_priority});
   });
   DEFUN("set-charset-priority", (Rest cs) -> Value {
-    Value front = Qnil;
-    for (int64_t i = cs.n; i-- > 0;) {
+    // charset.c Fset_charset_priority: the given charsets move to the
+    // front in order; the remainder is the non-preferred head.
+    Value old_list = funcall_lisp(Q<"copy-sequence">, {charset_priority});
+    Value new_head = Qnil;
+    GcRoot k1(old_list), k2(new_head);
+    for (int64_t i = 0; i < cs.n; ++i) {
       Charset& c = check_charset(cs[i]);
-      if (!(c.name == Q<"ascii">)) front = cons(c.name, front);
+      if (!nilp(memq_value(c.name, old_list))) {
+        old_list = funcall_lisp(Q<"delq">, {c.name, old_list});
+        new_head = cons(c.name, new_head);
+      }
     }
-    Value rest = Qnil;
-    for (Value l = charset_priority; consp(l); l = XCDR(l))
-      if (nilp(memq_value(XCAR(l), front))) rest = cons(XCAR(l), rest);
-    charset_priority = funcall_lisp(Q<"nconc">, {front, nreverse_list(rest)});
+    charset_non_preferred_head = old_list;
+    charset_priority = funcall_lisp(Q<"nconc">, {nreverse_list(new_head), old_list});
     return Qnil;
   });
   DEFUN("char-charset", (Char c, Opt<Value> restriction) -> Value { return char_charset(c.get(), restriction.value_or(Qnil)); });

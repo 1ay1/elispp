@@ -43,6 +43,8 @@ struct Charset {
   int64_t min_code = 0, max_code = 255;
   int64_t code_offset = 0;
   bool ascii_compatible = false, supplementary = false, unified = false;
+  int64_t iso_final = -1, iso_revision = -1, emacs_mule_id = -1;
+  bool iso_chars_96 = false;
   CharsetMethod method = CharsetMethod::Offset;
   Value map_name = Qnil, unify_map = Qnil;
   Value subset = Qnil;     // (PARENT MIN MAX OFFSET)
@@ -60,6 +62,15 @@ struct Charset {
 };
 
 Charset* find_charset(Value sym);
+// charset.c ISO_CHARSET_TABLE (DIMENSION-1, CHARS96, FINAL) and
+// emacs_mule_charset[ID]: the charset with those attributes, or null.
+extern Charset* iso_charset_table[3][2][128];
+extern Charset* emacs_mule_charset[256];
+// charset.c char_charset with a list: the first charset in LIST (a list of
+// charset symbols) that encodes C, storing the code; null if none.
+Charset* char_charset_in(int64_t c, Value list, int64_t* code);
+// The charset ordered list (charset-priority-list) as symbols.
+Value charset_ordered_list();
 Charset& check_charset(Value sym);
 Value decode_char(Charset& cs, int64_t code);   // nil if none
 Value encode_char(Charset& cs, int64_t c);      // nil if none

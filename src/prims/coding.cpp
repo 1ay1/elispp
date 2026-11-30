@@ -291,7 +291,53 @@ static bool valid_utf8(std::string_view s) {
   return true;
 }
 
+static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used);
+static Value coding_prop(Coding& c, Value key) {
+  for (Value l = c.plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+    if (XCAR(l) == key) return XCAR(XCDR(l));
+  return Qnil;
+}
+// coding.c decode_coding_object: after decoding, a :post-read-conversion
+// function is called with the decoded text's length, with that text in a
+// work buffer and point at its start; the buffer's new contents are the
+// result.
 static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
+  Value r = decode_bytes_raw(raw, cs, used);
+  Value fn = coding_prop(cs, Q<":post-read-conversion">);
+  if (nilp(fn)) return r;
+  GcRoot k1(r), k2(fn);
+  Value saved_used = *used;
+  GcRoot k3(saved_used);
+  Value saved = current_buffer_value();
+  Value work = funcall_lisp(Q<"generate-new-buffer">, {make_string_auto(" *code-converting-work*"), Qt});
+  GcRoot kw(work);
+  size_t depth = specpdl.size();
+  try {
+    funcall_lisp(Q<"set-buffer">, {work});
+    specbind(Q<"buffer-undo-list">, Qt);
+    funcall_lisp(Q<"insert">, {r});
+    funcall_lisp(Q<"goto-char">, {make_fixnum(1)});
+    HandlerState hs;
+    try {
+      funcall_lisp(fn, {make_fixnum(xstring(r)->size)});
+    } catch (LispSignal&) {
+      hs.restore();   // safe_calln
+    }
+    r = funcall_lisp(Q<"buffer-string">, {});
+  } catch (...) {
+    unbind_to(depth);
+    funcall_lisp(Q<"set-buffer">, {saved});
+    funcall_lisp(Q<"kill-buffer">, {work});
+    throw;
+  }
+  unbind_to(depth);
+  funcall_lisp(Q<"set-buffer">, {saved});
+  funcall_lisp(Q<"kill-buffer">, {work});
+  *used = saved_used;
+  return r;
+}
+
+static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   Coding* c = &cs;
   CodingType t = c->type;
   if (t == CodingType::Undecided) t = valid_utf8(raw) ? CodingType::Utf8 : CodingType::RawText;
@@ -429,6 +475,13 @@ static bool coding_can_encode(Coding& c, int64_t ch) {
 }
 
 static bool ascii_compatible(Coding& c) {
+  // coding.c code_convert_string fast path: only for CODING_ATTR_ASCII_COMPAT
+  // codings, which never have pre/post conversion functions in practice
+  // (utf-7, hz are flagged non-ASCII-compatible).
+  if (!nilp(coding_prop(c, Q<":pre-write-conversion">)) || !nilp(coding_prop(c, Q<":post-read-conversion">)))
+    return false;
+  for (Value l = c.plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+    if (XCAR(l) == Q<":ascii-compatible-p">) return !nilp(XCAR(XCDR(l)));
   if (c.type == CodingType::Utf16) return false;
   if (c.type != CodingType::Charset) return true;
   for (Value l = c.charset_list; consp(l); l = XCDR(l))
@@ -462,7 +515,50 @@ Value decode_coding_for_file(Value s, Value coding) {
   return r;
 }
 
+static Value encode_chars_raw(Value s, Coding& c, Value* used);
+// coding.c encode_coding_object: a :pre-write-conversion function is called
+// with BEG and END of a work buffer holding the text; whatever buffer is
+// current afterwards holds the text to encode.
 static Value encode_chars(Value s, Coding& c, Value* used) {
+  Value fn = coding_prop(c, Q<":pre-write-conversion">);
+  if (nilp(fn) || !stringp(s)) return encode_chars_raw(s, c, used);
+  GcRoot k1(s), k2(fn);
+  Value saved = current_buffer_value();
+  Value work = funcall_lisp(Q<"generate-new-buffer">, {make_string_auto(" *code-converting-work*"), Qt});
+  GcRoot kw(work);
+  Value text = s;
+  GcRoot kt(text);
+  size_t depth = specpdl.size();
+  Value after = Qnil;
+  GcRoot ka(after);
+  try {
+    funcall_lisp(Q<"set-buffer">, {work});
+    specbind(Q<"buffer-undo-list">, Qt);
+    if (!xstring(s)->multibyte()) funcall_lisp(Q<"set-buffer-multibyte">, {Qnil});
+    funcall_lisp(Q<"insert">, {s});
+    HandlerState hs;
+    try {
+      funcall_lisp(fn, {funcall_lisp(Q<"point-min">, {}), funcall_lisp(Q<"point-max">, {})});
+    } catch (LispSignal&) {
+      hs.restore();   // safe_calln
+    }
+    after = current_buffer_value();
+    text = funcall_lisp(Q<"buffer-substring-no-properties">, {funcall_lisp(Q<"point-min">, {}), funcall_lisp(Q<"point-max">, {})});
+  } catch (...) {
+    unbind_to(depth);
+    funcall_lisp(Q<"set-buffer">, {saved});
+    funcall_lisp(Q<"kill-buffer">, {work});
+    throw;
+  }
+  unbind_to(depth);
+  funcall_lisp(Q<"set-buffer">, {saved});
+  funcall_lisp(Q<"kill-buffer">, {work});
+  if (!(after == work) && !(after == saved) && !nilp(funcall_lisp(Q<"buffer-live-p">, {after})))
+    funcall_lisp(Q<"kill-buffer">, {after});
+  return encode_chars_raw(text, c, used);
+}
+
+static Value encode_chars_raw(Value s, Coding& c, Value* used) {
   std::string out;
   std::vector<int64_t> chars = stringp(s) ? string_to_chars(s) : std::vector<int64_t>{};
   int8_t eol = c.eol == EOL_DETECT ? EOL_UNIX : c.eol;
