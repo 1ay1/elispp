@@ -6,6 +6,7 @@
 #include "elispp/elispp.hpp"
 #include "host/frame.hpp"
 #include "prims/defun.hpp"
+#include "dump/dump.hpp"
 
 namespace el {
 
@@ -521,6 +522,9 @@ static void save_tree(Value w, std::vector<SavedWindow>& out) {
 }
 
 EL_INIT_PRIO(init_windows, 125) {
+  register_dump_module({"windows",
+    [](DumpOut& o) { o.i64(window_counter); o.i64(use_time_counter); },
+    [](DumpIn& in) { window_counter = in.i64(); use_time_counter = in.i64(); }});
   staticpro(&selected_win);
   defvar_lisp("window-combination-limit", Qnil);
   defvar_lisp("window-combination-resize", Qnil);

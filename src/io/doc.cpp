@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include "prims/defun.hpp"
+#include "dump/dump.hpp"
 #include "prims/strings.hpp"
 
 namespace el {
@@ -83,6 +84,24 @@ static Value function_documentation_of(Value fun) {
 }
 
 EL_INIT(init_doc) {
+  // Snapshot: Snarf-documentation's offsets for primitives (keyed by the
+  // primitive's symbol; subrs themselves are static).
+  register_dump_module({"subr-docs",
+    [](DumpOut& o) {
+      o.u64(subr_docs.size());
+      for (auto& [s, pos] : subr_docs) { o.val(s->sym); o.i64(pos); }
+    },
+    [](DumpIn& in) {
+      extern Value primitive_function(std::string_view name);
+      subr_docs.clear();
+      uint64_t n = in.u64();
+      for (uint64_t i = 0; i < n && !in.bad; ++i) {
+        Value sym = in.val();
+        int64_t pos = in.i64();
+        Value f = primitive_function(symbol_name(sym));
+        if (subrp(f)) subr_docs[xsubr(f)] = pos;
+      }
+    }});
   defvar_lisp("internal-doc-file-name", Qnil);
   defvar_lisp("build-files", Qnil);
   defvar_lisp("text-quoting-style", Qnil);
@@ -131,6 +150,7 @@ EL_INIT(init_doc) {
     char buf[65536];
     for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) all.append(buf, size_t(n));
     close(fd);
+    pdump_note_file(path);
     // Vbuild_files: the object files of this build (buildobj.h), used by
     // help-C-file-name to pick a primitive's source file. This is GNU
     // Emacs's list for an X/GTK build, whose etc/DOC we read.

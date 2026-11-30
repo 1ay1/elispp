@@ -231,6 +231,21 @@ Value obarray_count(Value ob) { return make_fixnum(int64_t(obarray_arg(ob)->coun
 void obarray_symbols(Value ob, GcVec& out) {
   obarray_arg(ob)->each([&](Value v) { out.push_back(v); });
 }
+// Snapshot (dump/pdump.cpp): the exact bucket layout, so mapatoms order
+// survives a restore. Each bucket is oldest-first.
+int obarray_bits(Value ob) { return obarray_arg(ob)->bits; }
+void obarray_buckets(Value ob, std::vector<std::vector<Value>>* out) { *out = obarray_arg(ob)->buckets; }
+void obarray_set_buckets(Value ob, int bits, std::vector<std::vector<Value>>&& buckets) {
+  Obarray* o = obarray_arg(ob);
+  o->bits = bits;
+  o->buckets = std::move(buckets);
+  o->count = 0;
+  for (auto& b : o->buckets) o->count += b.size();
+}
+Value make_obarray_object(int bits) { return make_native(PVec::Obarray, new Obarray(bits)); }
+// A symbol object for the restorer: fresh and uninterned (the restorer
+// fills every field).
+Value dump_new_symbol() { return make_symbol_value(alloc_symbol(Qnil)); }
 
 EL_INIT_PRIO(init_obarray_subrs, 10) {
   defvar_lisp("obarray", Vobarray);

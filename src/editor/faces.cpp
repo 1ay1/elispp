@@ -11,6 +11,7 @@
 #include "elispp/elispp.hpp"
 #include "host/frame.hpp"
 #include "prims/defun.hpp"
+#include "dump/dump.hpp"
 
 namespace el {
 
@@ -269,6 +270,9 @@ static Value merge_attr(Value attr, Value v1, Value v2) {
 }
 
 EL_INIT_PRIO(init_faces, 130) {
+  register_dump_module({"faces",
+    [](DumpOut& o) { o.i64(next_face_id); },
+    [](DumpIn& in) { next_face_id = in.i64(); }});
   defvar_lisp("face--new-frame-defaults", funcall_lisp(Q<"make-hash-table">, {Qktest, Qeq}));
   defvar_lisp("face-remapping-alist", Qnil);
   defvar_lisp("face-font-rescale-alist", Qnil);

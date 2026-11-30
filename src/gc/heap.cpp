@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <csetjmp>
 #include <cstdlib>
+#include <string>
+#include <typeinfo>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace el {
@@ -398,6 +401,7 @@ void* gc_alloc_pool(int pool, size_t bytes) {
 void* gc_alloc(size_t bytes) { return gc_alloc_pool(P_VEC_FIRST, bytes); }
 
 void staticpro(Value* p) { static_roots.push_back(p); }
+std::vector<Value*>& gc_static_roots() { return static_roots; }
 
 GcVec::GcVec() : prev(nullptr), next(gcvec_head) {
   if (gcvec_head) gcvec_head->prev = this;
@@ -461,6 +465,34 @@ void garbage_collect() {
   gc_bytes_since = 0;
   gc_threshold = std::max<uint64_t>(64ull << 20, live_bytes);
   gc_inhibit = false;
+}
+
+// Debug: after a GC, count live objects by kind / vector type / native
+// C++ type (typeid name). Used to scope the startup snapshot.
+std::vector<std::pair<std::string, int64_t>> heap_census() {
+  garbage_collect();
+  std::unordered_map<std::string, int64_t> n;
+  auto vec = [&](VecLike* v) {
+    std::string k = "vec:" + std::to_string(int(v->type));
+    if (v->type >= PVec::HashTable && v->type != PVec::Bignum && v->type != PVec::BoolVector &&
+        v->type != PVec::SubCharTable) {
+      NativeBox* b = static_cast<NativeBox*>(v);
+      if (b->obj) k += std::string(" ") + typeid(*b->obj).name();
+    }
+    ++n[k];
+  };
+  static const char* names[] = {"cons", "float", "symbol", "string"};
+  for (int p = 0; p < N_POOLS; ++p)
+    for (Block* b : pools[p].blocks)
+      for (uint32_t i = 0; i < b->nobjs; ++i)
+        if (b->alloc[i / 64] & (uint64_t(1) << (i % 64))) {
+          char* o = b->first + size_t(i) * b->objsize;
+          if (b->kind == K_VEC) vec(reinterpret_cast<VecLike*>(o));
+          else ++n[names[b->kind]];
+        }
+  for (BlockHdr* h : large_objects) vec(reinterpret_cast<VecLike*>(h->first));
+  n["_live_bytes"] = int64_t(live_bytes);
+  return {n.begin(), n.end()};
 }
 
 }  // namespace el

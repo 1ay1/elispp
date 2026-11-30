@@ -21,6 +21,7 @@
 #include "editor/buffer.hpp"
 #include "editor/textprop.hpp"
 #include "prims/charset.hpp"
+#include "dump/dump.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -1143,6 +1144,47 @@ void mark_coding_roots(Tracer& t) {
 static Value coding_root_holder = Qnil;
 
 EL_INIT_PRIO(init_coding, 40) {
+  // Snapshot: every coding system, the name index, category bindings and
+  // priorities. coding_priority & co are staticpro roots (restored
+  // generically); mb_cache is rebuilt on demand.
+  register_dump_module({"codings",
+    [](DumpOut& o) {
+      o.u64(codings.size());
+      for (auto& c : codings) {
+        o.val(c.name); o.val(c.base); o.val(c.plist); o.val(c.aliases); o.val(c.spec_type);
+        o.u8(uint8_t(c.type)); o.i64(c.eol);
+        o.u8(uint8_t(c.bom | c.big_endian << 1 | c.for_unibyte << 2));
+        o.val(c.charset_list); o.val(c.iso_initial); o.val(c.iso_request); o.val(c.iso_usage);
+        o.i64(c.iso_flags); o.val(c.bom_auto); o.val(c.subsidiaries);
+        o.val(c.ccl_decoder); o.val(c.ccl_encoder);
+      }
+      o.u64(coding_index.size());
+      for (auto& [bits, i] : coding_index) { o.val(Value{bits}); o.u64(i); }
+      for (int p : coding_priorities) o.u64(uint64_t(p));
+    },
+    [](DumpIn& in) {
+      codings.clear();
+      coding_index.clear();
+      mb_cache.clear();
+      uint64_t n = in.u64();
+      for (uint64_t i = 0; i < n && !in.bad; ++i) {
+        Coding c{};
+        c.name = in.val(); c.base = in.val(); c.plist = in.val(); c.aliases = in.val(); c.spec_type = in.val();
+        c.type = CodingType(in.u8()); c.eol = int8_t(in.i64());
+        uint8_t fl = in.u8();
+        c.bom = fl & 1; c.big_endian = fl & 2; c.for_unibyte = fl & 4;
+        c.charset_list = in.val(); c.iso_initial = in.val(); c.iso_request = in.val(); c.iso_usage = in.val();
+        c.iso_flags = in.i64(); c.bom_auto = in.val(); c.subsidiaries = in.val();
+        c.ccl_decoder = in.val(); c.ccl_encoder = in.val();
+        codings.push_back(c);
+      }
+      uint64_t ni = in.u64();
+      for (uint64_t i = 0; i < ni && !in.bad; ++i) {
+        Value sym = in.val();
+        coding_index[sym.bits] = size_t(in.u64());
+      }
+      for (int& p : coding_priorities) p = int(in.u64());
+    }});
   staticpro(&coding_priority);
   staticpro(&charset_list_cache);
   staticpro(&charset_list_cache_key);

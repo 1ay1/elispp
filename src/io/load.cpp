@@ -17,6 +17,7 @@
 #include "io/reader.hpp"
 #include "editor/buffer.hpp"
 #include "prims/defun.hpp"
+#include "dump/dump.hpp"
 #include "prims/strings.hpp"
 
 namespace el {
@@ -336,6 +337,7 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
     if (noerror) return Qnil;
     xsignal2(Qfile_error, make_string_auto("Opening input file"), make_string_auto(path));
   }
+  pdump_note_file(path);
   Value pathv = make_string_auto(path);
   GcRoot keep(pathv);
   static const bool trace = std::getenv("ELISPP_TRACE_LOAD") != nullptr;
@@ -851,6 +853,7 @@ EL_INIT(init_load) {
   });
   DEFUN("getenv-internal", (Str var, Opt<Value> env) -> Value {
     std::string v = str(var);
+    if (!env || nilp(*env)) pdump_note_env(v);
     for (Value l = env ? *env : find_symbol_value(Q<"process-environment">); consp(l); l = XCDR(l)) {
       if (!stringp(XCAR(l))) continue;
       std::string e = str(XCAR(l));
@@ -901,6 +904,13 @@ EL_INIT(init_load) {
   });
   DEFUN("emacs-pid", () -> int64_t { return getpid(); });
   DEFUN("garbage-collect", () -> Value { garbage_collect(); return Qnil; });
+  DEFUN("elispp--heap-census", () -> Value {
+    extern std::vector<std::pair<std::string, int64_t>> heap_census();
+    Value r = Qnil;
+    GcRoot keep(r);
+    for (auto& [k, n] : heap_census()) r = cons(cons(make_string_auto(k), make_fixnum(n)), r);
+    return r;
+  });
   DEFUN("garbage-collect-maybe", (Value f) -> Value { return Qnil; });
   DEFUN("memory-use-counts", () -> Value { return list({make_fixnum(0), make_fixnum(0), make_fixnum(0)}); });
   DEFUN("purecopy", (Value x) -> Value { return x; });

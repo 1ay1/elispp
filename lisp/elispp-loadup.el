@@ -32,7 +32,11 @@
     "textmodes/fill" "newcomment" "replace" "emacs-lisp/tabulated-list" "buff-menu"
     "progmodes/elisp-mode" "emacs-lisp/float-sup" "vc/vc-hooks" "vc/ediff-hook"
     "uniquify" "electric" "paren" "emacs-lisp/shorthands" "emacs-lisp/eldoc"
-    "emacs-lisp/cconv" "tooltip" "international/iso-transl" "emacs-lisp/rmc"))
+    "emacs-lisp/cconv" (cus-start) "tooltip" "international/iso-transl" "emacs-lisp/rmc"))
+
+;; loadup.el: (dlet ((cus-start--preload t)) (load "cus-start")), which
+;; gives the C variables their custom types and standard-value.
+(defvar cus-start--preload)
 
 (defvar macroexp--pending-eager-loads)
 
@@ -51,7 +55,9 @@
       (message-log-max (and elispp-loadup-verbose message-log-max)))
   (dolist (f elispp-loadup-files)
     (condition-case err
-        (load f nil t)
+        (if (equal f '(cus-start))
+            (let ((cus-start--preload t) (dump-mode "pdump")) (load "cus-start" nil t))
+          (load f nil t))
       (error
        (push (cons f err) elispp-loadup-failures)
        (when elispp-loadup-verbose

@@ -256,6 +256,41 @@ void hash_table_substitute(Value hv, Value ph, Value obj) {
 // Helpers for C++ subsystems (src/libs/json.cpp).
 Value make_equal_hash_table() { return new_hash_table({Qequal, Qnil, Qnil, 2}, Qnil); }
 Value make_eq_hash_table() { return new_hash_table({Qeq, Qnil, Qnil, 0}, Qnil); }
+
+// ---------------------------------------------------------------- snapshot
+// dump/pdump.cpp: a table is described by its test, weakness and live
+// entries in insertion order; restoring re-inserts them so hashes are
+// recomputed (eq hashes are addresses, which differ in a new process).
+void hash_table_dump_header(Value h, Value* test_name, Value* cmp, Value* hfn, int* kind, Value* weak) {
+  HashTable* t = native_of<HashTable>(h);
+  *test_name = t->test.name;
+  *cmp = t->test.cmp_fn;
+  *hfn = t->test.hash_fn;
+  *kind = t->test.kind;
+  *weak = t->weakness;
+}
+void hash_table_dump_entries(Value h, std::vector<Value>* kv) {
+  HashTable* t = native_of<HashTable>(h);
+  for (size_t i = 0; i < t->keys.size(); ++i)
+    if (!(t->keys[i] == Qunbound)) { kv->push_back(t->keys[i]); kv->push_back(t->vals[i]); }
+}
+Value hash_table_restore_shell(Value test_name, Value cmp, Value hfn, int kind, Value weak) {
+  return new_hash_table({test_name, cmp, hfn, kind}, weak);
+}
+void hash_table_set_test(Value h, Value test_name, Value cmp, Value hfn, int kind, Value weak) {
+  HashTable* t = native_of<HashTable>(h);
+  t->test = {test_name, cmp, hfn, kind};
+  t->weakness = weak;
+  t->weak_kind = nilp(weak) ? 0 : weak == Q<"key"> ? 1 : weak == Q<"value"> ? 2 : weak == Q<"key-or-value"> ? 3 : 4;
+}
+// Re-insert entries; user-defined tests call Lisp, so they are hashed with
+// the table's own functions (all objects exist by then).
+void hash_table_restore_entries(Value h, const std::vector<Value>& kv) {
+  HashTable* t = native_of<HashTable>(h);
+  t->keys.clear(); t->vals.clear(); t->hashes.clear(); t->buckets.clear(); t->free_slots.clear();
+  t->count = 0;
+  for (size_t i = 0; i + 1 < kv.size(); i += 2) t->put(kv[i], kv[i + 1]);
+}
 Value hash_table_get(Value h, Value k, Value dflt) {
   HashTable* t = native_of<HashTable>(h);
   int64_t i = t->lookup(k);

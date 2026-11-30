@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <vector>
 #include "editor/buffer.hpp"
+#include "dump/dump.hpp"
 #include "prims/chartab.hpp"
 #include "prims/defun.hpp"
 
@@ -369,6 +370,22 @@ static bool find_automatic_composition(int64_t pos, int64_t limit, int64_t backl
 }
 
 EL_INIT(init_composite) {
+  register_dump_module({"compositions",
+    [](DumpOut& o) {
+      o.i64(n_compositions);
+      o.u64(comps.size());
+      for (auto& c : comps) { o.val(c.key); o.i64(c.method); o.i64(c.width); }
+    },
+    [](DumpIn& in) {
+      n_compositions = in.i64();
+      comps.clear();
+      uint64_t n = in.u64();
+      for (uint64_t i = 0; i < n && !in.bad; ++i) {
+        Comp c;
+        c.key = in.val(); c.method = int(in.i64()); c.width = in.i64();
+        comps.push_back(c);
+      }
+    }});
   staticpro(&composition_table);
   staticpro(&gstring_hash_table);
   staticpro(&gstring_work);

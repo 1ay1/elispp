@@ -409,6 +409,15 @@ void blv_set(Symbol* s, Value v, bool bindflag) {
 }
 Value blv_default(Symbol* s) { return blv_of(s)->default_value; }
 void blv_set_default(Symbol* s, Value v) { blv_of(s)->default_value = v; }
+// Snapshot: a Localized symbol is (default, local-if-set); restoring makes
+// a fresh Blv for it.
+bool blv_dump_local_if_set(Symbol* s) { return blv_of(s)->local_if_set; }
+void blv_restore(Symbol* s, Value dflt, bool local_if_set) {
+  Blv* b = new Blv{dflt, local_if_set};
+  all_blvs.push_back(b);
+  s->redirect = Redirect::Localized;
+  s->fwd = b;
+}
 bool blv_has_local_binding(Symbol* s) { return !nilp(current_buffer_v) && !nilp(local_cell(cur(), s)); }
 bool blv_is_auto_local(Symbol* s) { return blv_of(s)->local_if_set; }
 // eval.c SPECPDL_LET_LOCAL unwinding: restore the value in BUF, but only if

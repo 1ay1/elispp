@@ -1,6 +1,7 @@
 // prims/charset.cpp — charsets: code spaces, offset/map/subset/superset
 // methods, unification, map files from etc/charsets (like charset.c).
 #include "prims/charset.hpp"
+#include "dump/dump.hpp"
 #include <cstdio>
 #include <fstream>
 namespace el { bool read_file(const std::string& path, std::string* out); }   // io/load.cpp
@@ -423,6 +424,62 @@ static void builtin(const char* n, int64_t dim, std::initializer_list<int64_t> s
 }
 
 EL_INIT_PRIO(init_charsets, 38) {
+  // Snapshot: charsets (in id order), the symbol index (aliases), the
+  // iso/emacs-mule tables, priorities. Maps reload lazily on demand.
+  register_dump_module({"charsets",
+    [](DumpOut& o) {
+      o.u64(charsets.size());
+      for (auto& c : charsets) {
+        o.val(c->name); o.val(c->plist);
+        o.i64(c->id); o.i64(c->dimension);
+        for (int64_t x : c->code_space) o.i64(x);
+        o.i64(c->min_code); o.i64(c->max_code); o.i64(c->code_offset);
+        o.u8(uint8_t(c->ascii_compatible | c->supplementary << 1 | c->unified << 2 | c->iso_chars_96 << 3));
+        o.i64(c->iso_final); o.i64(c->iso_revision); o.i64(c->emacs_mule_id);
+        o.u8(uint8_t(c->method));
+        o.val(c->map_name); o.val(c->unify_map); o.val(c->subset); o.val(c->superset);
+      }
+      std::vector<std::pair<Value, size_t>> idx;
+      for (auto& [bits, cs] : charset_index)
+        for (size_t i = 0; i < charsets.size(); ++i)
+          if (charsets[i].get() == cs) idx.push_back({Value{bits}, i});
+      o.u64(idx.size());
+      for (auto& [sym, i] : idx) { o.val(sym); o.u64(i); }
+      o.val(charset_priority);
+      o.val(charset_non_preferred_head);
+    },
+    [](DumpIn& in) {
+      charsets.clear();
+      charset_index.clear();
+      std::memset(iso_charset_table, 0, sizeof iso_charset_table);
+      std::memset(emacs_mule_charset, 0, sizeof emacs_mule_charset);
+      uint64_t n = in.u64();
+      for (uint64_t i = 0; i < n && !in.bad; ++i) {
+        auto c = std::make_unique<Charset>();
+        c->name = in.val(); c->plist = in.val();
+        c->id = in.i64(); c->dimension = in.i64();
+        for (int64_t& x : c->code_space) x = in.i64();
+        c->min_code = in.i64(); c->max_code = in.i64(); c->code_offset = in.i64();
+        uint8_t fl = in.u8();
+        c->ascii_compatible = fl & 1; c->supplementary = fl & 2; c->unified = fl & 4; c->iso_chars_96 = fl & 8;
+        c->iso_final = in.i64(); c->iso_revision = in.i64(); c->emacs_mule_id = in.i64();
+        c->method = CharsetMethod(in.u8());
+        c->map_name = in.val(); c->unify_map = in.val(); c->subset = in.val(); c->superset = in.val();
+        Charset* cs = c.get();
+        charsets.push_back(std::move(c));
+        if (cs->iso_final >= 0 && cs->dimension >= 1 && cs->dimension <= 3)
+          iso_charset_table[cs->dimension - 1][cs->iso_chars_96][cs->iso_final & 127] = cs;
+        if (cs->emacs_mule_id >= 0 && cs->emacs_mule_id < 256) emacs_mule_charset[cs->emacs_mule_id] = cs;
+      }
+      uint64_t ni = in.u64();
+      for (uint64_t i = 0; i < ni && !in.bad; ++i) {
+        Value sym = in.val();
+        uint64_t k = in.u64();
+        if (k < charsets.size()) charset_index[sym.bits] = charsets[k].get();
+      }
+      charset_priority = in.val();
+      charset_non_preferred_head = in.val();
+    }});
   staticpro(&charset_priority);
   defvar_lisp("charset-list", Qnil);
   defvar_lisp("charset-map-path", Qnil);

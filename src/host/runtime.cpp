@@ -7,9 +7,11 @@
 #include <functional>
 #include <string>
 #include "compiler/compiler.hpp"
+#include "dump/dump.hpp"
 #include "editor/buffer.hpp"
 #include "host/frame.hpp"
 #include "elispp/elispp.hpp"
+#include "dump/dump.hpp"
 #include "io/print.hpp"
 #include "io/reader.hpp"
 #include "prims/defun.hpp"
@@ -147,16 +149,26 @@ int Runtime::run(const std::function<int()>& body) {
 }
 
 std::vector<std::string> Runtime::bootstrap() {
+  // Startup snapshot (dump/pdump.cpp): record the init-time heap, then try
+  // to restore the post-loadup state instead of evaluating ~117 files.
+  el::pdump_note_preload();
+  el::PdumpKey key{opt_.lisp_dir, opt_.extra_load_path};
   // normal-top-level's subdirs.el pass (startup.el), which native runs skip:
   // each subdirs.el adds its subdirectories right after its own directory.
   Value dumped_load_path = el::default_value(el::Qload_path);
   GcRoot kdl(dumped_load_path);
+  if (el::pdump_restore(key)) {
+    // The snapshot holds the expanded load-path (native mode's value).
+    if (opt_.run_startup) el::set_default(el::Qload_path, dumped_load_path);
+    return {};
+  }
   {
     std::vector<std::string> dirs;
     std::function<void(const std::string&)> add_tree = [&](const std::string& dir) {
       dirs.push_back(dir);
       std::string text;
       if (!el::read_file(dir + "/subdirs.el", &text)) return;
+      el::pdump_note_file(dir + "/subdirs.el");
       size_t k = text.find("(normal-top-level-add-to-load-path");
       if (k == std::string::npos) return;
       size_t open = text.find("'(", k);
@@ -181,6 +193,8 @@ std::vector<std::string> Runtime::bootstrap() {
   for (const char* f : {"emacs-lisp/debug-early", "emacs-lisp/byte-run", "emacs-lisp/backquote", "subr"})
     funcall_lisp(Q<"load">, {make_string_auto(f), Qnil, Qt});
   funcall_lisp(Q<"load">, {make_string_auto(std::string(ELISPP_LISP_DIR) + "/elispp-loadup.el"), Qnil, Qt});
+  // Save the snapshot only when loadup was clean.
+  if (nilp(find_symbol_value(Q<"elispp-loadup-failures">))) el::pdump_save(key);
   // A dumped Emacs starts with load_path_default (lisp/ only) and lets
   // normal-top-level add the subdirs; keep the expanded path only when
   // startup.el won't run (native --bootstrap mode).

@@ -52,6 +52,24 @@ Where the speed comes from:
 * **Non-local exits** are zero-cost C++ exceptions. `catch`, `condition-case`
   and `handler-bind` share one Emacs-style handler stack.
 
+### Startup
+
+`elispp -Q --batch --eval 1` takes about **35 ms** (GNU Emacs: ~40 ms). Like
+Emacs's pdumper, elispp saves the heap after loading the ~117 preloaded files
+and restores it on later starts (`src/dump/pdump.cpp`). The first run builds
+the snapshot (~170 ms). It is stored in
+`$XDG_CACHE_HOME/elispp/loadup-HASH.dump` (default `~/.cache/elispp/`) and
+rebuilt automatically when the binary, the load path, any preloaded file, or
+an environment variable loadup read changes. Variables that loadup never
+touched (`process-environment`, `exec-path`, user names ...) keep each
+process's own values.
+
+* `ELISPP_SNAPSHOT=0` disables it, `ELISPP_SNAPSHOT_FILE=path` overrides the
+  location, and `ELISPP_SNAPSHOT_VERBOSE=1` reports writes, restores and why
+  a snapshot was ignored.
+* `ELISPP_TRACE_LOAD=t` prints per-file load time and splits it into read
+  vs eval.
+
 ## Type-theoretic core
 
 `src/core/types.hpp` puts a static type layer over dynamically typed Values:

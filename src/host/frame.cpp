@@ -4,6 +4,7 @@
 #include "elispp/elispp.hpp"
 #include "host/window.hpp"
 #include "prims/defun.hpp"
+#include "dump/dump.hpp"
 
 namespace el {
 
@@ -70,6 +71,9 @@ static Value frame_param(FrameObj* f, Value key) {
 }
 
 EL_INIT_PRIO(init_frames, 120) {
+  register_dump_module({"frames",
+    [](DumpOut& o) { o.i64(frame_counter); },
+    [](DumpIn& in) { frame_counter = in.i64(); }});
   staticpro(&all_frames);
   staticpro(&the_batch_frame);
   defvar_lisp("default-frame-alist", Qnil);
