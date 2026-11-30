@@ -51,11 +51,12 @@ struct ProcObj final : NativeObj {
   bool stopped_listener = false;
   bool nonblocking_client = false;   // made with :nowait (process.c is_non_blocking_client)
   Value tls_boot_parameters = Qnil;  // (TYPE . PROPLIST) for a :nowait TLS connection
+  Value pending_addrinfos = Qnil;    // :nowait connect: addresses left to try (status (connect . ADDRINFOS))
   struct TlsSession* tls = nullptr;  // libs/gnutls_tls.cpp
   ~ProcObj() override;
   void trace(Tracer& t) override {
     for (Value v : {name, command, buffer, mark, filter, sentinel, plist, coding, stderr_target, contact, log,
-                    datagram_address, encode_coding, tls_boot_parameters})
+                    datagram_address, encode_coding, tls_boot_parameters, pending_addrinfos})
       t.mark(v);
   }
 };

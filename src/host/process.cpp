@@ -87,6 +87,7 @@ static ProcObj* get_process(Value name) {
 }
 
 std::string process_print_desc(Value p) { return "#<process " + std::string(xstring(native_of<ProcObj>(p)->name)->sv()) + ">"; }
+Value process_name_value(Value p) { return native_of<ProcObj>(p)->name; }
 
 // ------------------------------------------------------------ helpers
 static std::string str(Value s) { return std::string(xstring(s)->sv()); }
@@ -1132,7 +1133,7 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("process-exit-status", (Value p) -> int64_t {
     ProcObj* x = proc(p);
     reap_children();
-    return x->status == ProcObj::St::Exit || x->status == ProcObj::St::Signal ? x->code : 0;
+    return x->status == ProcObj::St::Exit || x->status == ProcObj::St::Signal || x->status == ProcObj::St::Failed ? x->code : 0;
   });
   DEFUN("process-live-p", (Value p) -> Value {
     if (!pvecp(p, PVec::Process)) return Qnil;
@@ -1278,8 +1279,10 @@ EL_INIT_PRIO(init_process, 150) {
       return x->self;
     }
     if (x->in_fd >= 0) {
-      if (x->in_fd == x->out_fd) shutdown(x->in_fd, SHUT_WR);
-      else close(x->in_fd);
+      // process.c: network connections (and socketpairs) are shut down for
+      // writing so the peer sees EOF; the duplicated read fd stays open.
+      if (x->in_fd == x->out_fd || x->kind == ProcObj::Kind::Network) shutdown(x->in_fd, SHUT_WR);
+      if (x->in_fd != x->out_fd) close(x->in_fd);
       x->in_fd = -1;
     }
     return x->self;

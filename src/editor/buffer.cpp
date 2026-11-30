@@ -743,6 +743,14 @@ Value read_from_buffer(Value stream) {
 EL_INIT_PRIO(init_buffers, 30) {
   staticpro(&current_buffer_v);
   staticpro(&buffer_list);
+  // buffer.c syms_of_buffer symbol properties.
+  put(Q<"kill-buffer-hook">, Q<"permanent-local">, Qt);
+  put(Q<"vertical-scroll-bar">, Q<"choice">, list({Qnil, Qt, Q<"left">, Q<"right">}));
+  put(Q<"fraction">, Q<"range">, cons(make_float(0.0), make_float(1.0)));
+  put(Q<"overwrite-mode">, Q<"choice">, list({Qnil, Q<"overwrite-mode-textual">, Q<"overwrite-mode-binary">}));
+  put(Q<"protected-field">, Qerror_conditions, list({Q<"protected-field">, Qerror}));
+  put(Q<"protected-field">, Qerror_message, make_string_auto("Attempt to modify a protected field"));
+  put(Q<"erase-buffer">, Q<"disabled">, Qt);
   current_buffer_v = new_buffer(make_string_auto("*scratch*"));
   new_buffer(make_string_auto(" *Minibuf-0*"));
   new_buffer(make_string_auto("*Messages*"));

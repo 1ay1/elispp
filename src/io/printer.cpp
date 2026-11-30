@@ -35,6 +35,7 @@ std::string overlay_print_desc(Value o);
 std::string frame_print_desc(Value f);
 std::string window_print_desc(Value w);
 std::string process_print_desc(Value p);
+Value process_name_value(Value p);
 std::string window_config_print_desc(Value c);
 bool bool_vector_p(Value v);
 int64_t bool_vector_size(Value v);
@@ -461,7 +462,14 @@ struct Printer {
       case PVec::Overlay: str(overlay_print_desc(obj)); return;
       case PVec::Frame: str(frame_print_desc(obj)); return;
       case PVec::Window: str(window_print_desc(obj)); return;
-      case PVec::Process: str(process_print_desc(obj)); return;
+      case PVec::Process:
+        // print.c: without escaping, a process prints as its bare name.
+        if (!escapeflag) {
+          print_string_raw(process_name_value(obj));
+          return;
+        }
+        str(process_print_desc(obj));
+        return;
       case PVec::Lib: str(native_of<LibObj>(obj)->print_desc()); return;
       case PVec::Obarray: str("#<obarray n=" + std::to_string(xfixnum(obarray_count(obj))) + ">"); return;
       default: {

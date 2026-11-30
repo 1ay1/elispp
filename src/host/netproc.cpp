@@ -301,6 +301,7 @@ static void server_accept_connection(Value server) {
 
 // ------------------------------------------------------------ connecting
 // Try each (PROTOCOL . ADDRESS) in ADDRINFOS; set up P's socket.
+static int last_connect_errno = 0;
 static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bool nowait) {
   int s = -1, xerrno = 0, family = AF_UNSPEC;
   USockaddr sa;
@@ -332,10 +333,10 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof optval);
       }
       if (::bind(s, &sa.sa, addrlen) != 0) {
-        xerrno = errno;
+        // process.c: report_file_error, no further addresses are tried.
+        int e = errno;
         close(s);
-        s = -1;
-        continue;
+        xsignal2(Qfile_error, make_string_auto("Cannot bind server socket"), make_string_auto(strerror(e)));
       }
       // A port of 0 means the kernel chose one: report it back.
       if (family == AF_INET || family == AF_INET6) {
@@ -349,10 +350,9 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
         }
       }
       if (socktype != SOCK_DGRAM && listen(s, p->backlog) != 0) {
-        xerrno = errno;
+        int e = errno;
         close(s);
-        s = -1;
-        continue;
+        xsignal2(Qfile_error, make_string_auto("Cannot listen on server socket"), make_string_auto(strerror(e)));
       }
       break;
     }
@@ -360,7 +360,12 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
     do ret = ::connect(s, &sa.sa, addrlen);
     while (ret < 0 && errno == EINTR);
     if (ret == 0) break;
-    if (nowait && errno == EINPROGRESS) break;
+    if (nowait && errno == EINPROGRESS) {
+      // process.c: the remaining addresses are kept in the status so a
+      // failed asynchronous connect can try the next one.
+      p->pending_addrinfos = XCDR(addrinfos);
+      break;
+    }
     xerrno = errno;
     close(s);
     s = -1;
@@ -386,6 +391,7 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
   if (s < 0) {
     const char* err = p->server ? "make server process failed" : "make client process failed";
     if (xerrno == 0) xerrno = EADDRNOTAVAIL;
+    last_connect_errno = xerrno;
     xsignal3(Qfile_error, make_string_auto(err), make_string_auto(strerror(xerrno)), contact);
   }
   p->in_fd = s;
@@ -407,6 +413,19 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
       int err = 0;
       socklen_t elen = sizeof err;
       if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0) err = errno;
+      if (err && consp(q->pending_addrinfos)) {
+        // wait_reading_process_output: deactivate, then connect to the
+        // next address.
+        Value rest = q->pending_addrinfos;
+        GcRoot kr(rest);
+        q->pending_addrinfos = Qnil;
+        tls_deinit(q);
+        if (q->out_fd >= 0) { close(q->out_fd); q->out_fd = -1; }
+        if (q->in_fd >= 0) { close(q->in_fd); q->in_fd = -1; }
+        extern void retry_network_connect(ProcObj*, Value);
+        retry_network_connect(q, rest);
+        return;
+      }
       if (err) {
         q->status = ProcObj::St::Failed;
         q->code = err;
@@ -430,6 +449,21 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
   // process.c connect_network_socket: continue an asynchronous TLS
   // connection with the :tls-parameters.
   if (!nilp(p->tls_boot_parameters) && p->in_fd >= 0 && !p->server) tls_boot_after_connect(p);
+}
+
+void retry_network_connect(ProcObj* p, Value addrinfos) {
+  try {
+    connect_network_socket(p, addrinfos, SOCK_STREAM, true);
+  } catch (LispSignal& e) {
+    // All remaining addresses failed synchronously: the connection fails
+    // with the last error (wait_reading_process_output status (failed ERR)).
+    p->status = ProcObj::St::Failed;
+    p->code = last_connect_errno;
+    p->fail_msg = "failed with code " + std::to_string(last_connect_errno) + "\n";
+    p->status_changed = true;
+    run_sentinel_msg(p, make_string_auto(p->fail_msg));
+    p->status_changed = false;
+  }
 }
 
 static Value lookup_error_msg(Value host, const char* service, int ret) {
