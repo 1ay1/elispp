@@ -529,7 +529,35 @@ EL_INIT_PRIO(init_control, 20) {
     return backtrace_frame_apply(fn, size_t(i));
   });
   DEFUN("backtrace--frames-from-thread", (Value thread) -> Value { return Qnil; });
-  DEFUN("backtrace--locals", (Value n, Opt<Value> base) -> Value { return Qnil; });
+  // eval.c backtrace--locals. Emacs lists the frame's lexical environment
+  // (for interpreted closures) and its dynamic bindings. elispp rebuilds
+  // the first part from the callee's parameter list and the frame's
+  // arguments; bytecode frames have no lexical locals, as in Emacs.
+  DEFUN("backtrace--locals", (Value n, Opt<Value> base) -> Value {
+    int64_t i = backtrace_start(base.value_or(Qnil)) - (fixnump(n) ? xfixnum(n) : 0);
+    if (i < 0 || i >= int64_t(backtrace_depth())) error("Activation frame not found!");
+    BtFrame fr = bt_base[i];
+    Value fn = fr.fn;
+    if (fr.nargs < 0 || !closurep(fn) || nilp(xclosure(fn)->code)) return Qnil;
+    Code* code = xcode(xclosure(fn)->code);
+    if (code->bc || !code->lexical) return Qnil;
+    Value out = Qnil, tail = Qnil;
+    GcRoot keep(out);
+    auto add = [&](Value sym, Value val) {
+      Value cell = cons(cons(sym, val), Qnil);
+      if (nilp(tail)) out = cell; else xcons(tail)->cdr = cell;
+      tail = cell;
+    };
+    int64_t fixed = code->nreq + code->nopt;
+    for (int64_t k = 0; k < fixed && k < int64_t(code->param_syms.size()); ++k)
+      add(code->param_syms[size_t(k)], k < fr.nargs ? fr.args[k] : Qnil);
+    if (code->rest && int64_t(code->param_syms.size()) > fixed) {
+      Value rest = Qnil;
+      for (int64_t k = fr.nargs - 1; k >= fixed; --k) rest = cons(fr.args[k], rest);
+      add(code->param_syms[size_t(fixed)], rest);
+    }
+    return out;
+  });
   DEFUN("backtrace-debug", (Value level, Value flag, Opt<Value> base) -> Value {
     int64_t i = backtrace_start(base.value_or(Qnil)) - (fixnump(level) ? xfixnum(level) : 0);
     if (i >= 0) {

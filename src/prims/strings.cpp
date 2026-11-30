@@ -333,7 +333,11 @@ Value Fformat(Value* args, int64_t n, bool message) {
     switch (conv) {
       case 's':
       case 'S': {
-        Value s = (conv == 's' && stringp(arg)) ? arg : prin1_to_string(arg, conv == 's');
+        // editfns.c styled_format: %s of a symbol is its name, unaffected by
+        // print-gensym.
+        Value s = (conv == 's' && stringp(arg)) ? arg
+                  : (conv == 's' && symbolp(arg)) ? xsymbol(arg)->name
+                                                    : prin1_to_string(arg, conv == 's');
         if (prec >= 0 && prec < xstring(s)->size) s = Fsubstring(s, make_fixnum(0), make_fixnum(prec));
         int64_t w = xstring(s)->size;
         if (width > w && !minus) { out.append(size_t(width - w), ' '); out_chars += width - w; }

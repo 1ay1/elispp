@@ -324,6 +324,9 @@ struct Printer {
   void print_symbol(Value obj) {
     std::string_view name = symbol_name(obj);
     if (!escapeflag) {
+      // print.c: the #: and ## prefixes do not depend on escaping.
+      if (gensym && xsymbol(obj)->interned != 1) str("#:");
+      else if (name.empty()) { str("##"); return; }
       // Unibyte symbol names print their bytes as raw-byte chars.
       String* ns = xstring(xsymbol(obj)->name);
       if (!ns->multibyte()) {
