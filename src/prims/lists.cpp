@@ -159,11 +159,16 @@ static int value_cmp(Value a, Value b, int depth) {
 tail:
   if (a == b) return 0;
   {
-    // fns.c value_cmp: symbols with position compare by their bare symbol.
+    // fns.c value_cmp: two symbols with position compare by their bare
+    // symbols; a symbol with position and anything else only when
+    // symbols-with-pos-enabled (otherwise type-mismatch).
     extern bool symbol_with_pos_p(Value);
     extern Value symbol_with_pos_sym(Value);
-    if (symbol_with_pos_p(a)) a = symbol_with_pos_sym(a);
-    if (symbol_with_pos_p(b)) b = symbol_with_pos_sym(b);
+    bool pa = symbol_with_pos_p(a), pb = symbol_with_pos_p(b);
+    if ((pa && pb) || symbols_with_pos_enabled_flag) {
+      if (pa) a = symbol_with_pos_sym(a);
+      if (pb) b = symbol_with_pos_sym(b);
+    }
     if (a == b) return 0;
   }
   if (numberp(a) && numberp(b)) {
