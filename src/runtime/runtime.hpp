@@ -113,12 +113,16 @@ struct HandlerState {
   int64_t depth;
   HandlerState() : spec(specpdl.size()), hand(handlers.size()), bt(bt_top), sp(vm_sp), depth(lisp_eval_depth) {}
   void restore() const {
-    // Like Emacs's unwind_to_catch: drop handlers, then run unwind forms.
-    handlers.resize(hand);
+    // eval.c unwind_to_catch: pop handlers down to (but not including) the
+    // catching one, run the unwind forms, then pop it. A signal or throw
+    // from an unwind form can thus still reach this handler; the caller's
+    // try block re-enters through the new exception.
+    if (handlers.size() > hand + 1) handlers.resize(hand + 1);
     bt_top = bt;
     vm_sp = sp;
     lisp_eval_depth = depth;
     unbind_to(spec);
+    handlers.resize(hand);
   }
 };
 

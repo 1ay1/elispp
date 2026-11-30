@@ -229,6 +229,16 @@ static void unwind_inline(VmState& st, size_t keep) {
 }
 
 static void resume_at(VmState& st, size_t i, Value v) {
+  GcRoot kv(v);
+  // eval.c unwind_to_catch: unbind down to each handler in turn while it
+  // is still on the handler list, so an unwind form that signals (or
+  // throws) can be caught by the condition-case being resumed, or by an
+  // inner one. A signal here propagates to NBytecode::run's retry loop.
+  for (size_t j = st.hs.size(); j-- > i;) {
+    if (handlers.size() > st.hs[j].ghand + 1) handlers.resize(st.hs[j].ghand + 1);
+    unbind_to(st.hs[j].spec);
+    if (j > i) st.hs.resize(j);
+  }
   BcHandler h = st.hs[i];
   st.hs.resize(i);
   st.frames.resize(h.nframes);
@@ -236,7 +246,6 @@ static void resume_at(VmState& st, size_t i, Value v) {
   bt_top = h.bt;
   lisp_eval_depth = h.depth;
   vm_sp = h.frame_top;
-  unbind_to(h.spec);
   st.code = h.code;
   st.frame_top = h.frame_top;
   st.sp = h.sp + 1;
@@ -673,26 +682,46 @@ Value NBytecode::run(Node* n_, Frame* f) {
   // arguments were specbound by invoke_code and the stack starts empty.
   st.sp = f->slots + code->nparams - 1;
   st.frame_top = vm_sp;
+  // Index of the handler in ST that catches the exception, or -1.
+  auto find_throw = [&](LispThrow& t) {
+    size_t i = st.hs.size();
+    while (i-- > 0)
+      if (st.hs[i].is_catch && st.hs[i].tag == t.tag) break;
+    return i;
+  };
+  auto find_signal = [&](LispSignal& e) {
+    Value conditions = get(e.sym, Qerror_conditions);
+    size_t i = st.hs.size();
+    while (i-- > 0)
+      if (!st.hs[i].is_catch && st.hs[i].ghand == e.target && error_matches(conditions, st.hs[i].tag)) break;
+    return i;
+  };
   for (;;) {
+    size_t i;
+    Value v = Qnil;
     try {
       return exec(st);
     } catch (LispThrow& t) {
-      size_t i = st.hs.size();
-      while (i-- > 0)
-        if (st.hs[i].is_catch && st.hs[i].tag == t.tag) break;
-      if (i == size_t(-1)) { unwind_inline(st, 0); throw; }
-      Value v = t.value;
-      GcRoot keep(v);
-      resume_at(st, i, v);
+      if ((i = find_throw(t)) == size_t(-1)) { unwind_inline(st, 0); throw; }
+      v = t.value;
     } catch (LispSignal& e) {
-      Value conditions = get(e.sym, Qerror_conditions);
-      size_t i = st.hs.size();
-      while (i-- > 0)
-        if (!st.hs[i].is_catch && st.hs[i].ghand == e.target && error_matches(conditions, st.hs[i].tag)) break;
-      if (i == size_t(-1)) { unwind_inline(st, 0); throw; }
-      Value err = e.err();
-      GcRoot keep(err);
-      resume_at(st, i, err);
+      if ((i = find_signal(e)) == size_t(-1)) { unwind_inline(st, 0); throw; }
+      v = e.err();
+    }
+    // Resume outside the catch clauses: unwind forms run by resume_at may
+    // themselves signal or throw to a handler of this frame.
+    for (;;) {
+      GcRoot kv(v);
+      try {
+        resume_at(st, i, v);
+        break;
+      } catch (LispThrow& t) {
+        if ((i = find_throw(t)) == size_t(-1)) { unwind_inline(st, 0); throw; }
+        v = t.value;
+      } catch (LispSignal& e) {
+        if ((i = find_signal(e)) == size_t(-1)) { unwind_inline(st, 0); throw; }
+        v = e.err();
+      }
     }
   }
 }

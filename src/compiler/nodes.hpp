@@ -260,14 +260,26 @@ struct NCatch : Node {
     Value tag = EV(n->tag, f);
     HandlerState st;
     handlers.push_back({Handler::Catch, tag, Qnil});
+    Value result = Qnil;
     try {
       Value v = EV(n->body, f);
       handlers.resize(st.hand);
       return v;
     } catch (LispThrow& t) {
       if (!(t.tag == tag)) throw;
-      st.restore();
-      return t.value;
+      result = t.value;
+    }
+    // Unwind outside the catch clause: an unwind form may throw to TAG
+    // again (eval.c unwind_to_catch keeps the catch live meanwhile).
+    for (;;) {
+      GcRoot kr(result);
+      try {
+        st.restore();
+        return result;
+      } catch (LispThrow& t) {
+        if (!(t.tag == tag)) { handlers.resize(st.hand); throw; }
+        result = t.value;
+      }
     }
   END_EV
 };
@@ -312,16 +324,36 @@ struct NCondCase : Node {
     HandlerState st;
     handlers.push_back({Handler::CondCase, n->specs, Qnil});
     Value v;
+    int32_t which = -1;
+    Value err = Qnil;
+    auto match = [&](LispSignal& e) {
+      Value conditions = get(e.sym, Qerror_conditions);
+      which = -1;
+      for (int32_t i = 0; i < n->nh; ++i)
+        if (error_matches(conditions, n->conds[i])) { which = i; break; }
+      return which >= 0 && e.target == st.hand;
+    };
+    bool caught = false;
     try {
       v = EV(n->body, f);
     } catch (LispSignal& e) {
-      Value conditions = get(e.sym, Qerror_conditions);
-      int32_t which = -1;
-      for (int32_t i = 0; i < n->nh; ++i)
-        if (error_matches(conditions, n->conds[i])) { which = i; break; }
-      if (which < 0 || e.target != st.hand) throw;
-      Value err = e.err();
-      st.restore();
+      if (!match(e)) throw;
+      err = e.err();
+      caught = true;
+    }
+    if (caught) {
+      // Unwind outside the catch clause: a signal from an unwind form can
+      // still be handled here (eval.c unwind_to_catch).
+      for (;;) {
+        GcRoot ke(err);
+        try {
+          st.restore();
+          break;
+        } catch (LispSignal& e) {
+          if (!match(e)) { handlers.resize(st.hand); throw; }
+          err = e.err();
+        }
+      }
       if (n->slot >= 0) n->bind(f, err);
       Value r = EV(n->hbodies[which], f);
       unbind_to(st.spec);
