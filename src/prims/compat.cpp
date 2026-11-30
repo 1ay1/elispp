@@ -62,6 +62,7 @@ EL_INIT(init_compat) {
   defvar_lisp("byte-code-meter", make_vector(256, Qnil));
   defvar_lisp("column-ignore-props", Qnil);
   defvar_lisp("echo-area-clear-hook", Qnil);
+  xsymbol(Q<"echo-area-clear-hook">)->special = false;   // xdisp.c: Fset only
   defvar_lisp("tty-cursor-movement-use-TAB", Qnil);
   defvar_lisp("tty-display-emoji-force-wide", Qnil);
   defvar_lisp("auto-composition-emoji-tty-eligible-codepoints", Qnil);

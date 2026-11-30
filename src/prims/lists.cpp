@@ -340,6 +340,9 @@ EL_INIT(init_lists) {
   // fns.c: Vfeatures = list1 (Qemacs); terminal.c and dispnew.c then
   // unconditionally provide multi-tty and tty-child-frames.
   defvar_lisp("features", list({Q<"tty-child-frames">, Q<"multi-tty">, Q<"emacs">}));
+  // fns.c: Fmake_var_non_special (Qfeatures) — a `features' lexical
+  // variable (cl-loop for features in ...) stays lexical.
+  xsymbol(Qfeatures)->special = false;
 
   DEFUN("length", (Value s) -> Value { return length_value(s); });
   DEFUN("safe-length", (Value l) -> int64_t {

@@ -29,6 +29,7 @@ struct PropIndex {
 };
 static PropIndex idx;
 static Value tables = Qnil;   // alist (PROP . CHAR-TABLE), built lazily
+static void share_decomposition_tails(CharTableObj* ct);
 
 static void build_index() {
   if (idx.built) return;
@@ -92,6 +93,7 @@ static Value table_for(Value prop) {
       }
       ct->set_range(from, to, v);
     }
+    if (name == "decomposition") share_decomposition_tails(ct);
   }
   tables = cons(cons(prop, t), tables);
   // unidata-gen.el: extra slot 1 is the value decoder (FN CHAR VAL TABLE)
@@ -249,6 +251,40 @@ static Value char_code_property(int64_t c, Value prop) {
     if (n == "name" || n == "old-name") return unicode_name(c, n == "old-name");
   }
   return v;
+}
+
+// unidata-gen.el stores each 128-char block of `decomposition' as diffs
+// against the previous non-nil list (unidata-word-list-compress), and
+// unidata-get-decomposition rebuilds the block with the common tail shared
+// with that previous list (visible to print-circle and `eq').
+static void share_decomposition_tails(CharTableObj* ct) {
+  std::vector<Value> l1, l2;
+  for (int64_t base = 0; base < 0x110000; base += 128) {
+    Value last = Qnil;
+    for (int64_t c = base; c < base + 128; ++c) {
+      Value v = ct->get(c);
+      if (!consp(v)) continue;
+      if (consp(last)) {
+        l1.clear(); l2.clear();
+        for (Value x = last; consp(x); x = XCDR(x)) l1.push_back(XCAR(x));
+        for (Value x = v; consp(x); x = XCDR(x)) l2.push_back(XCAR(x));
+        size_t beg = 0, end = 0;
+        if (l1.size() < 16) {   // unidata-word-list-diff
+          while (beg < l1.size() && beg < l2.size() && l1[beg] == l2[beg]) ++beg;
+          size_t r1 = l1.size() - beg, r2 = l2.size() - beg;
+          while (end < r1 && end < r2 && l1[l1.size() - 1 - end] == l2[l2.size() - 1 - end]) ++end;
+        }
+        if (beg + end > 0) {
+          Value out = last;
+          for (size_t i = 0; i < l1.size() - end; ++i) out = XCDR(out);
+          for (size_t i = l2.size() - end; i-- > 0;) out = cons(l2[i], out);
+          v = out;
+          ct->set(c, v);
+        }
+      }
+      last = v;
+    }
+  }
 }
 
 EL_INIT_PRIO(init_uniprop, 140) {

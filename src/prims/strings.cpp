@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include "core/bignum.hpp"
+#include "compiler/compiler.hpp"
 #include "io/print.hpp"
 #include "prims/strings.hpp"
 #include "prims/defun.hpp"
@@ -357,7 +358,10 @@ Value Fformat(Value* args, int64_t n, bool message) {
       case 's':
       case 'S': {
         // editfns.c styled_format: %s of a symbol is its name, unaffected by
-        // print-gensym.
+        // print-gensym. SYMBOLP covers a symbol with position when
+        // symbols-with-pos-enabled (no printing, so print-circle numbering
+        // is left alone).
+        if (conv == 's') arg = maybe_bare_symbol(arg);
         Value s = (conv == 's' && stringp(arg)) ? arg
                   : (conv == 's' && symbolp(arg)) ? xsymbol(arg)->name
                                                     : prin1_to_string(arg, conv == 's');

@@ -1152,7 +1152,11 @@ EL_INIT_PRIO(init_coding, 40) {
   defvar_lisp("coding-system-alist", Qnil);
   defvar_lisp("coding-category-list", Qnil);
   update_category_list();
-  for (const char* n : kCategoryNames) defvar_lisp(n, Qnil);
+  // coding.c sets these with Fset: bound, but not special variables.
+  for (const char* n : kCategoryNames) {
+    defvar_lisp(n, Qnil);
+    xsymbol(intern(n))->special = false;
+  }
   defvar_lisp("last-coding-system-used", Qnil);
   defvar_lisp("last-code-conversion-error", Qnil);
   defvar_lisp("inhibit-eol-conversion", Qnil);
