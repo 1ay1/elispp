@@ -227,10 +227,12 @@ static Value replace_match(Value newtext, Value fixedcase, Value literal, Value 
     else case_action = case_action_of(matched);
   }
   if (is_string) {
-    std::vector<int64_t> out(subj.begin(), subj.begin() + a);
-    for (int64_t c : string_to_chars(rep)) out.push_back(c);
-    out.insert(out.end(), subj.begin() + e, subj.end());
-    return chars_to_string(out);
+    // search.c: concat3 (before, newtext, after) — keeps text properties
+    // and unibyte-ness, and makes unibyte bytes raw bytes when mixed.
+    Value parts[3] = {Fsubstring(string, make_fixnum(0), make_fixnum(a)), rep,
+                      Fsubstring(string, make_fixnum(e), Qnil)};
+    GcRoot k0(parts[0]), k2(parts[2]);
+    return Fconcat(parts, 3);
   }
   BufferObj* b = current_buffer();
   int64_t delta = xstring(rep)->size - (e - a);
