@@ -107,6 +107,10 @@ Value make_char_table(Value purpose, Value init) {
     }
   }
   ct->purpose = purpose;
+  // chartab.c Fmake_char_table builds the table with make_vector (SIZE,
+  // INIT): the default slot holds INIT too, so a char later set to nil
+  // still reads as INIT.
+  ct->dflt = init;
   ct->extras.assign(size_t(extra), init);
   ct->set_range(0, 0x3FFFFF, init);
   return make_native(PVec::CharTable, ct);
@@ -117,7 +121,50 @@ bool char_table_p(Value v) { return pvecp(v, PVec::CharTable); }
 Value char_table_ref(Value ct, int64_t c) { return xchartab(ct)->get(c); }
 Value char_table_set(Value ct, int64_t c, Value v) { xchartab(ct)->set(c, v); return v; }
 Value copy_char_table(Value ct) { return make_native(PVec::CharTable, xchartab(ct)->clone().release()); }
-Value make_char_table_from_vector(Value v, bool sub) { return make_char_table(Qnil, Qnil); }
+// lread.c: #^^[DEPTH MIN-CHAR CONTENTS...] is a sub-char-table, kept as
+// the printer's [elispp--sub-char-table DEPTH MIN-CHAR CONTENTS...] vector
+// until the enclosing #^[DEFAULT PARENT PURPOSE ASCII 64-SLOTS EXTRAS...]
+// is assembled into a char-table.
+[[noreturn]] static void invalid_read(const char* what) { xsignal1(Qinvalid_read_syntax, make_string_auto(what)); }
+static void fill_char_table_block(CharTableObj* c, Value v, int depth, int64_t min_char) {
+  static const int64_t slot_chars[4] = {65536, 4096, 128, 1};
+  if (vectorp(v) && xvector(v)->size >= 3 && xvector(v)->items()[0] == intern("elispp--sub-char-table")) {
+    Value* it = xvector(v)->items();
+    int d = fixnump(it[1]) ? int(xfixnum(it[1])) : depth + 1;
+    int64_t m = fixnump(it[2]) ? xfixnum(it[2]) : min_char;
+    if (d < 1 || d > 3) invalid_read("Invalid size char-table");
+    for (uint64_t i = 3; i < xvector(v)->size; ++i)
+      fill_char_table_block(c, it[i], d, m + int64_t(i - 3) * slot_chars[d]);
+    return;
+  }
+  int64_t to = std::min<int64_t>(min_char + slot_chars[depth] - 1, 0x3FFFFF);
+  if (!nilp(v)) c->set_range(min_char, to, v);
+}
+Value make_char_table_from_vector(Value v, bool sub) {
+  Vector* vec = xvector(v);
+  if (sub) {
+    // DEPTH MIN-CHAR CONTENTS...
+    if (vec->size < 2 || !fixnump(vec->items()[0]) || !fixnump(vec->items()[1])) invalid_read("Invalid size char-table");
+    int64_t depth = xfixnum(vec->items()[0]);
+    static const uint64_t nslots[4] = {0, 16, 32, 128};
+    if (depth < 1 || depth > 3 || vec->size != 2 + nslots[depth]) invalid_read("Invalid size char-table");
+    Value out = make_vector(int64_t(vec->size) + 1, Qnil);
+    xvector(out)->items()[0] = intern("elispp--sub-char-table");
+    for (uint64_t i = 0; i < vec->size; ++i) xvector(out)->items()[i + 1] = vec->items()[i];
+    return out;
+  }
+  if (vec->size < 4 + 64) invalid_read("Invalid size char-table");
+  Value ct = make_char_table(Qnil, Qnil);
+  GcRoot keep(ct);
+  CharTableObj* c = xchartab(ct);
+  Value* it = vec->items();
+  c->dflt = it[0];
+  c->parent = it[1];
+  c->purpose = it[2];
+  for (int i = 0; i < 64; ++i) fill_char_table_block(c, it[4 + i], 0, int64_t(i) * 65536);
+  c->extras.assign(it + 68, it + vec->size);
+  return ct;
+}
 Value char_table_header(Value ct) {
   CharTableObj* c = xchartab(ct);
   return list_to_vector({c->dflt, c->parent, c->purpose, c->get_own(0)});

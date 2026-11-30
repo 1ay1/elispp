@@ -900,7 +900,16 @@ EL_INIT_PRIO(init_windows, 125) {
     int64_t p = pos && fixnump(*pos) ? xfixnum(*pos) : (x->self == selected_win ? b->pt : marker_pos(x->pointm, 1));
     int64_t s = marker_pos(x->start, 1);
     Value e = funcall_lisp(Q<"window-end">, {x->self});
-    return boolv(p >= s && p <= xfixnum(e));
+    bool vis = p >= s && p <= xfixnum(e);
+    if (!vis || !partial || nilp(*partial)) return boolv(vis);
+    // window.c: with PARTIALLY, (X Y) of POS relative to the window's text
+    // area; on a text terminal 1 column = 1 line = 1 pixel.
+    int64_t y = 0, col = 0;
+    for (int64_t q = s; q < p && q < b->zv; ++q) {
+      if (b->text[size_t(q - 1)] == U'\n') { ++y; col = 0; } else ++col;
+    }
+    int64_t hs = x->hscroll;
+    return list2(make_fixnum(col - hs), make_fixnum(y));
   });
 }
 

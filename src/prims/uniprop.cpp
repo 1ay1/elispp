@@ -83,10 +83,23 @@ static Value table_for(Value prop) {
       Value s = make_string_auto(lit);
       Reader r(xstring(s)->sv(), xstring(s)->multibyte());
       Value v = r.read_one();
+      // Emacs decodes each char's list value (decomposition) to a fresh
+      // list, so map-char-table never sees such chars as one run.
+      if (consp(v) && to > from && to - from < 4096) {
+        GcRoot kv(v);
+        for (int64_t ch = from; ch <= to; ++ch) ct->set(ch, funcall_lisp(Q<"copy-sequence">, {v}));
+        continue;
+      }
       ct->set_range(from, to, v);
     }
   }
   tables = cons(cons(prop, t), tables);
+  // unidata-gen.el: extra slot 1 is the value decoder (FN CHAR VAL TABLE)
+  // and slot 2 the encoder. elispp's tables are decoded up front, so the
+  // decoder just looks the property up; Lisp (char-fold) calls it to make
+  // sure a range is populated.
+  ct->extras[1] = xsymbol(Q<"elispp--uniprop-decode">)->function;
+  ct->extras[2] = xsymbol(Q<"elispp--uniprop-encode">)->function;
   // unidata-gen: general-category values are stored as indexes into the
   // vector in extra slot 4 (unicode-category-table exposes the integers).
   if (name == "general-category") {
@@ -207,6 +220,13 @@ EL_INIT_PRIO(init_uniprop, 140) {
     return Qnil;
   });
   DEFUN("elispp--char-code-property", (Char c, Value prop) -> Value { return char_code_property(c.get(), prop); });
+  DEFUN("elispp--uniprop-decode", (Value c, Value val, Value table) -> Value {
+    if (!fixnump(c) || !char_table_p(table)) return val;
+    CharTableObj* ct = xchartab(table);
+    if (ct->extras.empty() || !symbolp(ct->extras[0])) return val;
+    return char_code_property(xfixnum(c), ct->extras[0]);
+  });
+  DEFUN("elispp--uniprop-encode", (Value c, Value val, Value table) -> Value { return val; });
 }
 
 }  // namespace el

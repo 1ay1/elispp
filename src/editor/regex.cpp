@@ -408,10 +408,75 @@ struct RegexCompiler {
   }
 };
 
+// regex-emacs.c regex_compile with WHITESPACE_REGEXP (search-spaces-regexp):
+// each run of literal spaces in the pattern -- not inside a bracket
+// expression, not part of an escape such as "\\s ", and not followed by a
+// repetition operator -- is replaced by the whitespace regexp's text.
+static std::vector<int64_t> substitute_spaces(const std::vector<int64_t>& p, const std::vector<int64_t>& ws) {
+  std::vector<int64_t> out;
+  size_t i = 0, n = p.size();
+  while (i < n) {
+    int64_t c = p[i];
+    if (c == '\\') {
+      out.push_back(c);
+      if (i + 1 < n) {
+        int64_t d = p[i + 1];
+        out.push_back(d);
+        i += 2;
+        // \sC \SC \cC \CC take one more char, which may be a space.
+        if ((d == 's' || d == 'S' || d == 'c' || d == 'C') && i < n) out.push_back(p[i++]);
+      } else {
+        ++i;
+      }
+      continue;
+    }
+    if (c == '[') {
+      // Copy the bracket expression verbatim.
+      out.push_back(p[i++]);
+      if (i < n && p[i] == '^') out.push_back(p[i++]);
+      if (i < n && p[i] == ']') out.push_back(p[i++]);
+      while (i < n && p[i] != ']') {
+        if (p[i] == '[' && i + 1 < n && p[i + 1] == ':') {
+          size_t j = i + 2;
+          while (j + 1 < n && !(p[j] == ':' && p[j + 1] == ']')) ++j;
+          if (j + 1 < n) {
+            for (; i <= j + 1; ++i) out.push_back(p[i]);
+            continue;
+          }
+        }
+        out.push_back(p[i++]);
+      }
+      if (i < n) out.push_back(p[i++]);
+      continue;
+    }
+    if (c == ' ') {
+      size_t j = i;
+      while (j < n && p[j] == ' ') ++j;
+      bool rep = j < n && (p[j] == '*' || p[j] == '+' || p[j] == '?' ||
+                           (p[j] == '\\' && j + 1 < n && p[j + 1] == '{'));
+      if (rep) {
+        for (; i < j; ++i) out.push_back(' ');
+      } else {
+        out.insert(out.end(), ws.begin(), ws.end());
+        i = j;
+      }
+      continue;
+    }
+    out.push_back(p[i++]);
+  }
+  return out;
+}
+
 std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
   static std::unordered_map<std::string, std::shared_ptr<Regex>> cache[2];
   std::string key(xstring(pattern)->sv());
   key.push_back(xstring(pattern)->multibyte() ? 'M' : 'U');   // same bytes, different chars
+  Value wsv = find_symbol_value(Q<"search-spaces-regexp">);
+  bool ws = stringp(wsv) && key.find(' ') != std::string::npos;
+  if (ws) {
+    key.push_back('\0');
+    key.append(xstring(wsv)->sv());
+  }
   auto& c = cache[fold ? 1 : 0];
   if (auto it = c.find(key); it != c.end()) return it->second;
   auto re = std::make_shared<Regex>();
@@ -420,6 +485,7 @@ std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
   // A unibyte pattern's bytes >= 0x80 stand for raw-byte chars.
   if (!xstring(pattern)->multibyte())
     for (int64_t& c : chars) if (c >= 0x80) c += 0x3FFF00;
+  if (ws) chars = substitute_spaces(chars, string_to_chars(wsv));
   RegexCompiler rc{*re, chars};
   auto prog = rc.alt(true);
   if (rc.i < chars.size()) bad("Unmatched ) or \\)");
