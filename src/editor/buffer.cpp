@@ -139,7 +139,7 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   });
   treesit_post_change(b, tse, at + n);
   record_insert(b, at, n);
-  if (stringp(props_from)) insert_string_props(b, props_from, at);
+  if (stringp(props_from)) insert_string_props(b, props_from, at, inherit);
   notify_change(b, at, at, at + n);
   modify_end(b, at, at + n, 0);
 }
@@ -330,7 +330,7 @@ void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, b
   treesit_post_change(b, tse, from + newlen);
   if (newlen > 0) {
     if (nilp(deletion)) record_insert(b, from, newlen);
-    insert_string_props(b, ins_s, from);
+    insert_string_props(b, ins_s, from, inherit);
   }
   notify_change(b, from, to, from + newlen);
   if (run_hooks) modify_end(b, from, from + newlen, oldlen);

@@ -37,7 +37,7 @@ struct PropList {
   void delete_range(int64_t a, int64_t b);
   PropList slice(int64_t a, int64_t b) const;     // [a,b) shifted to 0
   // Apply OTHER's runs at OFFSET with set semantics (inserting a string).
-  void graft(int64_t len, const PropList& other, int64_t offset);
+  void graft(int64_t len, const PropList& other, int64_t offset, bool merge = false);
 
   Value to_flat() const;                          // (S E PLIST ...) non-nil runs only
   static PropList from_flat(Value flat, int64_t len);

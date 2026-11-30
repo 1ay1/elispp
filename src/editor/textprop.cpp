@@ -99,6 +99,13 @@ bool PropList::modify(int64_t len, int64_t a, int64_t b, Value plist, int mode) 
   for (const PropRun& r : runs) {
     if (r.end <= a || r.start >= b) continue;
     if (mode == 1) { if (!plists_equal(r.plist, plist)) any = true; }
+    else if (mode == 3) {
+      for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
+        bool found;
+        plist_lookup(r.plist, XCAR(l), &found);
+        if (!found) any = true;
+      }
+    }
     else {
       for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
         bool found;
@@ -114,6 +121,15 @@ bool PropList::modify(int64_t len, int64_t a, int64_t b, Value plist, int mode) 
   for (PropRun& r : runs) {
     if (r.end <= a || r.start >= b) continue;
     if (mode == 1) { r.plist = copy_list_shallow(plist); continue; }
+    if (mode == 3) {
+      // intervals.c merge_properties: add only properties the target lacks.
+      for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
+        bool found;
+        plist_lookup(r.plist, XCAR(l), &found);
+        if (!found) r.plist = cons(XCAR(l), cons(car(XCDR(l)), r.plist));
+      }
+      continue;
+    }
     for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
       Value prop = XCAR(l), val = car(XCDR(l));
       if (mode == 0) {
@@ -169,50 +185,126 @@ bool PropList::add_face(int64_t len, int64_t a, int64_t b, Value prop, Value fac
 }
 
 static Value sticky_plist(const PropList& pl, int64_t pos) {
-  // Properties inherited by text inserted at POS (Emacs's default:
-  // rear-sticky, not front-sticky), honoring text-property-default-nonsticky.
-  GcVec pairs;
+  // intervals.c merge_properties_sticky (PLEFT = props before POS, PRIGHT
+  // = props after): the properties text inserted at POS inherits, with
+  // their front-sticky / rear-nonsticky bookkeeping.
+  Value pleft = pos > 0 ? pl.plist_at(pos - 1) : Qnil;
+  Value pright = pl.plist_at(pos);
   Value dflt_ns = find_symbol_value(Q<"text-property-default-nonsticky">);
-  if (pos > 0) {
-    Value left = pl.plist_at(pos - 1);
-    Value rns = textget(left, Q<"rear-nonsticky">);
-    if (!(rns == Qt)) {
-      for (Value l = left; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
-        Value p = XCAR(l);
-        if (consp(rns) && !nilp(memq_value(p, rns))) continue;
-        Value e = consp(dflt_ns) ? assq_value(p, dflt_ns) : Qnil;
-        if (consp(e) && !nilp(XCDR(e))) continue;
-        pairs.push_back(p);
-        pairs.push_back(XCAR(XCDR(l)));
-      }
+  if (!consp(dflt_ns)) dflt_ns = Qnil;
+  auto tmem = [](Value sym, Value set) { return consp(set) ? !nilp(memq_value(sym, set)) : !nilp(set); };
+  auto find = [](Value plist, Value sym) -> Value {
+    for (Value t = plist; consp(t); t = cdr(XCDR(t)))
+      if (XCAR(t) == sym) return t;
+    return Qnil;
+  };
+  Value lfront = textget(pleft, Q<"front-sticky">), lrear = textget(pleft, Q<"rear-nonsticky">);
+  Value rfront = textget(pright, Q<"front-sticky">), rrear = textget(pright, Q<"rear-nonsticky">);
+  GcVec props;   // (sym val) pairs in order
+  Value front = Qnil, rear = Qnil;
+  GcRoot kf(front), kr(rear);
+  for (Value t1 = pright; consp(t1); t1 = cdr(XCDR(t1))) {
+    Value sym = XCAR(t1);
+    if (sym == Q<"rear-nonsticky"> || sym == Q<"front-sticky">) continue;
+    Value rval = car(XCDR(t1));
+    Value t2 = find(pleft, sym);
+    bool lpresent = !nilp(t2);
+    Value lval = nilp(t2) ? Qnil : car(cdr(t2));
+    Value tmp = assq_value(sym, dflt_ns);
+    bool use_left = lpresent && !(tmem(sym, lrear) || (consp(tmp) && !nilp(XCDR(tmp))));
+    bool use_right = tmem(sym, rfront) || (consp(tmp) && nilp(XCDR(tmp)));
+    if (use_left && use_right) {
+      if (nilp(lval)) use_left = false;
+      else if (nilp(rval)) use_right = false;
+    }
+    if (use_left) {
+      props.push_back(sym); props.push_back(lval);
+      if (tmem(sym, lfront)) front = cons(sym, front);
+      if (tmem(sym, lrear)) rear = cons(sym, rear);
+    } else if (use_right) {
+      props.push_back(sym); props.push_back(rval);
+      if (tmem(sym, rfront)) front = cons(sym, front);
+      if (tmem(sym, rrear)) rear = cons(sym, rear);
     }
   }
-  Value right = pl.plist_at(pos);
-  Value fs = textget(right, Q<"front-sticky">);
-  for (Value l = right; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
-    Value p = XCAR(l);
-    if (!(fs == Qt || (consp(fs) && !nilp(memq_value(p, fs))))) continue;
-    bool dup = false;
-    for (size_t k = 0; k < pairs.size(); k += 2) if (pairs[k] == p) dup = true;
-    if (!dup) { pairs.push_back(p); pairs.push_back(XCAR(XCDR(l))); }
+  for (Value t2 = pleft; consp(t2); t2 = cdr(XCDR(t2))) {
+    Value sym = XCAR(t2);
+    if (sym == Q<"rear-nonsticky"> || sym == Q<"front-sticky">) continue;
+    if (!nilp(find(pright, sym))) continue;
+    Value lval = car(XCDR(t2));
+    Value tmp = assq_value(sym, dflt_ns);
+    if (!(tmem(sym, lrear) || (consp(tmp) && !nilp(XCDR(tmp))))) {
+      props.push_back(sym); props.push_back(lval);
+      if (tmem(sym, lfront)) front = cons(sym, front);
+    } else if (tmem(sym, rfront) || (consp(tmp) && nilp(XCDR(tmp)))) {
+      front = cons(sym, front);
+      if (tmem(sym, rrear)) rear = cons(sym, rear);
+    }
   }
   Value out = Qnil;
-  for (size_t k = pairs.size(); k >= 2; k -= 2) out = cons(pairs[k - 2], cons(pairs[k - 1], out));
+  GcRoot ko(out);
+  for (size_t k = props.size(); k >= 2; k -= 2) out = cons(props[k - 2], cons(props[k - 1], out));
+  if (!nilp(rear)) out = cons(Q<"rear-nonsticky">, cons(nreverse_list(rear), out));
+  Value cat = textget(out, Q<"category">);
+  if (!nilp(front) && !(!nilp(cat) && symbolp(cat) && get(cat, Q<"front-sticky">) == Qt))
+    out = cons(Q<"front-sticky">, cons(nreverse_list(front), out));
   return out;
 }
 
 void PropList::insert_gap(int64_t pos, int64_t n, bool inherit) {
   if (runs.empty() || n <= 0) return;
-  Value inherited = inherit ? sticky_plist(*this, pos) : Qnil;
+  // intervals.c adjust_intervals_for_insertion: strictly inside a run whose
+  // properties are all sticky the run just grows; otherwise the inserted
+  // text gets merge_properties_sticky of its neighbours.
+  Value inherited = Qnil;
+  bool inside_sticky = false;
+  if (inherit) {
+    int64_t k = index_at(pos);
+    if (pos > 0 && k >= 0 && runs[size_t(k)].start < pos) {
+      Value plist = runs[size_t(k)].plist;
+      Value rear = textget(plist, Q<"rear-nonsticky">), front = textget(plist, Q<"front-sticky">);
+      Value dflt_ns = find_symbol_value(Q<"text-property-default-nonsticky">);
+      if (!consp(dflt_ns)) dflt_ns = Qnil;
+      Value tail = plist;
+      if (!consp(rear) && !nilp(rear)) {
+        // all nonsticky: split
+      } else if (!consp(front) && !nilp(front)) {
+        tail = Qnil;
+      } else {
+        for (; consp(tail); tail = cdr(XCDR(tail))) {
+          Value prop = XCAR(tail);
+          if (consp(front) && !nilp(memq_value(prop, front))) continue;
+          if (consp(rear) && !nilp(memq_value(prop, rear))) break;
+          Value tmp = assq_value(prop, dflt_ns);
+          if (consp(tmp)) {
+            if (nilp(XCDR(tmp))) continue;
+            break;
+          }
+        }
+      }
+      if (nilp(tail)) { inside_sticky = true; inherited = plist; }
+      else {
+        // Split: both neighbours carry the run's properties.
+        Value both = plist;
+        PropList tmp;
+        tmp.runs = {{0, 1, both}, {1, 2, both}};
+        inherited = sticky_plist(tmp, 1);
+      }
+    } else {
+      inherited = sticky_plist(*this, pos);
+    }
+  }
   int64_t i = index_at(pos > 0 ? pos - 1 : 0);
   bool extend = false;
-  if (pos > 0 && i >= 0 && runs[size_t(i)].end == pos) {
+  if (inside_sticky) {
+    extend = true;
+  } else if (pos > 0 && i >= 0 && runs[size_t(i)].end == pos) {
     // At a boundary (or the end): join the left run if it would get the same plist.
     extend = inherit ? plists_equal(runs[size_t(i)].plist, inherited) : nilp(runs[size_t(i)].plist);
   } else if (pos == 0 && !runs.empty()) {
     extend = false;
   } else if (i >= 0 && inherit && plists_equal(runs[size_t(i)].plist, inherited)) {
-    extend = true;   // strictly inside a run whose properties are all sticky
+    extend = true;
   }
   for (PropRun& r : runs) {
     if (r.start >= pos && !(extend && &r == &runs[size_t(i)])) r.start += n;
@@ -256,9 +348,9 @@ PropList PropList::slice(int64_t a, int64_t b) const {
   return out;
 }
 
-void PropList::graft(int64_t len, const PropList& other, int64_t offset) {
+void PropList::graft(int64_t len, const PropList& other, int64_t offset, bool merge) {
   for (const PropRun& r : other.runs)
-    if (!nilp(r.plist)) modify(len, r.start + offset, r.end + offset, r.plist, 1);
+    if (!nilp(r.plist)) modify(len, r.start + offset, r.end + offset, r.plist, merge ? 3 : 1);
 }
 
 Value PropList::to_flat() const {
@@ -303,10 +395,12 @@ void notify_prop_change(BufferObj* b, int64_t s, int64_t e) {
   for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, s, e, e});
 }
 
-void insert_string_props(BufferObj* b, Value s, int64_t at1) {
+void insert_string_props(BufferObj* b, Value s, int64_t at1, bool inherit) {
   if (!stringp(s) || nilp(xstring(s)->plist)) return;
   PropList sp = string_props(s);
-  b->props.graft(int64_t(b->text.size()), sp, at1 - 1);
+  // graft_intervals_into_buffer: with INHERIT the inherited properties win
+  // (merge_properties), else the string's replace them.
+  b->props.graft(int64_t(b->text.size()), sp, at1 - 1, inherit);
 }
 
 // ------------------------------------------------------------ object dispatch

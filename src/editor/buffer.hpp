@@ -122,7 +122,7 @@ void overlays_adjust_insert(BufferObj* b, int64_t pos, int64_t n, bool before_ma
 void overlays_adjust_delete(BufferObj* b, int64_t from, int64_t to);
 void overlays_detach_all(BufferObj* b);
 // Inserting a string, with properties: used by every insertion primitive.
-void insert_string_props(BufferObj* b, Value s, int64_t at1);
+void insert_string_props(BufferObj* b, Value s, int64_t at1, bool inherit = false);
 
 BufferObj* current_buffer();
 Value current_buffer_value();
