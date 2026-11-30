@@ -197,6 +197,13 @@ EL_INIT_PRIO(init_unidata, 25) {
   set_default(Q<"char-width-table">, width_table);
   defvar_lisp("ambiguous-width-chars", make_char_table(Qnil, Qnil));
   defvar_lisp("printable-chars", make_char_table(Qnil, Qt));
+  {
+    // character.c: auto-fill-chars has SPC and newline set.
+    Value afc = make_char_table(intern("auto-fill-chars"), Qnil);
+    xchartab(afc)->set_range(' ', ' ', Qt);
+    xchartab(afc)->set_range('\n', '\n', Qt);
+    defvar_lisp("auto-fill-chars", afc);
+  }
   defvar_lisp("word-combining-categories", Qnil);
   defvar_lisp("word-separating-categories", Qnil);
 

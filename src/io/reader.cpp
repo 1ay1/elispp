@@ -144,9 +144,11 @@ void Reader::skip_ws() {
   }
 }
 
+// lread.c read0: these end a symbol or number token (`#' too: "a#'b" is
+// the symbol `a' followed by #'b).
 static bool delimiter(int c) {
   return c <= 32 || c == '(' || c == ')' || c == '[' || c == ']' || c == '"' || c == '\'' || c == ';' ||
-         c == '`' || c == ',';
+         c == '`' || c == ',' || c == '#';
 }
 // NO-BREAK SPACE (U+00A0, UTF-8 C2 A0) also ends a token.
 static bool nbsp_at(std::string_view s, size_t i) {
@@ -732,7 +734,16 @@ Value Reader::read_hash() {
           invalid("#" + std::to_string(n) + "#");
         }
       }
-      invalid(std::string("#") + char(c));
+      // lread.c: "#" followed by the offending character (none at EOF).
+      if (c < 0) invalid("#");
+      {
+        // Re-decode a multibyte character (get() returned its lead byte).
+        int64_t full = c;
+        if (c >= 0x80 && multibyte_) { --pos_; full = get_char(); }
+        std::string m = "#";
+        append_char(m, full);
+        invalid(m);
+      }
   }
 }
 

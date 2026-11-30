@@ -40,7 +40,11 @@
 ;; time and can pull in macroexp before pcase exists. loadup.el's own answer
 ;; for source bootstraps is to skip eager expansion; elispp's compiler
 ;; expands macros itself, so nothing is lost.
-(let ((macroexp--pending-eager-loads '(skip)))
+;; Load messages from nested loads (loaddefs loads theme-loaddefs.el) went to
+;; the dump log in Emacs, never to a running session.
+(let ((macroexp--pending-eager-loads '(skip))
+      (inhibit-message (not elispp-loadup-verbose))
+      (message-log-max (and elispp-loadup-verbose message-log-max)))
   (dolist (f elispp-loadup-files)
     (condition-case err
         (load f nil t)
@@ -50,6 +54,11 @@
          (message "loadup: %s: %s" f (error-message-string err)))))))
 
 (setq elispp-loadup-failures (nreverse elispp-loadup-failures))
+
+;; loadup.el: source files are loaded through `load-with-code-conversion'
+;; (decoding, `lexical-binding' default and its warning, load messages).
+(when (fboundp 'load-with-code-conversion)
+  (setq load-source-file-function #'load-with-code-conversion))
 
 ;; loadup.el: attach etc/DOC offsets to C primitives and variables.
 (condition-case err

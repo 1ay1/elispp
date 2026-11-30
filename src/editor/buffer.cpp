@@ -1,5 +1,6 @@
 // editor/buffer.cpp — buffers, markers, narrowing, buffer-local variables.
 #include <algorithm>
+#include <memory>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -615,6 +616,20 @@ static Value generate_name(Value base, Value ignore) {
   }
 }
 
+// `read' from a buffer: the reader works on UTF-8, so the buffer text is
+// encoded once per text generation (and per BEGV/ZV) and each read parses
+// from the byte offset of its start position.  Re-encoding the rest of the
+// buffer on every read made reading a file form by form quadratic.
+namespace {
+struct ReadCache {
+  uint64_t serial = 0;
+  int64_t gen = -1, begv = 0, zv = 0;
+  std::shared_ptr<const std::string> text;   // UTF-8 of [begv, zv)
+  int64_t last_char = 0;                      // char offset (from BEGV) of the last read
+  size_t last_byte = 0;                       // and its byte offset
+} read_cache;
+}  // namespace
+
 Value read_from_buffer(Value stream) {
   BufferObj* b;
   int64_t start;
@@ -627,8 +642,37 @@ Value read_from_buffer(Value stream) {
     b = native_of<BufferObj>(buffer_arg(stream));
     start = b->pt;
   }
-  std::string text;
-  for (int64_t i = start; i < b->zv; ++i) append_char(text, int64_t(b->text[size_t(i - 1)]));
+  BufferObj* tb = b->base ? b->base : b;
+  ReadCache& c = read_cache;
+  if (!c.text || c.serial != b->serial || c.gen != tb->text_gen || c.begv != b->begv || c.zv != b->zv) {
+    auto t = std::make_shared<std::string>();
+    for (int64_t i = b->begv; i < b->zv; ++i) append_char(*t, int64_t(b->text[size_t(i - 1)]));
+    c.text = std::move(t);
+    c.serial = b->serial;
+    c.gen = tb->text_gen;
+    c.begv = b->begv;
+    c.zv = b->zv;
+    c.last_char = 0;
+    c.last_byte = 0;
+  }
+  // Keep this encoding alive even if a nested read replaces the cache.
+  std::shared_ptr<const std::string> enc = c.text;
+  // Byte offset of START (characters are counted from BEGV).
+  size_t off = 0;
+  {
+    int64_t want = std::max<int64_t>(0, start - b->begv);
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(enc->data());
+    int64_t ch = 0;
+    if (c.last_char <= want) ch = c.last_char, off = c.last_byte;
+    while (ch < want && off < enc->size()) {
+      uint8_t u = p[off];
+      off += u < 0x80 ? 1 : u < 0xE0 ? 2 : u < 0xF0 ? 3 : u < 0xF8 ? 4 : 5;
+      ++ch;
+    }
+    if (off > enc->size()) off = enc->size();
+    c.last_char = ch, c.last_byte = off;
+  }
+  std::string_view text = std::string_view(*enc).substr(off);
   Reader r(text, true);
   r.set_pos_base(start);
   auto advance = [&] {
@@ -657,6 +701,8 @@ Value read_from_buffer(Value stream) {
       set_current_buffer_internal(saved);
       xsignal(Qinvalid_read_syntax, list3(XCAR(e.data), make_fixnum(line), col));
     }
+    // lread.c end_of_file_error: reading a buffer reports it (not a marker).
+    if (e.sym == Qend_of_file && nilp(e.data) && !m) xsignal1(Qend_of_file, b->self);
     throw;
   }
   advance();

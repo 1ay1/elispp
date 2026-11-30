@@ -341,6 +341,48 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
   if (hist.ends_with(".gz")) hist.resize(hist.size() - 3);
   Value histv = make_string_auto(hist);
   GcRoot keep_hist(histv);
+  // lread.c safe_to_load_version: a file starting with ";ELC" is compiled
+  // whatever its suffix.
+  bool compiled = path.ends_with(".elc") || path.ends_with(".elc.gz") || text.starts_with(";ELC");
+  bool force_msgs = !nilp(find_symbol_value(Q<"force-load-messages">));
+  bool batch = !nilp(find_symbol_value(Q<"noninteractive">));
+  // lread.c: collect deprecated unescaped character literals while reading
+  // and warn once the file is loaded (load_warn_unescaped_character_literals),
+  // whichever way it is loaded.
+  size_t warn_depth = specpdl.size();
+  specbind(Q<"lread--unescaped-character-literals">, Qnil);
+  auto warn_unescaped = [&] {
+    Value fn = xsymbol(Q<"byte-run--unescaped-character-literals-warning">)->function;
+    if (nilp(fn)) return;
+    Value w = funcall_lisp(Q<"byte-run--unescaped-character-literals-warning">, {});
+    if (!nilp(w)) funcall_lisp(Q<"message">, {make_string_auto("Loading `%s': %s"), file, w});
+  };
+  // lread.c: source files go through load-source-file-function
+  // (load-with-code-conversion: decoding, lexical-binding default, messages)
+  // once it is set; a compressed one needs jka-compr to read it.
+  if (!compiled) {
+    Value lsf = find_symbol_value(Q<"load-source-file-function">);
+    bool can = !nilp(lsf) && lsf != Qunbound && !std::getenv("ELISPP_NATIVE_SOURCE_LOAD");
+    if (can && path.ends_with(".gz"))
+      can = !nilp(funcall_lisp(Q<"find-file-name-handler">, {pathv, Q<"insert-file-contents">}));
+    if (can) {
+      specbind(Qlexical_binding, Qnil);
+      Value r;
+      try {
+        r = funcall_lisp(lsf, {pathv, histv, noerror ? Qt : Qnil, (!nomessage || force_msgs) ? Qnil : Qt});
+      } catch (...) {
+        try { warn_unescaped(); } catch (...) {}
+        unbind_to(warn_depth);
+        throw;
+      }
+      GcRoot keepr(r);
+      warn_unescaped();
+      unbind_to(warn_depth);
+      return r;
+    }
+  }
+  if (!nomessage || force_msgs)
+    funcall_lisp(Q<"message">, {make_string_auto(compiled ? "Loading %s..." : "Loading %s (source)..."), file});
   size_t depth = specpdl.size();
   specbind(Qload_file_name, pathv);
   specbind(Qload_true_file_name, pathv);
@@ -368,31 +410,28 @@ static Value load_file(Value file, bool noerror, bool nomessage, bool nosuffix, 
     }
     specbind(Q<"read-symbol-shorthands">, sh);
   }
-  // lread.c: collect deprecated unescaped character literals while reading
-  // and warn once the file is loaded (load_warn_unescaped_character_literals).
-  specbind(Q<"lread--unescaped-character-literals">, Qnil);
-  auto warn_unescaped = [&] {
-    Value fn = xsymbol(Q<"byte-run--unescaped-character-literals-warning">)->function;
-    if (nilp(fn)) return;
-    Value w = funcall_lisp(Q<"byte-run--unescaped-character-literals-warning">, {});
-    if (!nilp(w)) funcall_lisp(Q<"message">, {make_string_auto("Loading `%s': %s"), file, w});
-  };
+  // (lread--unescaped-character-literals is bound above.)
   try {
     eval_text(text, pathv, false);
   } catch (...) {
     try { warn_unescaped(); } catch (...) {}
-    unbind_to(depth);
+    unbind_to(warn_depth);
     throw;
   }
   warn_unescaped();
-  Value cll = find_symbol_value(Qcurrent_load_list);
-  unbind_to(depth);
-  // load-history: (FILE . ENTRIES)
-  Value entry = nreverse_list(cll);
-  if (!consp(entry) || !equal(XCAR(entry), histv)) entry = cons(histv, entry);
-  set_default(Qload_history, cons(entry, default_value(Qload_history)));
+  // load-history: (FILE . ENTRIES), replacing an older entry for FILE.
+  {
+    Value cll = find_symbol_value(Qcurrent_load_list);
+    Value entry = nreverse_list(cll);
+    if (!consp(entry) || !equal(XCAR(entry), histv)) entry = cons(histv, entry);
+    set_internal(Qcurrent_load_list, nreverse_list(entry));
+    build_load_history(histv, true);
+  }
+  unbind_to(warn_depth);
   if (!nilp(xsymbol(Q<"do-after-load-evaluation">)->function))
     funcall_lisp(Q<"do-after-load-evaluation">, {make_string_auto(hist)});
+  if (!batch && (!nomessage || force_msgs))
+    funcall_lisp(Q<"message">, {make_string_auto(compiled ? "Loading %s...done" : "Loading %s (source)...done"), file});
   return Qt;
 }
 

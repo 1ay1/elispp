@@ -53,6 +53,9 @@ struct BufferObj final : NativeObj {
   // shared) and valid while byte_cache_gen == text_gen; every text change
   // bumps text_gen (libs/treesit.hpp treesit_text_changed).
   int64_t byte_cache_char = 1, byte_cache_byte = 1, byte_cache_gen = -1, text_gen = 0;
+  // Unique per buffer object (never reused), for caches keyed on a buffer.
+  uint64_t serial = ++serial_counter();
+  static uint64_t& serial_counter() { static uint64_t n = 0; return n; }
   int64_t z() const { return int64_t(text.size()) + 1; }
   ~BufferObj() override;
   void trace(Tracer& t) override {
