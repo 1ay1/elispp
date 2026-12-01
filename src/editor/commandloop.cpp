@@ -186,6 +186,14 @@ replay_sequence:
         Value wb = call(Q<"window-buffer">, {Qnil});
         if (!(wb == current_buffer_value()) && pvecp(wb, PVec::Buffer)) call(Q<"set-buffer">, {wb});
       }
+      // The first key is looked up in the keymaps in force when it arrives:
+      // a timer, a process filter or the host may have changed them (a mode
+      // turned on) while this waited (keyboard.c replays the sequence when
+      // the buffer changed under it; the maps can change without that).
+      if (t == 0 && mock_input == 0) {
+        GcRoot kk(key);
+        current_binding = active_maps(key, Qnil);
+      }
     }
 
     // Mouse events on a mode line / header line etc. get a fake prefix.
