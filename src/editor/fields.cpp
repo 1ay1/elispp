@@ -95,6 +95,8 @@ EL_INIT_PRIO(init_fields, 200) {
           bool fwd = np > op;
           Value icp = inhibit.value_or(Qnil);
           Value ift = find_symbol_value(Q<"inhibit-field-text-motion">);
+          // editfns.c tests the cheap conditions before any property lookup
+          if (np == op || !(nilp(ift) || ift == Qunbound)) return new_pos;
           bool field_near = !nilp(char_prop(np, Q<"field">)) || !nilp(char_prop(op, Q<"field">)) ||
                             (np > b->begv && !nilp(char_prop(np - 1, Q<"field">))) ||
                             (op > b->begv && !nilp(char_prop(op - 1, Q<"field">)));

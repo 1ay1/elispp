@@ -537,6 +537,8 @@ std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
   re->prog_ = std::move(prog);
   re->prog_.push_back({MATCH});
   re->anchored_start_ = !re->prog_.empty() && re->prog_[0].op == BUFBEG;
+  re->anchored_point_ = !re->prog_.empty() && re->prog_[0].op == POINT;
+  re->compute_fastmap();
   if (c.size() > 4096) c.clear();
   c.emplace(std::move(key), re);
   return re;
@@ -563,10 +565,25 @@ bool regex_posix_mode = false;
 
 bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector<int64_t>& groups) const {
   struct Choice { int32_t pc; int64_t pos; int32_t undo_reg; int64_t undo_val; };
+  // Scratch reused across calls (a search tries thousands of positions).
+  // One set per nesting depth: syntax-propertize can run Lisp that searches.
+  struct Scratch { std::vector<int64_t> regs; std::vector<Choice> stack; };
+  static thread_local std::vector<std::unique_ptr<Scratch>> pool;
+  static thread_local size_t depth = 0;
+  struct Lease {
+    Scratch* s;
+    Lease() {
+      if (depth == pool.size()) pool.push_back(std::make_unique<Scratch>());
+      s = pool[depth++].get();
+    }
+    ~Lease() { --depth; }
+  } lease;
   // Registers: 2*ngroups capture slots, then loop marks.
   int nreg = 2 * ngroups_ + nregs_;
-  std::vector<int64_t> regs(size_t(nreg), -1);
-  std::vector<Choice> stack;
+  std::vector<int64_t>& regs = lease.s->regs;
+  regs.assign(size_t(nreg), -1);
+  std::vector<Choice>& stack = lease.s->stack;
+  stack.clear();
   stack.push_back({0, start, -1, 0});
   bool posix = regex_posix_mode, found = false;
   int64_t best_end = -1;
@@ -701,20 +718,123 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
   return found;
 }
 
-int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64_t limit,
-                      std::vector<int64_t>& groups) const {
-  // Fast prefilter: literal first char.
-  int32_t first_char = -1;
-  if (!prog_.empty() && prog_[0].op == CHAR && !fold_) first_char = prog_[0].a;
-  if (start <= last_start) {
-    for (int64_t p = start; p <= last_start; ++p) {
-      if (first_char >= 0 && (p >= limit || int64_t(s.text[size_t(p)]) != first_char)) continue;
-      if (match_at(s, p, limit, groups)) return p;
-      if (anchored_start_) break;
+// regex-emacs.c re_compile_fastmap: the characters a match can start with.
+// Conservative: anything syntax- or category-dependent, a back reference,
+// or a possible empty match turns the map off (every position is tried).
+void Regex::compute_fastmap() {
+  fast_all_ = false;
+  fast_high_ = false;
+  for (auto& w : fast_lo_) w = 0;
+  auto add = [&](int64_t c) {
+    if (c >= 0 && c < 256) fast_lo_[c >> 6] |= uint64_t(1) << (c & 63);
+    else fast_high_ = true;
+  };
+  constexpr uint32_t kSyntaxClasses = C_SPACE | C_WORD | C_PUNCT;
+  std::vector<char> seen(prog_.size(), 0);
+  std::vector<int32_t> todo{0};
+  while (!todo.empty() && !fast_all_) {
+    int32_t pc = todo.back();
+    todo.pop_back();
+    if (pc < 0 || size_t(pc) >= prog_.size() || seen[size_t(pc)]) continue;
+    seen[size_t(pc)] = 1;
+    const Inst& in = prog_[size_t(pc)];
+    switch (in.op) {
+      case CHAR:
+        add(in.a);
+        if (in.a >= 256) high_char_ = true;   // folded, it may equal a low char (K-sign ~ k)
+        break;
+      case ANY:
+        for (int c = 0; c < 256; ++c) if (c != '\n') add(c);
+        fast_high_ = true;
+        break;
+      case SET:
+      case NSET: {
+        const CharSet& cs = sets_[size_t(in.a)];
+        if (cs.classes & kSyntaxClasses) { fast_all_ = true; break; }
+        for (int c = 0; c < 256; ++c)
+          if (cs.test(c, fold_) == (in.op == SET)) add(c);
+        fast_high_ = true;
+        break;
+      }
+      case SPLIT: todo.push_back(pc + in.a); todo.push_back(pc + in.b); break;
+      case JMP: todo.push_back(pc + in.a); break;
+      case LOOP_CHECK: todo.push_back(pc + 1); todo.push_back(pc + in.b); break;
+      case SAVE: case LOOP_MARK: case BOL: case EOL: case BUFBEG: case BUFEND: case POINT:
+      case WORDB: case NWORDB: case WORDBEG: case WORDEND: case SYMBEG: case SYMEND:
+        todo.push_back(pc + 1);   // zero width
+        break;
+      case SYNTAX: case NSYNTAX: case CATEGORY: case NCATEGORY: case BACKREF: case MATCH:
+        fast_all_ = true;
+        break;
     }
+  }
+}
+
+int64_t Regex::match_any(const Subject& s, int64_t start, int64_t last_start, int64_t limit,
+                         std::vector<int64_t>& groups) const {
+  if (start <= last_start) {
+    for (int64_t p = start; p <= last_start; ++p)
+      if (match_at(s, p, limit, groups)) return p;
   } else {
     for (int64_t p = start; p >= last_start; --p)
       if (match_at(s, p, limit, groups)) return p;
+  }
+  return -1;
+}
+
+int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64_t limit,
+                      std::vector<int64_t>& groups) const {
+  const auto& text = s.text;
+  if (!fast_all_ && fold_ && high_char_) return match_any(s, start, last_start, limit, groups);
+  if (!fast_all_ && fold_) {
+    // Folded: a char may start a match if its canonical form does. The
+    // canon table is the current buffer's; the folded map is cached per
+    // table (rebuilt only when a buffer with another table searches).
+    extern int64_t canon_char(int64_t);
+    extern const void* canon_table_id();
+    if (fold_table_ != canon_table_id()) {
+      fold_table_ = canon_table_id();
+      uint64_t canon_set[4] = {};
+      for (int c = 0; c < 256; ++c)
+        if ((fast_lo_[c >> 6] >> (c & 63)) & 1) {
+          const int64_t k = canon_char(c);
+          if (k < 256) canon_set[k >> 6] |= uint64_t(1) << (k & 63);
+        }
+      for (int c = 0; c < 256; ++c) {
+        const int64_t k = canon_char(c);
+        const bool in = k < 256 ? ((canon_set[k >> 6] >> (k & 63)) & 1) != 0 : true;
+        if (in || ((fast_lo_[c >> 6] >> (c & 63)) & 1)) fold_lo_[c >> 6] |= uint64_t(1) << (c & 63);
+        else fold_lo_[c >> 6] &= ~(uint64_t(1) << (c & 63));
+      }
+    }
+  }
+  const uint64_t* lo = fold_ ? fold_lo_ : fast_lo_;
+  const bool high = fast_high_ || fold_;   // non-ASCII case pairs: always tried
+  auto may_start = [&](int64_t p) {
+    if (fast_all_) return true;
+    if (p >= limit) return false;   // a match needs a character
+    const uint64_t c = uint64_t(text[size_t(p)]);
+    return c < 256 ? ((lo[c >> 6] >> (c & 63)) & 1) != 0 : high;
+  };
+  if (start <= last_start) {
+    if (anchored_start_) return start == 0 && match_at(s, 0, limit, groups) ? 0 : -1;
+    // \= first: a match can only start at point
+    if (anchored_point_) {
+      if (s.point < start || s.point > last_start) return -1;
+      return match_at(s, s.point, limit, groups) ? s.point : -1;
+    }
+    if (fast_all_) return match_any(s, start, last_start, limit, groups);
+    // Skip positions no match can start at with a tight scan over the map.
+    const int64_t end = std::min(last_start, limit - 1);
+    const char32_t* t = text.data();
+    for (int64_t p = start; p <= end; ++p) {
+      const uint64_t c = uint64_t(t[p]);
+      if (c < 256 ? !((lo[c >> 6] >> (c & 63)) & 1) : !high) continue;
+      if (match_at(s, p, limit, groups)) return p;
+    }
+  } else {
+    for (int64_t p = start; p >= last_start; --p)
+      if (may_start(p) && match_at(s, p, limit, groups)) return p;
   }
   return -1;
 }

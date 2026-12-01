@@ -36,7 +36,10 @@ Value CharTableObj::get(int64_t c) const {
   }
 }
 
+uint64_t char_table_writes = 0;
+
 void CharTableObj::set_range(int64_t from, int64_t to, Value v) {
+  ++char_table_writes;
   from = std::max<int64_t>(from, 0);
   to = std::min<int64_t>(to, 0x3FFFFF);
   for (int i = int(from >> 16); i <= int(to >> 16); ++i) {
@@ -237,6 +240,7 @@ EL_INIT(init_chartab) {
     for (Value q = p; char_table_p(q); q = xchartab(q)->parent)
       if (q == ct.value()) error("Attempt to make a chartable be its own parent");
     ct->parent = p;
+    ++char_table_writes;
     return p;
   });
   DEFUN("char-table-extra-slot", (CT ct, Nat n) -> Value {
@@ -254,7 +258,7 @@ EL_INIT(init_chartab) {
     error("Invalid RANGE argument to `char-table-range'");
   });
   DEFUN("set-char-table-range", (CT ct, Value range, Value v) -> Value {
-    if (nilp(range)) ct->dflt = v;
+    if (nilp(range)) ct->dflt = v, ++char_table_writes;
     else if (range == Qt) ct->set_range(0, 0x3FFFFF, v);
     else if (fixnump(range)) ct->set(as<Character>(range).get(), v);
     else if (consp(range)) ct->set_range(as<Character>(XCAR(range)).get(), as<Character>(XCDR(range)).get(), v);

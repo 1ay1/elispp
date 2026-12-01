@@ -87,6 +87,14 @@ void PropList::split_at(int64_t pos) {
   runs.insert(runs.begin() + i + 1, right);
 }
 
+// The runs overlapping [a, b): from the first run ending after A (binary
+// search), while runs start before B. Runs are sorted and contiguous, so
+// a modification touches O(log n + k) runs, not all n (a fontified file
+// has hundreds of thousands).
+static inline size_t first_overlap(const std::vector<PropRun>& runs, int64_t a) {
+  return size_t(std::upper_bound(runs.begin(), runs.end(), a, [](int64_t p, const PropRun& r) { return p < r.end; }) - runs.begin());
+}
+
 bool PropList::modify(int64_t len, int64_t a, int64_t b, Value plist, int mode) {
   if (a >= b) return false;
   if (runs.empty()) {
@@ -96,8 +104,9 @@ bool PropList::modify(int64_t len, int64_t a, int64_t b, Value plist, int mode) 
   // Check first whether anything would change, so unchanged ranges aren't split
   // (Emacs's add_text_properties does the same scan).
   bool any = false;
-  for (const PropRun& r : runs) {
-    if (r.end <= a || r.start >= b) continue;
+  for (size_t ri = first_overlap(runs, a); ri < runs.size() && runs[ri].start < b; ++ri) {
+    const PropRun& r = runs[ri];
+    if (r.end <= a) continue;
     if (mode == 1) { if (!plists_equal(r.plist, plist)) any = true; }
     else if (mode == 3) {
       for (Value l = plist; consp(l); l = cdr(XCDR(l))) {
@@ -118,8 +127,9 @@ bool PropList::modify(int64_t len, int64_t a, int64_t b, Value plist, int mode) 
   if (!any) return false;
   split_at(a);
   split_at(b);
-  for (PropRun& r : runs) {
-    if (r.end <= a || r.start >= b) continue;
+  for (size_t ri = first_overlap(runs, a); ri < runs.size() && runs[ri].start < b; ++ri) {
+    PropRun& r = runs[ri];
+    if (r.end <= a) continue;
     if (mode == 1) { r.plist = copy_list_shallow(plist); continue; }
     if (mode == 3) {
       // intervals.c merge_properties: add only properties the target lacks.
@@ -158,8 +168,9 @@ bool PropList::add_face(int64_t len, int64_t a, int64_t b, Value prop, Value fac
   ensure(len);
   split_at(a);
   split_at(b);
-  for (PropRun& r : runs) {
-    if (r.end <= a || r.start >= b) continue;
+  for (size_t ri = first_overlap(runs, a); ri < runs.size() && runs[ri].start < b; ++ri) {
+    PropRun& r = runs[ri];
+    if (r.end <= a) continue;
     bool found;
     Value old = plist_lookup(r.plist, prop, &found);
     Value nv;
@@ -341,7 +352,8 @@ void PropList::delete_range(int64_t a, int64_t b) {
 
 PropList PropList::slice(int64_t a, int64_t b) const {
   PropList out;
-  for (const PropRun& r : runs) {
+  for (size_t ri = first_overlap(runs, a); ri < runs.size() && runs[ri].start < b; ++ri) {
+    const PropRun& r = runs[ri];
     int64_t s = std::max(r.start, a), e = std::min(r.end, b);
     if (e > s) out.runs.push_back({s - a, e - a, copy_list_shallow(r.plist)});
   }
@@ -446,7 +458,9 @@ struct PropObj {
   void begin(int64_t a, int64_t b, Value plist, int mode) {
     if (is_string || a >= b) return;
     modify_begin(buf, a, b, false);
-    for (const PropRun& r : buf->props.runs) {
+    const auto& rs = buf->props.runs;
+    for (size_t ri = first_overlap(rs, a - 1); ri < rs.size() && rs[ri].start + 1 < b; ++ri) {
+      const PropRun& r = rs[ri];
       int64_t s = std::max(r.start + 1, a), e = std::min(r.end + 1, b);
       if (s >= e) continue;
       if (mode == 1) {
@@ -474,8 +488,9 @@ struct PropObj {
 // Would MODE change anything in [a,b)? (Emacs skips hooks when nothing changes.)
 static bool would_change(PropList& pl, int64_t a, int64_t b, Value plist, int mode) {
   if (pl.empty()) return mode == 0 ? consp(plist) : mode == 1 ? consp(plist) : false;
-  for (const PropRun& r : pl.runs) {
-    if (r.end <= a || r.start >= b) continue;
+  for (size_t ri = first_overlap(pl.runs, a); ri < pl.runs.size() && pl.runs[ri].start < b; ++ri) {
+    const PropRun& r = pl.runs[ri];
+    if (r.end <= a) continue;
     if (mode == 1) { if (!plists_equal(r.plist, plist)) return true; continue; }
     // textprop.c steps by (cdr (cdr ...)): the last property of an odd
     // length list still counts (remove-text-properties ignores values).
@@ -529,18 +544,21 @@ static Value scan_change(Value pos, Value object, Value limit, bool forward, Sam
     if (p >= o.hi) return limit;
     Value here = at(p);
     int64_t q = p;
+    const bool bounded = !nilp(limit);
     for (;;) {
       q = run_end(q);
+      if (bounded && q >= lim) return limit;   // textprop.c: stop at LIMIT, don't walk past it
       if (q >= o.hi) return limit;
       if (!same(here, at(q))) break;
     }
-    return !nilp(limit) && lim < q ? limit : make_fixnum(q);
+    return bounded && lim < q ? limit : make_fixnum(q);
   }
   if (p <= o.lo) return limit;
   Value here = at(p - 1);
   int64_t q = p - 1;
   for (;;) {
     int64_t s = run_start(q);
+    if (!nilp(limit) && s <= lim) return limit;
     if (s <= o.lo) return limit;
     if (!same(here, at(s - 1))) return !nilp(limit) && lim > s ? limit : make_fixnum(s);
     q = s - 1;

@@ -12,15 +12,19 @@
 // property when parse-sexp-lookup-properties is non-nil, otherwise the
 // buffer's syntax table (UPDATE_SYNTAX_TABLE in syntax.c caches the same).
 #include <algorithm>
+#include <cstring>
 #include <vector>
 #include "editor/buffer.hpp"
 #include "editor/regex.hpp"
 #include "editor/textprop.hpp"
+#include "gc/heap.hpp"
+#include "prims/chartab.hpp"
 #include "prims/defun.hpp"
 
 namespace el {
 
 Value syntax_entry_of(int64_t c);
+Value standard_syntax_table();   // unidata.cpp
 
 namespace {
 
@@ -118,13 +122,33 @@ struct Ctx {
   }
   int plain_swf(int c) const {
     if (c < 128) [[likely]] {
-      if (!ascii_valid) [[unlikely]] {
-        for (int i = 0; i < 128; ++i) ascii_swf[i] = entry_code(syntax_entry_of(i));
-        ascii_valid = true;
-      }
+      if (!ascii_valid) [[unlikely]] fill_ascii();
       return ascii_swf[c];
     }
     return entry_code(syntax_entry_of(c));
+  }
+  // The ASCII codes of the current syntax table, shared by every scan
+  // until a table is modified or another table is current (a Ctx is
+  // built per primitive call: filling 128 entries each time dominated
+  // short scans like forward-comment over one character).
+  void fill_ascii() const {
+    struct Shared {
+      Value table = Qnil, std = Qnil;
+      uint64_t writes = ~uint64_t(0);
+      int codes[128];
+      Shared() { staticpro(&table); staticpro(&std); }   // rooted: an address is never reused under us
+    };
+    static Shared sh;
+    const Value t = char_table_p(b->syntax_table) ? b->syntax_table : Qnil;
+    const Value st = standard_syntax_table();
+    if (!(sh.table == t) || !(sh.std == st) || sh.writes != char_table_writes) {
+      for (int i = 0; i < 128; ++i) sh.codes[i] = entry_code(syntax_entry_of(i));
+      sh.table = t;
+      sh.std = st;
+      sh.writes = char_table_writes;
+    }
+    std::memcpy(ascii_swf, sh.codes, sizeof ascii_swf);
+    ascii_valid = true;
   }
   static int entry_code(Value e) { return consp(e) && fixnump(XCAR(e)) ? int(xfixnum(XCAR(e))) : Swhitespace; }
   int SWF(int64_t pos) const {

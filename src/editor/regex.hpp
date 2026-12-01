@@ -49,6 +49,17 @@ class Regex {
   int nregs_ = 0;
   bool fold_ = false;
   bool anchored_start_ = false;
+  bool anchored_point_ = false;   // starts with \=: only point can match
+  // The characters a match can start with (regex-emacs.c fastmap).
+  uint64_t fast_lo_[4] = {};   // chars 0..255
+  bool fast_high_ = true;      // some char >= 256 may start a match
+  bool fast_all_ = true;       // no map: try every position
+  bool high_char_ = false;     // a literal char >= 256 can start a match
+  mutable uint64_t fold_lo_[4] = {};          // fast_lo_ closed under the canon table
+  mutable const void* fold_table_ = reinterpret_cast<const void*>(1);  // ... of this case table (1: none yet)
+  void compute_fastmap();
+  int64_t match_any(const Subject& s, int64_t start, int64_t last_start, int64_t limit,
+                    std::vector<int64_t>& groups) const;
   friend struct RegexCompiler;
 };
 

@@ -377,11 +377,21 @@ void mark_blv_roots(Tracer& t) {
   for (Blv* b : all_blvs) t.mark(b->default_value);
 }
 
+// A buffer has hundreds of locals and every variable read in it looks one
+// up: an index (symbol -> cell) replaces the alist walk. It is rebuilt when
+// `locals' has a new head (a push, a rebuild) or locals_gen moved (an
+// in-place splice). Lisp can't mutate the alist itself: it is internal.
 static Value local_cell(BufferObj* b, Symbol* s) {
-  Value sym = make_symbol_value(s);
-  for (Value l = b->locals; consp(l); l = XCDR(l))
-    if (XCAR(XCAR(l)) == sym) return XCAR(l);
-  return Qnil;
+  if (!(b->locals_head == b->locals) || b->locals_index_gen != b->locals_gen) {
+    b->locals_index.clear();
+    for (Value l = b->locals; consp(l); l = XCDR(l))
+      if (consp(XCAR(l)) && symbolp(XCAR(XCAR(l))))
+        b->locals_index.try_emplace(xsymbol(XCAR(XCAR(l))), XCAR(l));   // first entry wins, like the walk
+    b->locals_head = b->locals;
+    b->locals_index_gen = b->locals_gen;
+  }
+  auto it = b->locals_index.find(s);
+  return it == b->locals_index.end() ? Qnil : it->second;
 }
 
 Value blv_value(Symbol* s) {
@@ -496,7 +506,7 @@ void restore_state(int which, Value st) {
       BufferObj* b = cur();
       b->pt = std::clamp(m->pos, b->begv, b->zv);
     }
-    if (m->buf) { std::erase(m->buf->markers, m); m->buf = nullptr; }
+    if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; }
     return;
   }
   extern void labeled_restrictions_restore(Value);
@@ -516,7 +526,7 @@ void restore_state(int which, Value st) {
     b->zv = m2->pos;
     b->pt = std::clamp(b->pt, b->begv, b->zv);
   }
-  for (MarkerObj* m : {m1, m2}) if (m->buf) { std::erase(m->buf->markers, m); m->buf = nullptr; }
+  for (MarkerObj* m : {m1, m2}) if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; }
 }
 
 // ------------------------------------------------------------ buffers
@@ -584,6 +594,7 @@ static Value new_buffer(Value name) {
     if (have) continue;
     Value d = sym == Q<"mode-name"> ? make_string_auto("Fundamental") : default_value_of(sym);
     b->locals = nconc_append(b->locals, cons(sym, d == Qunbound ? Qnil : d));
+    ++b->locals_gen;
   }
   return v;
 }
@@ -848,6 +859,7 @@ EL_INIT_PRIO(init_buffers, 30) {
       if (have) continue;
       Value d = sym == Q<"mode-name"> ? make_string_auto("Fundamental") : default_value_of(sym);
       b->locals = nconc_append(b->locals, cons(sym, d == Qunbound ? Qnil : d));
+    ++b->locals_gen;
     }
   }
 
@@ -901,6 +913,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     bool cl = clone && !nilp(*clone);
     if (cl) {
       b->locals = funcall_lisp(Q<"copy-alist">, {src->locals});
+      ++b->locals_gen;
       b->syntax_table = src->syntax_table;
       b->case_table = src->case_table;
       b->category_table = src->category_table;
@@ -1343,7 +1356,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     return marker_object(m);
   });
   DEFUN("set-marker", (Ref<MarkerObj> m, Value pos, Opt<Value> buf) -> Value {
-    if (m->buf) std::erase(m->buf->markers, m.ptr());
+    if (m->buf) unlink_marker(m->buf->markers, m.ptr());
     if (nilp(pos)) { m->buf = nullptr; m->bufv = Qnil; return m; }
     Value bv = buffer_arg(buf.value_or(Qnil));
     BufferObj* b = native_of<BufferObj>(bv);
@@ -1402,6 +1415,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     Value out = Qnil;
     for (Value l = cur()->locals; consp(l); l = XCDR(l)) if (!(XCAR(XCAR(l)) == sym)) out = cons(XCAR(l), out);
     cur()->locals = nreverse_list(out);
+    ++cur()->locals_gen;
     return s;
   });
   // buffer.c Fkill_all_local_variables / reset_buffer_local_variables.
@@ -1461,6 +1475,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     out = cons(cons(Q<"mode-name">, make_string_auto("Fundamental")), out);
     out = cons(cons(Q<"major-mode">, Q<"fundamental-mode">), out);
     b->locals = nreverse_list(out);
+    ++b->locals_gen;
     return Qnil;
   });
   DEFUN("local-variable-p", (Sym s, Opt<Value> buf) -> bool {

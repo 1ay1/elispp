@@ -48,6 +48,9 @@ template <> struct TypeTraits<CharTableObj> {
   static constexpr bool is_fixnum = false;
 };
 
+// Bumped by every char-table write (caches of table lookups check it).
+extern uint64_t char_table_writes;
+
 inline CharTableObj* xchartab(Value v) { return native_of<CharTableObj>(v); }
 Value make_char_table(Value purpose, Value init);
 bool char_table_p(Value v);

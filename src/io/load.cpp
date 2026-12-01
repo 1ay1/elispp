@@ -920,6 +920,11 @@ EL_INIT(init_load) {
     return r;
   });
   DEFUN("garbage-collect-maybe", (Value f) -> Value { return Qnil; });
+  // Debug: how many markers a buffer has (each costs every insert/delete).
+  DEFUN("elispp--marker-count", (Opt<Value> buf) -> int64_t {
+    BufferObj* b = buf && !nilp(*buf) ? native_of<BufferObj>(*buf) : current_buffer();
+    return int64_t(b->markers.size());
+  });
   // (TOTAL IDLE PENDING-BYTES ABORTED): collections so far, how many ran at
   // an idle point, bytes allocated since the last one, and idle collections
   // abandoned because input arrived. TOTAL - IDLE collections interrupted a

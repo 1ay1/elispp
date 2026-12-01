@@ -730,7 +730,7 @@ void restore_body(Reader& R, Value v, Pending& P) {
     }
     case PVec::Marker: {
       MarkerObj* m = native_of<MarkerObj>(v);
-      if (m->buf) std::erase(m->buf->markers, m);
+      if (m->buf) unlink_marker(m->buf->markers, m);
       m->bufv = in.val(); m->pos = in.i64(); m->insertion_type = in.u8();
       m->buf = pvecp(m->bufv, PVec::Buffer) ? native_of<BufferObj>(m->bufv) : nullptr;
       if (!m->buf) m->bufv = Qnil;
@@ -764,6 +764,7 @@ void restore_body(Reader& R, Value v, Pending& P) {
       Value locals = Qnil;
       for (size_t i = cells.size(); i-- > 0;) locals = cons(cons(cells[i].first, cells[i].second), locals);
       b->locals = locals;
+      ++b->locals_gen;
       b->syntax_table = in.val(); b->case_table = in.val(); b->category_table = in.val();
       b->keymap = in.val(); b->mark = in.val();
       uint8_t fl = in.u8();

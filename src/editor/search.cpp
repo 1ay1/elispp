@@ -413,6 +413,13 @@ EL_INIT(init_search) {
     size_t n = match_regs.size();
     while (n >= 2 && match_regs[n - 2] < 0) n -= 2;
     bool markers = !integers && pvecp(match_object, PVec::Buffer);
+    // search.c: RESEAT frees REUSE's markers first.
+    if (reuse && consp(*reuse) && reseat && !nilp(*reseat))
+      for (Value l = *reuse; consp(l); l = XCDR(l))
+        if (pvecp(XCAR(l), PVec::Marker)) {
+          auto* m = native_of<MarkerObj>(XCAR(l));
+          if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; m->bufv = Qnil; }
+        }
     GcVec items;
     for (size_t i = 0; i < n; ++i) {
       if (match_regs[i] < 0) { items.push_back(Qnil); continue; }
@@ -444,6 +451,16 @@ EL_INIT(init_search) {
       match_regs.push_back(as<Fixnum>(x).get());
     }
     if (match_regs.size() & 1) match_regs.push_back(-1);
+    // search.c: with RESEAT, markers in LIST point nowhere afterwards (they
+    // were made by match-data for save-match-data; left live, every later
+    // insertion and deletion would have to adjust them until the GC).
+    if (reseat && !nilp(*reseat))
+      for (Value l = list; consp(l); l = XCDR(l))
+        if (pvecp(XCAR(l), PVec::Marker)) {
+          auto* m = native_of<MarkerObj>(XCAR(l));
+          if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; m->bufv = Qnil; }
+          xcons(l)->car = Qnil;   // search.c: XSETCAR (list, Qnil)
+        }
     return Qnil;
   });
   DEFUN("match-data--translate", (Int64 n) -> Value {

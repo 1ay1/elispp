@@ -4,6 +4,7 @@
 //   read-only checks (buffer-read-only, `read-only' text property),
 //   before-change-functions / after-change-functions / first-change-hook,
 //   undo records exactly as GNU Emacs writes them, and modification ticks.
+#include <algorithm>
 #include "editor/insdel.hpp"
 #include "editor/buffer.hpp"
 #include "editor/textprop.hpp"
@@ -80,8 +81,11 @@ static void check_text_read_only(BufferObj* b, int64_t start, int64_t end) {
   // verify_interval_modification, deletion/replacement case.
   bool buffer_ro = !nilp(find_symbol_value(Q<"buffer-read-only">)) && nilp(inh);
   int64_t p = start - 1;
-  for (const PropRun& r : b->props.runs) {
-    if (r.end <= start - 1 || r.start >= end - 1) continue;
+  const auto& rs = b->props.runs;
+  auto ri = std::upper_bound(rs.begin(), rs.end(), start - 1, [](int64_t q, const PropRun& r) { return q < r.end; });
+  for (; ri != rs.end() && ri->start < end - 1; ++ri) {
+    const PropRun& r = *ri;
+    if (r.end <= start - 1) continue;
     if (r.start > p) break;  // gap (shouldn't happen: runs partition the text)
     Value ro = textget(r.plist, Q<"read-only">);
     bool implied = nilp(ro) || (!nilp(inh) && !consp(inh));

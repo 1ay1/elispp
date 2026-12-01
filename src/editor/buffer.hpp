@@ -1,6 +1,7 @@
 // editor/buffer.hpp — buffer and marker objects.
 #pragma once
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "core/types.hpp"
 #include "editor/textprop.hpp"
@@ -28,6 +29,13 @@ struct BufferObj final : NativeObj {
   bool inhibit_hooks = false;
   int64_t pt = 1, begv = 1, zv = 1;   // 1-based char positions; zv = end of accessible region
   Value locals = Qnil;                // alist (SYM . VAL)
+  // An index over `locals' (symbol -> its cell), valid while locals_head
+  // is `locals' and locals_gen is unchanged; buffer.cpp bumps locals_gen
+  // on every structural change it makes below the head.
+  mutable std::unordered_map<const void*, Value> locals_index;
+  mutable Value locals_head = Qunbound;
+  mutable uint64_t locals_index_gen = ~uint64_t(0);
+  uint64_t locals_gen = 0;
   Value self = Qnil;
   Value syntax_table = Qnil;
   Value case_table = Qnil;
@@ -86,6 +94,15 @@ struct OverlayObj final : NativeObj {
   }
 };
 
+// Remove M from a buffer's marker list. Markers are mostly unlinked in
+// LIFO order (save-excursion's point marker, temporaries), so search from
+// the back: O(1) in practice where std::erase scanned thousands of entries.
+struct MarkerObj;
+inline void unlink_marker(std::vector<MarkerObj*>& v, MarkerObj* m) {
+  for (size_t i = v.size(); i-- > 0;)
+    if (v[i] == m) { v.erase(v.begin() + ptrdiff_t(i)); return; }
+}
+
 struct MarkerObj final : NativeObj {
   BufferObj* buf = nullptr;
   Value bufv = Qnil;
@@ -94,7 +111,7 @@ struct MarkerObj final : NativeObj {
   bool insertion_type = false;
   bool dying = false;     // being swept: the collector unlinks dying markers in bulk
   ~MarkerObj() override {
-    if (buf) std::erase(buf->markers, this);
+    if (buf) unlink_marker(buf->markers, this);
   }
   void trace(Tracer& t) override { t.mark(bufv); }
 };

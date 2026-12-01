@@ -78,6 +78,14 @@ int64_t canon_char(int64_t c) {
   Value v = xchartab(canon)->get(c);
   return fixnump(v) ? xfixnum(v) : c;
 }
+// Identity of the table canon_char consults now (caches keyed on it).
+const void* canon_table_id() {
+  if (nilp(std_case)) return nullptr;
+  CharTableObj* ct = case_table_of_buffer();
+  Value canon = ct->extras.size() > 1 ? ct->extras[1] : Qnil;
+  return char_table_p(canon) ? static_cast<const void*>(xchartab(canon)) : static_cast<const void*>(ct);
+}
+
 // Next member of C's case equivalence class (eqv table cycle).
 int64_t eqv_next_char(int64_t c) {
   if (nilp(std_case)) return c;
