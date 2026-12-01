@@ -3,6 +3,7 @@
 // error helpers and gnutls-available-p. TLS sessions on network processes
 // live in libs/gnutls_tls.cpp.
 #include <cstring>
+#include "core/platform.hpp"
 #include "libs/gnutls.hpp"
 #include "prims/defun.hpp"
 
@@ -121,7 +122,7 @@ Value symmetric_aead(bool encrypting, gnutls_cipher_algorithm_t gca, const std::
       storage.data(), &storage_length);
   Value output = Qnil;
   if (ret >= GNUTLS_E_SUCCESS) output = unibyte(storage.data(), storage_length);
-  explicit_bzero(storage.data(), storage.size());
+  el::platform::secure_zero(storage.data(), storage.size());
   gnutls_aead_cipher_deinit(acipher);
   if (ret < GNUTLS_E_SUCCESS)
     error(encrypting ? "GnuTLS AEAD cipher %s encryption failed: %s" : "GnuTLS AEAD cipher %s decryption failed: %s",
@@ -156,7 +157,7 @@ Value symmetric(bool encrypting, Value cipher, Value key, Value iv, Value input,
   if (gnutls_cipher_get_tag_size(gca) > 0) {
     Value out = symmetric_aead(encrypting, gca, kdata, vdata, idata, aead_auth);
     clear_key(key);
-    explicit_bzero(kdata.data(), kdata.size());
+    el::platform::secure_zero(kdata.data(), kdata.size());
     return out;
   }
   size_t block = gnutls_cipher_get_block_size(gca);
@@ -174,7 +175,7 @@ Value symmetric(bool encrypting, Value cipher, Value key, Value iv, Value input,
   ret = (encrypting ? gnutls_cipher_encrypt2 : gnutls_cipher_decrypt2)(h, idata.data(), idata.size(), storage.data(),
                                                                        storage.size());
   clear_key(key);
-  explicit_bzero(kdata.data(), kdata.size());
+  el::platform::secure_zero(kdata.data(), kdata.size());
   gnutls_cipher_deinit(h);
   if (ret < GNUTLS_E_SUCCESS)
     error(encrypting ? "GnuTLS cipher %s encryption failed: %s" : "GnuTLS cipher %s decryption failed: %s",

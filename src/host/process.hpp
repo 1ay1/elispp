@@ -18,6 +18,7 @@
 #pragma once
 #include <sys/types.h>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include "gc/heap.hpp"
@@ -75,8 +76,16 @@ std::vector<Value>& process_table();
 // for find-operation-coding-system: start-process / open-network-stream).
 void setup_process_coding(ProcObj* p, Value coding_arg, Value op_args_list);
 
-// pty.cpp: open a pty master; returns master fd and sets SLAVE name, -1 on failure.
-int open_pty(std::string& slave);
+// pty.cpp: a pseudo-terminal configured like sysdep.c child_setup_tty.
+// The slave fd is the one that was configured: keep it open while the child
+// is set up, because BSD kernels (macOS) reset a pty's termios when its last
+// slave descriptor closes. nullopt when no pty could be had.
+struct Pty {
+  int master = -1;
+  int slave = -1;
+  std::string name;   // the slave's device path
+};
+std::optional<Pty> open_pty();
 
 // libs/gnutls_tls.cpp: TLS on network processes (gnutls.c). All are no-ops
 // (tls_active false) for processes without a TLS session.

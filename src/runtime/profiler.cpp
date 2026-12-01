@@ -13,7 +13,10 @@
 #include <csignal>
 #include <cstring>
 #include <ctime>
+#include <sys/time.h>
+#if defined(SIGEV_THREAD_ID) || defined(__linux__)
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include "gc/heap.hpp"
 #include "prims/defun.hpp"
@@ -205,18 +208,28 @@ ProfilerLog cpu;
 ProfilerLog memory;
 Value cpu_interval = Qnil;
 enum { NOT_RUNNING, TIMER_SETTIME_RUNNING, SETITIMER_RUNNING } cpu_running = NOT_RUNNING;
+// Per-thread POSIX timers (timer_create + SIGEV_THREAD_ID) where the
+// system has them (Linux); elsewhere the process-wide ITIMER_PROF, as
+// Emacs itself falls back to (the Lisp thread is the one running Lisp).
+#if defined(SIGEV_THREAD_ID)
+#define ELISPP_THREAD_TIMERS 1
 timer_t profiler_timer;
 bool profiler_timer_ok = false;
 pid_t timer_tid = 0;
+#else
+#define ELISPP_THREAD_TIMERS 0
+#endif
 
 void handle_profiler_signal(int) {
   int saved = errno;
   if (!bt_switching && cpu.log) {
     int64_t count = 1;
+#if ELISPP_THREAD_TIMERS
     if (profiler_timer_ok) {
       int overruns = timer_getoverrun(profiler_timer);
       if (overruns > 0) count += overruns;
     }
+#endif
     add_sample(&cpu, count);
   }
   errno = saved;
@@ -232,6 +245,7 @@ int setup_cpu_timer(Value interval) {
   sigemptyset(&action.sa_mask);
   action.sa_flags = SA_RESTART;
   sigaction(SIGPROF, &action, nullptr);
+#if ELISPP_THREAD_TIMERS
   pid_t tid = pid_t(syscall(SYS_gettid));
   if (profiler_timer_ok && timer_tid != tid) {
     timer_delete(profiler_timer);
@@ -258,14 +272,26 @@ int setup_cpu_timer(Value interval) {
     itimerspec spec{ts, ts};
     if (timer_settime(profiler_timer, 0, &spec, nullptr) == 0) return TIMER_SETTIME_RUNNING;
   }
+#endif
+  itimerval it{};
+  it.it_interval.tv_sec = ts.tv_sec;
+  it.it_interval.tv_usec = std::max<long>(1, ts.tv_nsec / 1000);
+  it.it_value = it.it_interval;
+  if (setitimer(ITIMER_PROF, &it, nullptr) == 0) return SETITIMER_RUNNING;
   return NOT_RUNNING;
 }
 
 Value cpu_stop() {
   if (cpu_running == NOT_RUNNING) return Qnil;
+#if ELISPP_THREAD_TIMERS
   if (cpu_running == TIMER_SETTIME_RUNNING) {
     itimerspec disable{};
     timer_settime(profiler_timer, 0, &disable, nullptr);
+  }
+#endif
+  if (cpu_running == SETITIMER_RUNNING) {
+    itimerval disable{};
+    setitimer(ITIMER_PROF, &disable, nullptr);
   }
   signal(SIGPROF, SIG_IGN);
   cpu_running = NOT_RUNNING;

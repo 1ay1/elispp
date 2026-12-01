@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <functional>
 #include <string>
+#include "core/platform.hpp"
 #include "compiler/compiler.hpp"
 #include "dump/dump.hpp"
 #include "editor/buffer.hpp"
@@ -37,6 +38,7 @@ static bool engine_initialized = false;
 
 Runtime::Runtime(Options opt, Host* host) : opt_(std::move(opt)), host_(host), owns_host_(false) {
   if (!host_) { host_ = new Host; owns_host_ = true; }
+  if (opt_.lisp_dir.empty()) opt_.lisp_dir = el::platform::emacs_dir() + "/lisp";   // the installed Emacs, found
   current_rt = this;
   set_active_host(host_);
 }
@@ -98,12 +100,9 @@ void* lisp_thread(void* p) {
   auto* ctx = static_cast<ThreadCtx*>(p);
   char bottom;
   gc_set_stack_bottom(&bottom + 256);
-  pthread_attr_t attr;
-  pthread_getattr_np(pthread_self(), &attr);
-  void* lo;
-  size_t sz;
-  pthread_attr_getstack(&attr, &lo, &sz);
-  pthread_attr_destroy(&attr);
+  void* lo = nullptr;
+  size_t sz = 0;
+  el::platform::thread_stack(&lo, &sz);
   c_stack_limit = static_cast<char*>(lo) + 256 * 1024;
   try {
     init_engine(*ctx->rt, *ctx->opt);

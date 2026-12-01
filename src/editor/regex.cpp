@@ -234,7 +234,7 @@ struct RegexCompiler {
   // including the closing "\}" (i is just past "\{"); HI = -1 means no
   // upper bound.
   void parse_interval(int64_t& lo, int64_t& hi) {
-    constexpr int64_t RE_DUP_MAX = 0xFFFF;
+    constexpr int64_t kReDupMax = 0xFFFF;
     int64_t c = 0;
     // GET_INTERVAL_COUNT
     auto count = [&](int64_t& num) {
@@ -242,7 +242,7 @@ struct RegexCompiler {
       c = p[i++];
       while ('0' <= c && c <= '9') {
         if (num < 0) num = 0;
-        if (RE_DUP_MAX / 10 - (RE_DUP_MAX % 10 < c - '0') < num) bad("Invalid content of \\{\\}");
+        if (kReDupMax / 10 - (kReDupMax % 10 < c - '0') < num) bad("Invalid content of \\{\\}");
         num = num * 10 + c - '0';
         if (i >= p.size()) bad("Unmatched \\{");
         c = p[i++];

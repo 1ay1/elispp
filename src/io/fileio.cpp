@@ -11,6 +11,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include "core/platform.hpp"
 #include "editor/buffer.hpp"
 #include "editor/regex.hpp"
 #include "prims/defun.hpp"
@@ -65,8 +66,8 @@ static Value file_attributes(const std::string& path, bool names) {
     if (passwd* pw = getpwuid(st.st_uid)) uid = make_string_auto(pw->pw_name);
     if (group* gr = getgrgid(st.st_gid)) gid = make_string_auto(gr->gr_name);
   }
-  return list({type, make_fixnum(int64_t(st.st_nlink)), uid, gid, lisp_time(st.st_atim), lisp_time(st.st_mtim),
-               lisp_time(st.st_ctim), make_integer(int64_t(st.st_size)), make_string_auto(mode_string(st.st_mode)), Qt,
+  return list({type, make_fixnum(int64_t(st.st_nlink)), uid, gid, lisp_time(el::platform::atime(st)), lisp_time(el::platform::mtime(st)),
+               lisp_time(el::platform::ctime(st)), make_integer(int64_t(st.st_size)), make_string_auto(mode_string(st.st_mode)), Qt,
                make_integer(int64_t(st.st_ino)), make_integer(int64_t(st.st_dev))});
 }
 
@@ -320,7 +321,7 @@ EL_INIT(init_fileio) {
     if (S_ISDIR(st.st_mode)) xsignal2(Qfile_error, make_string_auto("Non-regular file"), file);
     if (!copy_contents(from, to, st.st_mode & 07777)) file_error("Copying file", newname, errno);
     if (keep_time) {
-      timespec ts[2] = {st.st_atim, st.st_mtim};
+      timespec ts[2] = {el::platform::atime(st), el::platform::mtime(st)};
       utimensat(AT_FDCWD, to.c_str(), ts, 0);
     }
     return Qnil;
@@ -440,8 +441,8 @@ EL_INIT(init_fileio) {
     if (!nilp(handler)) return funcall_lisp(handler, {Q<"set-visited-file-modtime">, Qnil});
     struct stat st;
     if (stat(str(f).c_str(), &st) == 0) {
-      b->visited_modtime_sec = st.st_mtim.tv_sec;
-      b->visited_modtime_nsec = st.st_mtim.tv_nsec;
+      b->visited_modtime_sec = el::platform::mtime(st).tv_sec;
+      b->visited_modtime_nsec = el::platform::mtime(st).tv_nsec;
       b->visited_modtime_size = st.st_size;
     } else if (errno != ENOENT && errno != ENOTDIR) {
       file_error("Getting attributes", f, errno);
@@ -462,7 +463,7 @@ EL_INIT(init_fileio) {
       if (errno != ENOENT && errno != ENOTDIR) return false;
       return b->visited_modtime_nsec == -1;
     }
-    return st.st_mtim.tv_sec == b->visited_modtime_sec && st.st_mtim.tv_nsec == b->visited_modtime_nsec &&
+    return el::platform::mtime(st).tv_sec == b->visited_modtime_sec && el::platform::mtime(st).tv_nsec == b->visited_modtime_nsec &&
            (b->visited_modtime_size < 0 || st.st_size == b->visited_modtime_size);
   });
   DEFUN("next-read-file-uses-dialog-p", () -> bool { return false; });
@@ -924,8 +925,8 @@ EL_INIT(init_fileio) {
     if (file_locked) funcall_lisp(Q<"unlock-file">, {lockname});
     if (have_mtime) {
       BufferObj* b = current_buffer();
-      b->visited_modtime_sec = st.st_mtim.tv_sec;
-      b->visited_modtime_nsec = st.st_mtim.tv_nsec;
+      b->visited_modtime_sec = el::platform::mtime(st).tv_sec;
+      b->visited_modtime_nsec = el::platform::mtime(st).tv_nsec;
       b->visited_modtime_size = st.st_size;
     }
     if (!ok) file_error("Write error", filename, save_errno);

@@ -101,7 +101,7 @@ struct Host {
 
 // ------------------------------------------------------------ the runtime
 struct Options {
-  std::string lisp_dir = "/usr/share/emacs/31.1/lisp";   // Emacs's lisp/ tree
+  std::string lisp_dir;   // Emacs's lisp/ tree; empty: the installed Emacs, found ($ELISPP_EMACS_DIR, /usr, Homebrew, MacPorts)
   std::vector<std::string> extra_load_path;                // prepended
   std::vector<std::string> command_line_args;
   size_t lisp_stack_bytes = size_t(1) << 30;               // C stack of the Lisp thread

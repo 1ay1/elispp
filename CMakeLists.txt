@@ -41,14 +41,22 @@ if(ELISPP_TOP_LEVEL)
 endif()
 
 set(ELISPP_WARNINGS -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
-set(ELISPP_OPT -fno-plt -fno-semantic-interposition)
+if(APPLE)   # Mach-O has no PLT / ELF interposition: the flags would only warn
+  set(ELISPP_OPT)
+else()
+  set(ELISPP_OPT -fno-plt -fno-semantic-interposition)
+endif()
 if(ELISPP_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     list(APPEND ELISPP_OPT -flto=thin)
     add_link_options(-flto=thin)
     # Incremental ThinLTO: only modules whose bitcode (or imports) changed
     # are re-optimized at link time (20 s -> ~3 s after a one-file edit).
-    add_link_options(-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache)
+    if(APPLE)   # ld64 / ld-prime spell it differently
+      add_link_options(-Wl,-cache_path_lto,${CMAKE_BINARY_DIR}/thinlto-cache)
+    else()
+      add_link_options(-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache)
+    endif()
   else()
     list(APPEND ELISPP_OPT -flto=auto)
     add_link_options(-flto=auto)
@@ -71,7 +79,15 @@ target_include_directories(elispp_lisp
   PUBLIC ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
 target_compile_options(elispp_lisp PRIVATE ${ELISPP_WARNINGS} ${ELISPP_OPT})
 target_compile_definitions(elispp_lisp PRIVATE ELISPP_LISP_DIR="${PROJECT_SOURCE_DIR}/lisp")
-target_link_libraries(elispp_lisp PUBLIC gmp z nettle)
+# Required libraries, found wherever the system keeps them (/usr on Linux,
+# Homebrew / MacPorts prefixes on macOS).
+find_path(ELISPP_GMP_INCLUDE gmp.h REQUIRED)
+find_library(ELISPP_GMP gmp REQUIRED)
+find_path(ELISPP_NETTLE_INCLUDE nettle/sha2.h REQUIRED)
+find_library(ELISPP_NETTLE nettle REQUIRED)
+find_package(ZLIB REQUIRED)
+target_include_directories(elispp_lisp SYSTEM PUBLIC ${ELISPP_GMP_INCLUDE} ${ELISPP_NETTLE_INCLUDE})
+target_link_libraries(elispp_lisp PUBLIC ${ELISPP_GMP} ${ELISPP_NETTLE} ZLIB::ZLIB)
 # Headers dominate compile time (~1.3 s of a ~2 s frontend per TU); parse
 # the common set once. Edits to these headers rebuild everything anyway.
 option(ELISPP_PCH "Precompile the common headers" ON)
@@ -81,6 +97,12 @@ if(ELISPP_PCH)
     <memory> <string> <string_view> <unordered_map> <utility> <vector>
     "${PROJECT_SOURCE_DIR}/src/gc/heap.hpp"
     "${PROJECT_SOURCE_DIR}/src/prims/defun.hpp")
+  # Darwin's ucontext_t only holds the machine context when _XOPEN_SOURCE is
+  # defined before <signal.h>; thread.cpp defines it, and the PCH would
+  # include <signal.h> first (a 56-byte ucontext_t that getcontext overruns).
+  if(APPLE)
+    set_source_files_properties(${PROJECT_SOURCE_DIR}/src/runtime/thread.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  endif()
 endif()
 
 # ------------------------------------------------------------ optional libraries

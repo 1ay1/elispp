@@ -1,6 +1,7 @@
 // strings.cpp — string primitives and `format`.
 #include "gc/heap.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include "core/bignum.hpp"

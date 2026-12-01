@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include "core/platform.hpp"
 #include "compiler/compiler.hpp"
 #include "io/print.hpp"
 #include "io/reader.hpp"
@@ -624,18 +625,23 @@ EL_INIT(init_load) {
   defvar_lisp("initial-window-system", Qnil);
   {
     // emacs.c init_cmdargs: the directory and file name of the running binary.
-    char buf[4096];
-    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
-    std::string exe = n > 0 ? std::string(buf, size_t(n)) : cwd() + "/elispp";
+    std::string exe = el::platform::executable_path();
+    if (exe.empty()) exe = cwd() + "/elispp";
     size_t slash = exe.rfind('/');
     defvar_lisp("invocation-name", make_string_auto(exe.substr(slash + 1)));
     defvar_lisp("invocation-directory", make_string_auto(exe.substr(0, slash + 1)));
   }
   defvar_lisp("installation-directory", Qnil);
-  defvar_lisp("data-directory", make_string_auto("/usr/share/emacs/31.1/etc/"));
-  defvar_lisp("doc-directory", make_string_auto("/usr/share/emacs/31.1/etc/"));
-  defvar_lisp("exec-directory", make_string_auto("/usr/lib/emacs/31.1/"));
-  defvar_lisp("source-directory", make_string_auto("/usr/share/emacs/31.1/"));
+  {
+    // every directory follows from the one Emacs tree in use: <prefix>/share/emacs/<ver>
+    const std::string share = el::platform::emacs_dir();          // .../share/emacs/31.1
+    const std::string ver = share.substr(share.rfind('/') + 1);    // 31.1
+    const std::string prefix = share.substr(0, share.rfind("/share/emacs/"));
+    defvar_lisp("data-directory", make_string_auto(share + "/etc/"));
+    defvar_lisp("doc-directory", make_string_auto(share + "/etc/"));
+    defvar_lisp("exec-directory", make_string_auto(prefix + "/lib/emacs/" + ver + "/"));
+    defvar_lisp("source-directory", make_string_auto(share + "/"));
+  }
   defvar_lisp("purify-flag", Qnil);
   defvar_lisp("process-environment", Qnil);
   defvar_lisp("exec-path", Qnil);
@@ -666,7 +672,7 @@ EL_INIT(init_load) {
   // process-environment from environ
   {
     Value env = Qnil;
-    for (char** e = ::environ; *e; ++e) env = cons(make_string_auto(*e), env);
+    for (char** e = el::platform::environment(); *e; ++e) env = cons(make_string_auto(*e), env);
     set_default(Q<"process-environment">, nreverse_list(env));
   }
 

@@ -910,17 +910,13 @@ static Value make_process(Rest r) {
   std::string in_slave, out_slave;
   int in_master = -1, out_master = -1, in_slave_fd = -1, out_slave_fd = -1;
   if (pty_out) {
-    out_master = open_pty(out_slave);
-    if (out_master >= 0) out_slave_fd = open(out_slave.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (out_slave_fd < 0) { if (out_master >= 0) close(out_master); out_master = -1; pty_out = false; out_slave.clear(); }
+    if (auto p = open_pty()) { out_master = p->master; out_slave_fd = p->slave; out_slave = std::move(p->name); }
+    else pty_out = false;
   }
   if (pty_in) {
     if (pty_out) { in_slave = out_slave; in_master = fcntl(out_master, F_DUPFD_CLOEXEC, 0); in_slave_fd = fcntl(out_slave_fd, F_DUPFD_CLOEXEC, 0); }
-    else {
-      in_master = open_pty(in_slave);
-      if (in_master >= 0) in_slave_fd = open(in_slave.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
-      if (in_slave_fd < 0) { if (in_master >= 0) close(in_master); in_master = -1; pty_in = false; in_slave.clear(); }
-    }
+    else if (auto p = open_pty()) { in_master = p->master; in_slave_fd = p->slave; in_slave = std::move(p->name); }
+    else pty_in = false;
   }
   Spawned s;
   try {

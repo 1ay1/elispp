@@ -11,8 +11,25 @@
 // Dynamic bindings are thread-local exactly as in eval.c: on switch-out the
 // outgoing thread's let-bindings are undone (their values saved in its
 // specpdl), and on switch-in the incoming thread's are re-established.
+#if defined(__APPLE__)
+// Darwin still ships ucontext, behind _XOPEN_SOURCE (and _DARWIN_C_SOURCE
+// keeps the rest of the system API, e.g. MAP_ANON, visible). Must come
+// before any system header.
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 #include <sys/mman.h>
 #include <ucontext.h>
+#if defined(__APPLE__)
+// getcontext writes the machine context into the ucontext_t itself; without
+// _XOPEN_SOURCE seen first the struct has no room for it (see CMakeLists.txt).
+static_assert(sizeof(ucontext_t) > sizeof(void*) * 16, "ucontext_t lacks its machine context");
+#endif
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -21,6 +38,7 @@
 #include <deque>
 #include <string>
 #include <vector>
+#include "core/platform.hpp"
 #include "editor/buffer.hpp"
 #include "libs/libobj.hpp"
 #include "prims/defun.hpp"
@@ -450,11 +468,12 @@ static Value make_thread(Value function, Value name, Value disposition) {
   Value v = make_lib(t);
   t->self = v;
   GcRoot keep(v);
-  // C stack: 8 MiB with a guard page at the low end.
+  // C stack: 8 MiB with a guard page at the low end (a real page: 16 KiB on Apple Silicon).
+  const size_t kGuard = el::platform::page_size();
   t->cstack_size = size_t(8) << 20;
   t->cstack = mmap(nullptr, t->cstack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (t->cstack == MAP_FAILED) { t->cstack = nullptr; error("Cannot create thread stack"); }
-  mprotect(t->cstack, 4096, PROT_NONE);
+  mprotect(t->cstack, kGuard, PROT_NONE);
   // VM stack and backtrace array.
   constexpr size_t VM_SLOTS = size_t(1) << 20, BT_FRAMES = size_t(1) << 18;
   t->vm_bytes = VM_SLOTS * sizeof(Value);
@@ -471,11 +490,12 @@ static Value make_thread(Value function, Value name, Value disposition) {
   s.handlers.reserve(256);
   char* top = static_cast<char*>(t->cstack) + t->cstack_size;
   s.stack_bottom = top;
-  s.c_stack_limit = static_cast<char*>(t->cstack) + 4096 + 256 * 1024;
+  s.c_stack_limit = static_cast<char*>(t->cstack) + kGuard + 256 * 1024;
   s.current_buffer = current_buffer_value();   // a new thread starts in the creator's buffer
   getcontext(&t->ctx);
-  t->ctx.uc_stack.ss_sp = t->cstack;
-  t->ctx.uc_stack.ss_size = t->cstack_size;
+  // The coroutine's stack is the usable part, above the guard page.
+  t->ctx.uc_stack.ss_sp = static_cast<char*>(t->cstack) + kGuard;
+  t->ctx.uc_stack.ss_size = t->cstack_size - kGuard;
   t->ctx.uc_link = nullptr;
   makecontext(&t->ctx, reinterpret_cast<void (*)()>(entry_trampoline), 2, 0u, 0u);
   all.push_back(t);

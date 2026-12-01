@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "core/platform.hpp"
 #include "gc/heap.hpp"
 #include "prims/defun.hpp"
 
@@ -152,7 +153,7 @@ EL_INIT(init_sysproc) {
           add("cstime", jiffies(cstime, hz, Qnil));
           add("ctime", jiffies(cutime + cstime, hz, Qnil));
           timespec upt;
-          if (::clock_gettime(CLOCK_BOOTTIME, &upt) == 0) {
+          if (el::platform::uptime(&upt)) {
             Value uptime = call("time-convert", {cons(make_integer(int64_t(upt.tv_sec) * 1000000000 + upt.tv_nsec),
                                                       make_fixnum(1000000000)),
                                                  hz});

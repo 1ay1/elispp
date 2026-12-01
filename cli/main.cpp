@@ -1,8 +1,10 @@
 // cli/main.cpp — the `elispp` command: a batch-mode embedder of the engine.
 // Uses only the public API (include/elispp), like any editor would.
+#if defined(__linux__)
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
+#endif
 #include <unistd.h>
 #include <climits>
 #include <cstdio>
@@ -36,6 +38,11 @@ std::string absolute(const std::string& f) {
 // emacs.c load_seccomp: install a BPF filter from FILE before anything else.
 // Exits with status 1 if FILE is unreadable or not a valid filter array.
 void load_seccomp(const char* file) {
+#if !defined(__linux__)
+  // seccomp is Linux's; like an Emacs built without it, refuse rather than run unsandboxed
+  fprintf(stderr, "Failed to set seccomp filter %s: not supported on this system\n", file);
+  std::exit(1);
+#else
   FILE* f = fopen(file, "rb");
   if (!f) { fprintf(stderr, "Failed to open seccomp file %s: %s\n", file, strerror(errno)); std::exit(1); }
   std::string data;
@@ -54,6 +61,7 @@ void load_seccomp(const char* file) {
     fprintf(stderr, "Failed to set seccomp filter: %s\n", strerror(errno));
     std::exit(1);
   }
+#endif
 }
 
 }  // namespace

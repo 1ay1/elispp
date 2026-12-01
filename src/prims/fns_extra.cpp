@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <unistd.h>
 #include <cmath>
+#include "core/platform.hpp"
 #include "editor/buffer.hpp"
 #include "editor/insdel.hpp"
 #include "libs/treesit.hpp"

@@ -15,8 +15,12 @@
 #include <cstring>
 #include <ctime>
 #include <langinfo.h>
+#ifndef ALTMON_1   // glibc's standalone month names; elsewhere the ordinary ones
+#define ALTMON_1 MON_1
+#endif
 #include <locale.h>
 #include <string>
+#include "core/platform.hpp"
 #include "core/bignum.hpp"
 #include "gc/heap.hpp"
 #include "prims/defun.hpp"

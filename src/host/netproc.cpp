@@ -21,6 +21,7 @@
 #include <ifaddrs.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include "core/platform.hpp"
 #include "host/process.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
@@ -140,13 +141,17 @@ struct SockOpt {
   OptType type;
 };
 static const SockOpt socket_options[] = {
+#ifdef SO_BINDTODEVICE
     {":bindtodevice", SOL_SOCKET, SO_BINDTODEVICE, SOPT_IFNAME},
+#endif
     {":broadcast", SOL_SOCKET, SO_BROADCAST, SOPT_BOOL},
     {":dontroute", SOL_SOCKET, SO_DONTROUTE, SOPT_BOOL},
     {":keepalive", SOL_SOCKET, SO_KEEPALIVE, SOPT_BOOL},
     {":linger", SOL_SOCKET, SO_LINGER, SOPT_LINGER},
     {":oobinline", SOL_SOCKET, SO_OOBINLINE, SOPT_BOOL},
+#ifdef SO_PRIORITY
     {":priority", SOL_SOCKET, SO_PRIORITY, SOPT_INT},
+#endif
     {":reuseaddr", SOL_SOCKET, SO_REUSEADDR, SOPT_BOOL},
     {":nodelay", IPPROTO_TCP, TCP_NODELAY, SOPT_BOOL},
     {nullptr, 0, 0, SOPT_UNKNOWN}};
@@ -223,7 +228,11 @@ static void server_accept_connection(Value server) {
   ProcObj* ps = native_of<ProcObj>(server);
   USockaddr saddr;
   socklen_t len = sizeof saddr;
+#if defined(SOCK_CLOEXEC)
   int s = accept4(ps->out_fd, &saddr.sa, &len, SOCK_CLOEXEC);
+#else
+  int s = el::platform::finish_socket(accept(ps->out_fd, &saddr.sa, &len), true, false);
+#endif
   if (s < 0) {
     int code = errno;
     if (code != EAGAIN && code != EWOULDBLOCK && !nilp(ps->log))
@@ -315,9 +324,9 @@ static void connect_network_socket(ProcObj* p, Value addrinfos, int socktype, bo
     addrlen = get_lisp_to_sockaddr_size(ip_address, &family);
     if (!addrlen || addrlen > sizeof sa) continue;
     conv_lisp_to_sockaddr(family, ip_address, &sa.sa, addrlen);
-    int st = socktype | SOCK_CLOEXEC;
-    if (nowait && !p->server) st |= SOCK_NONBLOCK;
-    s = socket(family, st, protocol);
+    const bool nonblock = nowait && !p->server;
+    int st = socktype | el::platform::sock_cloexec | (nonblock ? el::platform::sock_nonblock : 0);
+    s = el::platform::finish_socket(socket(family, st, protocol), true, nonblock);
     if (s < 0) {
       xerrno = errno;
       continue;
@@ -762,7 +771,7 @@ EL_INIT_PRIO(init_netproc, 160) {
     if (!stringp(ifname)) wrong_type(Qstringp, ifname);
     if (xstring(ifname)->nbytes() >= IFNAMSIZ) error("interface name too long");
     std::string name(xstring(ifname)->sv());
-    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int s = el::platform::finish_socket(socket(AF_INET, SOCK_STREAM | el::platform::sock_cloexec, 0), true, false);
     if (s < 0) return Qnil;
     Value elts[5] = {Qnil, Qnil, Qnil, Qnil, Qnil};
     bool any = false;
@@ -774,9 +783,12 @@ EL_INIT_PRIO(init_netproc, 160) {
           {IFF_UP, "up"},           {IFF_BROADCAST, "broadcast"}, {IFF_DEBUG, "debug"},
           {IFF_LOOPBACK, "loopback"}, {IFF_POINTOPOINT, "pointopoint"}, {IFF_RUNNING, "running"},
           {IFF_NOARP, "noarp"},     {IFF_PROMISC, "promisc"},     {IFF_NOTRAILERS, "notrailers"},
-          {IFF_ALLMULTI, "allmulti"}, {IFF_MASTER, "master"},     {IFF_SLAVE, "slave"},
-          {IFF_MULTICAST, "multicast"}, {IFF_PORTSEL, "portsel"}, {IFF_AUTOMEDIA, "automedia"},
-          {IFF_DYNAMIC, "dynamic"}};
+          {IFF_ALLMULTI, "allmulti"}, {IFF_MULTICAST, "multicast"},
+#ifdef IFF_MASTER   // Linux bonding / media flags
+          {IFF_MASTER, "master"},   {IFF_SLAVE, "slave"},       {IFF_PORTSEL, "portsel"},
+          {IFF_AUTOMEDIA, "automedia"}, {IFF_DYNAMIC, "dynamic"},
+#endif
+      };
       Value fl = Qnil;
       int fnum = 1;
       for (auto [bit, nm] : flag_names) {
@@ -790,14 +802,20 @@ EL_INIT_PRIO(init_netproc, 160) {
       elts[4] = fl;
       any = true;
     }
+#ifdef SIOCGIFHWADDR   // Linux; BSDs report the link address through getifaddrs only
     if (ioctl(s, SIOCGIFHWADDR, &rq) == 0) {
       Value hw = make_vector(6, Qnil);
       for (int n = 0; n < 6; ++n) xvector(hw)->items()[n] = make_fixnum(uint8_t(rq.ifr_hwaddr.sa_data[n]));
       elts[3] = cons(make_fixnum(rq.ifr_hwaddr.sa_family), hw);
       any = true;
     }
+#endif
     if (ioctl(s, SIOCGIFNETMASK, &rq) == 0) {
+#ifdef ifr_netmask
       elts[2] = conv_sockaddr_to_lisp(&rq.ifr_netmask, sizeof rq.ifr_netmask);
+#else   // BSD: the netmask comes back in ifr_addr
+      elts[2] = conv_sockaddr_to_lisp(&rq.ifr_addr, sizeof rq.ifr_addr);
+#endif
       any = true;
     }
     if (ioctl(s, SIOCGIFBRDADDR, &rq) == 0) {

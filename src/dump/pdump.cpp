@@ -28,6 +28,7 @@
 // environment variables loadup derives values from; inside, the size+mtime
 // of every loaded file and the values of every variable `getenv' consulted
 // are checked. Any mismatch: ignore it, run loadup, rewrite.
+#include "core/platform.hpp"
 #include "dump/dump.hpp"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -303,11 +304,7 @@ uint64_t base_fingerprint() {
 // ------------------------------------------------------------ file
 constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '2'};
 
-std::string self_exe() {
-  char buf[4096];
-  ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
-  return n > 0 ? std::string(buf, size_t(n)) : std::string();
-}
+std::string self_exe() { return el::platform::executable_path(); }
 
 struct FileStamp { std::string path; int64_t size = -1, mtime_ns = -1; };
 FileStamp stamp(const std::string& path) {
@@ -315,7 +312,7 @@ FileStamp stamp(const std::string& path) {
   struct stat st;
   if (::stat(path.c_str(), &st) == 0) {
     s.size = st.st_size;
-    s.mtime_ns = int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+    s.mtime_ns = int64_t(el::platform::mtime(st).tv_sec) * 1000000000 + el::platform::mtime(st).tv_nsec;
   }
   return s;
 }

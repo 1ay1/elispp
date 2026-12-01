@@ -6,14 +6,13 @@
 // unix-sync / set-binary-mode, coding.c read-coding-system, charset.c
 // sort-charsets, print.c flush-standard-output, emacs.c invocation-name.
 #include <grp.h>
-#include <malloc.h>
 #include <pwd.h>
 #include <signal.h>
-#include <sys/sysinfo.h>
 #include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include "core/platform.hpp"
 #include "core/bignum.hpp"
 #include "core/chars.hpp"
 #include "editor/buffer.hpp"
@@ -42,9 +41,15 @@ const char* sig_name(int i) {
       {SIGHUP, "HUP"},   {SIGINT, "INT"},     {SIGQUIT, "QUIT"},     {SIGILL, "ILL"},   {SIGTRAP, "TRAP"},
       {SIGABRT, "ABRT"}, {SIGBUS, "BUS"},     {SIGFPE, "FPE"},       {SIGKILL, "KILL"}, {SIGUSR1, "USR1"},
       {SIGSEGV, "SEGV"}, {SIGUSR2, "USR2"},   {SIGPIPE, "PIPE"},     {SIGALRM, "ALRM"}, {SIGTERM, "TERM"},
-      {SIGSTKFLT, "STKFLT"}, {SIGCHLD, "CHLD"}, {SIGCONT, "CONT"},   {SIGSTOP, "STOP"}, {SIGTSTP, "TSTP"},
+#ifdef SIGSTKFLT
+      {SIGSTKFLT, "STKFLT"},
+#endif
+      {SIGCHLD, "CHLD"}, {SIGCONT, "CONT"},   {SIGSTOP, "STOP"}, {SIGTSTP, "TSTP"},
       {SIGTTIN, "TTIN"}, {SIGTTOU, "TTOU"},   {SIGURG, "URG"},       {SIGXCPU, "XCPU"}, {SIGXFSZ, "XFSZ"},
-      {SIGVTALRM, "VTALRM"}, {SIGPROF, "PROF"}, {SIGWINCH, "WINCH"}, {SIGIO, "POLL"},   {SIGPWR, "PWR"},
+      {SIGVTALRM, "VTALRM"}, {SIGPROF, "PROF"}, {SIGWINCH, "WINCH"}, {SIGIO, "POLL"},
+#ifdef SIGPWR
+      {SIGPWR, "PWR"},
+#endif
       {SIGSYS, "SYS"}};
   for (auto& t : tab)
     if (t.n == i) return t.s;
@@ -151,11 +156,10 @@ EL_INIT(init_compat) {
   DEFUN("memory-info", () -> Value {
     Value handler = call(Q<"find-file-name-handler">, {var("default-directory"), Q<"memory-info">});
     if (!nilp(handler)) return call(handler, {Q<"memory-info">});
-    struct sysinfo si;
-    if (sysinfo(&si)) return Qnil;
-    uint64_t u = si.mem_unit;
-    return list({make_integer(int64_t(si.totalram * u / 1024)), make_integer(int64_t(si.freeram * u / 1024)),
-                 make_integer(int64_t(si.totalswap * u / 1024)), make_integer(int64_t(si.freeswap * u / 1024))});
+    el::platform::Memory mem;
+    if (!el::platform::memory(&mem)) return Qnil;
+    return list({make_integer(int64_t(mem.total_ram / 1024)), make_integer(int64_t(mem.free_ram / 1024)),
+                 make_integer(int64_t(mem.total_swap / 1024)), make_integer(int64_t(mem.free_swap / 1024))});
   });
   DEFUN("malloc-trim", (Opt<Value> leave_padding) -> Value {
     int pad = 0;
@@ -164,20 +168,21 @@ EL_INIT(init_compat) {
       if (!fixnump(lp) || xfixnum(lp) < 0) wrong_type(Q<"wholenump">, lp);
       pad = int(xfixnum(lp));
     }
-    return malloc_trim(size_t(pad)) == 1 ? Qt : Qnil;
+    return el::platform::malloc_trim(size_t(pad)) ? Qt : Qnil;
   });
   DEFUN("malloc-info", () -> Value {
-    if (malloc_info(0, stderr)) error("malloc_info failed: %s", strerror(errno));
+    if (!el::platform::malloc_info_to_stderr()) error("malloc_info failed: %s", strerror(errno));
     return Qnil;
   });
   DEFUN("signal-names", () -> Value {
     Value names = Qnil;
-    int rtmin = SIGRTMIN, rtmax = SIGRTMAX;
-    for (int i = 0; i <= rtmax; ++i) {
+    const auto rt = el::platform::realtime_signals();
+    const int rtmin = rt.lo, rtmax = rt.hi;
+    for (int i = 0; i <= std::max(rtmax, NSIG - 1); ++i) {
       std::string n;
       if (i == 0) n = "EXIT";
       else if (const char* s = sig_name(i)) n = s;
-      else if (i >= rtmin) {
+      else if (rtmax >= rtmin && i >= rtmin && i <= rtmax) {
         // gnulib sig2str: the lower half counts up from RTMIN, the upper
         // half down from RTMAX.
         int delta = i - rtmin;
