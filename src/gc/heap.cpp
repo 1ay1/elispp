@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <mutex>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <thread>
 #include <csetjmp>
 #include <cstdlib>
@@ -27,6 +28,7 @@ namespace el {
 void mark_runtime_roots(Tracer&);   // eval.cpp
 void mark_obarray_roots(Tracer&);   // obarray.cpp
 void finalize_vec(VecLike* v);      // alloc.cpp
+void finalize_flush();              // alloc.cpp: deferred work of finalize_vec
 
 // Per-thread GC state (swapped by runtime/thread.cpp on a thread switch).
 void* stack_bottom = nullptr;
@@ -60,9 +62,15 @@ struct Block : BlockHdr {
 static_assert(sizeof(Block) <= SMALL_HDR);
 static_assert(sizeof(BlockHdr) <= LARGE_HDR);
 
+// Small classes, then medium ones sized to pack a block's 62 KiB with little
+// waste (2..24 objects per block). Only objects past the last class get a
+// dedicated allocation.
 constexpr uint32_t vec_classes[] = {16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256,
-                                    320, 384, 448, 512, 640, 768, 1024, 1280, 1536, 2048};
+                                    320, 384, 448, 512, 640, 768, 1024, 1280, 1536, 2048,
+                                    2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 9216,
+                                    10576, 12688, 15872, 21152, 31744};
 constexpr int N_VEC_CLASSES = sizeof(vec_classes) / sizeof(vec_classes[0]);
+constexpr uint32_t MAX_CLASS = vec_classes[N_VEC_CLASSES - 1];
 constexpr int N_POOLS = P_VEC_FIRST + N_VEC_CLASSES;
 
 struct PoolState {
@@ -74,7 +82,7 @@ struct PoolState {
 };
 
 PoolState pools[N_POOLS];
-uint8_t vec_class_for16[2048 / 16 + 1];  // (bytes+15)/16 -> pool
+uint8_t vec_class_for16[MAX_CLASS / 16 + 1];  // (bytes+15)/16 -> pool
 std::unordered_set<uintptr_t> all_blocks;
 std::vector<BlockHdr*> large_objects;
 uintptr_t heap_lo = UINTPTR_MAX, heap_hi = 0;
@@ -89,7 +97,7 @@ void init_pools() {
   pools[P_STRING] = {K_STRING, sizeof(String), {}};
   for (int i = 0; i < N_VEC_CLASSES; ++i) pools[P_VEC_FIRST + i] = {K_VEC, vec_classes[i], {}};
   int c = 0;
-  for (int u = 0; u <= 2048 / 16; ++u) {
+  for (int u = 0; u <= int(MAX_CLASS / 16); ++u) {
     while (vec_classes[c] < uint32_t(u * 16)) ++c;
     vec_class_for16[u] = uint8_t(P_VEC_FIRST + c);
   }
@@ -101,10 +109,45 @@ void note_range(uintptr_t a, size_t n) {
   heap_hi = std::max(heap_hi, a + n);
 }
 
+// Block memory comes from 4 MiB arenas carved into aligned blocks, and swept
+// blocks go back on a free list: no malloc/mmap per block (glibc serves a
+// 64 KiB-aligned aligned_alloc with its own mmap) and no munmap per sweep.
+// Free blocks beyond a reserve have their pages returned with MADV_FREE.
+std::vector<void*> free_blocks;
+size_t free_blocks_advised = 0;   // free_blocks[0, advised) have had their pages released
+constexpr size_t ARENA_BLOCKS = 64;
+constexpr size_t FREE_RESERVE = 256;   // 16 MiB kept hot
+
+void* block_mem() {
+  if (free_blocks.empty()) {
+    const size_t len = BLOCK * (ARENA_BLOCKS + 1);
+    void* raw = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) throw std::bad_alloc();
+    const uintptr_t r = uintptr_t(raw), a = (r + BLOCK - 1) & ~(BLOCK - 1), used = a + BLOCK * ARENA_BLOCKS;
+    if (a > r) munmap(raw, a - r);
+    if (r + len > used) munmap(reinterpret_cast<void*>(used), r + len - used);
+    note_range(a, BLOCK * ARENA_BLOCKS);
+    for (size_t i = ARENA_BLOCKS; i-- > 0;) free_blocks.push_back(reinterpret_cast<void*>(a + i * BLOCK));
+  }
+  void* p = free_blocks.back();
+  free_blocks.pop_back();
+  if (free_blocks_advised > free_blocks.size()) free_blocks_advised = free_blocks.size();
+  return p;
+}
+
+void release_block(void* p) { free_blocks.push_back(p); }
+
+// After a sweep: give back the pages of free blocks beyond the reserve.
+void trim_free_blocks() {
+  if (free_blocks.size() <= FREE_RESERVE) return;
+  const size_t excess = free_blocks.size() - FREE_RESERVE;   // the oldest entries
+  for (size_t i = free_blocks_advised; i < excess; ++i) madvise(free_blocks[i], BLOCK, MADV_FREE);
+  free_blocks_advised = std::max(free_blocks_advised, excess);
+}
+
 Block* new_block(int pool) {
   PoolState& ps = pools[pool];
-  void* mem = std::aligned_alloc(BLOCK, BLOCK);
-  if (!mem) throw std::bad_alloc();
+  void* mem = block_mem();
   Block* b = static_cast<Block*>(mem);
   std::memset(b, 0, sizeof(Block));
   b->kind = ps.kind;
@@ -118,7 +161,6 @@ Block* new_block(int pool) {
   // Bits past nobjs are permanently "allocated" so the allocator skips them.
   if (b->nobjs % 64) b->alloc[b->nwords - 1] = ~uint64_t(0) << (b->nobjs % 64);
   all_blocks.insert(reinterpret_cast<uintptr_t>(b));
-  note_range(reinterpret_cast<uintptr_t>(b), BLOCK);
   ps.blocks.push_back(b);
   return b;
 }
@@ -277,26 +319,50 @@ inline void trace_one(Tracer& t, Value v) {
   }
 }
 
+// Abortable collections (idle points) poll gc_abort_idle every 256 objects.
+bool gc_abortable = false;
+std::atomic<bool> gc_aborted{false};
+[[gnu::always_inline]] inline bool should_abort(unsigned n) {
+  if ((n & 255) || !gc_abortable) return false;
+  if (gc_aborted.load(std::memory_order_relaxed)) return true;
+  if (!gc_abort_idle.load(std::memory_order_relaxed)) return false;
+  gc_aborted.store(true, std::memory_order_relaxed);
+  return true;
+}
+
 void drain(Tracer& t) {
+  unsigned n = 0;
   while (!t.stack.empty()) {
+    if (should_abort(++n)) [[unlikely]] { t.stack.clear(); return; }
     Value v = t.stack.back();
     t.stack.pop_back();
     trace_one(t, v);
   }
 }
 
+// Forget a discarded mark phase.
+void clear_marks() {
+  for (int p = 0; p < N_POOLS; ++p)
+    for (Block* b : pools[p].blocks) std::memset(b->mark, 0, sizeof b->mark);
+  for (BlockHdr* h : large_objects) h->large_mark = 0;
+}
+
 // ── Parallel marking ──
 // Helpers are persistent threads parked on a condition variable. A round
-// splits the root-marked stack into chunks; each participant drains its own
-// stack and, while someone is hungry, donates half of it. Mark bits are set
-// with an atomic fetch_or, so an object is traced by exactly one thread.
-// trace() methods only read the heap, so they are safe to run concurrently.
+// puts slices of the root-marked stack in a shared chunk pool; the collector
+// thread starts at once and helpers join as the OS wakes them, so a round
+// never waits for a helper that hasn't been scheduled. Only helpers that
+// joined count toward termination (all joined participants idle, no chunks);
+// a helper that wakes after the round ended skips it. Busy participants
+// donate half their stack while someone is hungry. Mark bits are set with an
+// atomic fetch_or, so an object is traced by exactly one thread. trace()
+// methods only read the heap, so they are safe to run concurrently.
 struct MarkPool {
   std::mutex m;
   std::condition_variable work_cv, start_cv, end_cv;
   std::vector<std::vector<Value>> chunks;
   std::atomic<int> hungry{0};
-  int idle = 0, participants = 0, finished = 0;
+  int idle = 0, participants = 0, running = 0;   // running: helpers inside the round
   bool done = false;
   uint64_t epoch = 0;
   std::vector<Tracer> tracers;   // one per helper
@@ -318,14 +384,16 @@ void par_drain(MarkPool& P, Tracer& t) {
   for (;;) {
     unsigned n = 0;
     while (!t.stack.empty()) {
+      if (should_abort(++n)) [[unlikely]] { t.stack.clear(); break; }
       Value v = t.stack.back();
       t.stack.pop_back();
       trace_one(t, v);
-      if ((++n & 63) == 0 && t.stack.size() >= 32 && P.hungry.load(std::memory_order_relaxed) > 0) share(P, t);
+      if ((n & 63) == 0 && t.stack.size() >= 32 && P.hungry.load(std::memory_order_relaxed) > 0) share(P, t);
     }
     std::unique_lock lk(P.m);
     ++P.idle;
     P.hungry.fetch_add(1, std::memory_order_relaxed);
+    if (gc_aborted.load(std::memory_order_relaxed)) P.chunks.clear();
     while (P.chunks.empty() && !P.done) {
       if (P.idle == P.participants) {
         P.done = true;
@@ -333,6 +401,7 @@ void par_drain(MarkPool& P, Tracer& t) {
         break;
       }
       P.work_cv.wait(lk);
+      if (gc_aborted.load(std::memory_order_relaxed)) P.chunks.clear();
     }
     if (P.done) return;
     --P.idle;
@@ -349,13 +418,18 @@ void helper_main(MarkPool* P, size_t i) {
       std::unique_lock lk(P->m);
       P->start_cv.wait(lk, [&] { return P->epoch != seen; });
       seen = P->epoch;
+      if (P->done) continue;   // woke after the round ended
+      ++P->participants;
+      ++P->running;
     }
+    // Joined with an empty stack: par_drain starts by taking a chunk.
     par_drain(*P, P->tracers[i]);
+    bool last;
     {
       std::lock_guard lk(P->m);
-      ++P->finished;
+      last = --P->running == 0;
     }
-    P->end_cv.notify_one();
+    if (last) P->end_cv.notify_one();
   }
 }
 
@@ -386,20 +460,19 @@ void drain_parallel(Tracer& t) {
     std::lock_guard lk(P.m);
     P.chunks.clear();
     P.idle = 0;
-    P.finished = 0;
+    P.running = 0;
     P.done = false;
-    P.participants = int(nh + 1);
+    P.participants = 1;   // this thread; helpers add themselves
     P.hungry.store(0, std::memory_order_relaxed);
     for (Tracer& h : P.tracers) {
       h.par = true;
       h.stack.clear();
       h.weak.clear();
     }
-    // Hand each helper a slice of the roots; the rest stays here.
+    // Slices of the roots go to the pool for whoever joins; one stays here.
     size_t per = t.stack.size() / (nh + 1);
     for (size_t i = 0; i < nh && per > 0; ++i) {
-      auto& s = P.tracers[i].stack;
-      s.assign(t.stack.end() - ptrdiff_t(per), t.stack.end());
+      P.chunks.emplace_back(t.stack.end() - ptrdiff_t(per), t.stack.end());
       t.stack.resize(t.stack.size() - per);
     }
     ++P.epoch;
@@ -408,7 +481,7 @@ void drain_parallel(Tracer& t) {
   par_drain(P, t);
   {
     std::unique_lock lk(P.m);
-    P.end_cv.wait(lk, [&] { return P.finished == int(nh); });
+    P.end_cv.wait(lk, [&] { return P.running == 0; });
   }
   for (Tracer& h : P.tracers) t.weak.insert(t.weak.end(), h.weak.begin(), h.weak.end());
   t.par = false;
@@ -435,6 +508,7 @@ void sweep() {
       for (uint32_t w = 0; w < b->nwords; ++w) {
         uint64_t tm = tail_mask(b, w);
         uint64_t dead = b->alloc[w] & ~b->mark[w] & ~tm;
+        if (b->kind != K_STRING && b->kind != K_VEC) dead = 0;   // nothing to finalize
         while (dead) {
           int bit = __builtin_ctzll(dead);
           dead &= dead - 1;
@@ -447,7 +521,7 @@ void sweep() {
       live_bytes += uint64_t(live) * b->objsize;
       if (live == 0 && keep.size() > 4) {
         all_blocks.erase(reinterpret_cast<uintptr_t>(b));
-        std::free(b);
+        release_block(b);
       } else {
         keep.push_back(b);
       }
@@ -469,6 +543,8 @@ void sweep() {
     }
   }
   large_objects.swap(keep);
+  finalize_flush();
+  trim_free_blocks();
 }
 
 }  // namespace
@@ -490,12 +566,17 @@ namespace {
 }  // namespace
 
 bool gc_wanted() { return gc_bytes_since > gc_threshold; }
+std::atomic<bool> gc_abort_idle{false};
+uint64_t gc_idle_aborts = 0;
 
 bool gc_idle_point() {
   if (gc_bytes_since <= gc_threshold || gc_inhibit || !stack_bottom) return false;
+  if (gc_abort_idle.load(std::memory_order_relaxed)) return false;
+  const uint64_t before = gc_idle_count;
+  gc_abortable = true;
   garbage_collect();
-  ++gc_idle_count;
-  return true;
+  gc_abortable = false;
+  return gc_idle_count != before;
 }
 FastPool fast_cons_pool, fast_float_pool;
 
@@ -569,7 +650,7 @@ void* gc_alloc_pool(int pool, size_t bytes) {
   if (profiler_memory_running) [[unlikely]] malloc_probe(bytes);
   if (gc_bytes_since > alloc_trigger() && !gc_inhibit && stack_bottom) garbage_collect();
   if (pool >= P_VEC_FIRST) {
-    if (bytes > 2048) return alloc_large(bytes);
+    if (bytes > MAX_CLASS) return alloc_large(bytes);
     pool = vec_class_for16[(bytes + 15) / 16];
   }
   return alloc_small(pool);
@@ -628,6 +709,22 @@ void garbage_collect() {
   size_t nroots = t.stack.size();
   drain_parallel(t);
   auto T1 = std::chrono::steady_clock::now();
+  if (gc_aborted.load(std::memory_order_relaxed)) [[unlikely]] {
+    // Input arrived: nothing has been changed but mark bits. Drop them.
+    clear_marks();
+    if (static const bool stats = std::getenv("ELISPP_GC_STATS") != nullptr; stats)
+      std::fprintf(stderr, "gc: aborted after roots %ld us, mark %ld us, clear %ld us\n",
+                   (long)std::chrono::duration_cast<std::chrono::microseconds>(TR - T0).count(),
+                   (long)std::chrono::duration_cast<std::chrono::microseconds>(T1 - TR).count(),
+                   (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - T1).count());
+    gc_aborted.store(false, std::memory_order_relaxed);
+    ++gc_idle_aborts;
+    gc_inhibit = false;
+    return;
+  }
+  // Past this point the collection commits (weak sweeps, finalizers).
+  const bool was_abortable = gc_abortable;
+  gc_abortable = false;
   // Ephemeron fixpoint for weak tables: entries kept alive by one weak part
   // can make other entries' parts reachable.
   for (bool more = true; more;) {
@@ -661,6 +758,7 @@ void garbage_collect() {
   elapsed += std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
   xsymbol(q_done)->val = make_fixnum(int64_t(gc_count));
   xsymbol(q_elapsed)->val = make_float(elapsed);
+  if (was_abortable) ++gc_idle_count;
 }
 
 // Debug: after a GC, count live objects by kind / vector type / native

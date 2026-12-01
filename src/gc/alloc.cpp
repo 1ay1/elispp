@@ -2,6 +2,7 @@
 #include "core/bignum.hpp"
 #include "core/chars.hpp"
 #include "gc/heap.hpp"
+#include "editor/buffer.hpp"
 #include "runtime/runtime.hpp"
 #include <cfloat>
 #include <cmath>
@@ -163,18 +164,43 @@ std::string bignum_to_string(Value v, int base) {
   return r;
 }
 
+// Dead markers found by a sweep: unlinked from their buffers in one pass per
+// buffer (finalize_flush), not one O(markers) erase each.
+static std::vector<MarkerObj*> dying_markers;
+
 void finalize_vec(VecLike* v) {
   switch (v->type) {
     case PVec::Bignum: mpz_clear(static_cast<Bignum*>(v)->z); break;
     case PVec::Normal: case PVec::Record: case PVec::Closure: case PVec::Subr:
     case PVec::BoolVector: case PVec::SubCharTable:
       break;
+    case PVec::Marker: {
+      NativeBox* b = static_cast<NativeBox*>(v);
+      auto* m = static_cast<MarkerObj*>(b->obj);
+      b->obj = nullptr;
+      if (!m) break;
+      if (!m->buf) { delete m; break; }
+      m->dying = true;
+      dying_markers.push_back(m);
+      break;
+    }
     default: {
       NativeBox* b = static_cast<NativeBox*>(v);
       delete b->obj;
       b->obj = nullptr;
     }
   }
+}
+
+void finalize_flush() {
+  if (dying_markers.empty()) return;
+  for (MarkerObj* m : dying_markers)
+    if (BufferObj* buf = m->buf) {
+      std::erase_if(buf->markers, [](MarkerObj* x) { return x->dying; });   // once per buffer:
+      for (MarkerObj* x : dying_markers) if (x->buf == buf) x->buf = nullptr;   // later ones skip it
+    }
+  for (MarkerObj* m : dying_markers) delete m;
+  dying_markers.clear();
 }
 
 // ---------------------------------------------------------------- chars

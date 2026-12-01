@@ -92,6 +92,7 @@ struct MarkerObj final : NativeObj {
   Value self = Qnil;      // weak back-reference to the Lisp object (not traced)
   int64_t pos = 0;
   bool insertion_type = false;
+  bool dying = false;     // being swept: the collector unlinks dying markers in bulk
   ~MarkerObj() override {
     if (buf) std::erase(buf->markers, this);
   }

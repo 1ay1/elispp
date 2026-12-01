@@ -1,6 +1,7 @@
 // gc.hpp — allocator + mark/sweep collector.
 #pragma once
 #include "core/value.hpp"
+#include <atomic>
 #include <vector>
 
 namespace el {
@@ -66,6 +67,11 @@ extern bool gc_inhibit;
 // crossed. Returns true if it collected.
 extern bool gc_defer_to_idle;
 extern uint64_t gc_idle_count;
+// Set by any thread when input arrives. An idle collection polls it while
+// marking and, if set, discards its marks and returns without collecting
+// (marking has no side effects); the debt is retried at the next idle point.
+extern std::atomic<bool> gc_abort_idle;
+extern uint64_t gc_idle_aborts;
 bool gc_wanted();
 bool gc_idle_point();
 extern bool profiler_memory_running;    // runtime/profiler.cpp
