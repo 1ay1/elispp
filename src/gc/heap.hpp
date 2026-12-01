@@ -59,6 +59,14 @@ extern uint64_t gc_threshold;
 extern uint64_t gc_bytes_since;
 extern uint64_t gc_count;
 extern bool gc_inhibit;
+// Idle collection: with gc_defer_to_idle set, allocation only collects past
+// a hard ceiling; the host calls gc_idle_point() when Lisp waits for input
+// (after the frame is published), which collects if the soft threshold was
+// crossed. Returns true if it collected.
+extern bool gc_defer_to_idle;
+extern uint64_t gc_idle_count;
+bool gc_wanted();
+bool gc_idle_point();
 extern bool profiler_memory_running;    // runtime/profiler.cpp
 void malloc_probe(size_t size);         // alloc.c malloc_probe
 

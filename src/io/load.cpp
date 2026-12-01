@@ -920,6 +920,13 @@ EL_INIT(init_load) {
     return r;
   });
   DEFUN("garbage-collect-maybe", (Value f) -> Value { return Qnil; });
+  // (TOTAL IDLE PENDING-BYTES): collections so far, how many ran at an idle
+  // point, and bytes allocated since the last one. TOTAL - IDLE collections
+  // interrupted a running command.
+  DEFUN("elispp--gc-stats", () -> Value {
+    return list({make_fixnum(int64_t(gc_count)), make_fixnum(int64_t(gc_idle_count)),
+                 make_fixnum(int64_t(gc_bytes_since))});
+  });
   DEFUN("memory-use-counts", () -> Value { return list({make_fixnum(0), make_fixnum(0), make_fixnum(0)}); });
   DEFUN("purecopy", (Value x) -> Value { return x; });
   DEFUN("substitute-command-keys", (Value s, Opt<Value> nf, Opt<Value> nc) -> Value { return s; });

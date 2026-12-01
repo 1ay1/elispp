@@ -8,6 +8,8 @@
 #include "runtime/runtime.hpp"
 #include <gmp.h>
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <csetjmp>
 #include <cstdlib>
 #include <string>
@@ -331,6 +333,26 @@ uint64_t gc_threshold = 64ull << 20;
 uint64_t gc_bytes_since = 0;
 uint64_t gc_count = 0;
 bool gc_inhibit = false;
+bool gc_defer_to_idle = false;
+uint64_t gc_idle_count = 0;
+
+namespace {
+// The allocation trigger. Deferred mode raises it to a hard ceiling so a
+// running command only collects if the heap really runs away; the soft
+// threshold is honoured at the next idle point instead.
+[[gnu::always_inline]] inline uint64_t alloc_trigger() {
+  return gc_defer_to_idle ? std::max<uint64_t>(gc_threshold * 4, 256ull << 20) : gc_threshold;
+}
+}  // namespace
+
+bool gc_wanted() { return gc_bytes_since > gc_threshold; }
+
+bool gc_idle_point() {
+  if (gc_bytes_since <= gc_threshold || gc_inhibit || !stack_bottom) return false;
+  garbage_collect();
+  ++gc_idle_count;
+  return true;
+}
 FastPool fast_cons_pool, fast_float_pool;
 
 // Move the cursor to the next block with free slots (allocating one if needed).
@@ -340,7 +362,7 @@ void* fast_alloc_slow(FastPool& fp) {
   PoolState& ps = pools[pool];
   gc_bytes_since += BLOCK / 4;   // amortized accounting per block step
   if (profiler_memory_running) [[unlikely]] malloc_probe(BLOCK / 4);
-  if (gc_bytes_since > gc_threshold && !gc_inhibit && stack_bottom) garbage_collect();
+  if (gc_bytes_since > alloc_trigger() && !gc_inhibit && stack_bottom) garbage_collect();
   for (;;) {
     if (ps.cur >= ps.blocks.size()) {
       new_block(pool);
@@ -390,7 +412,7 @@ void* gc_alloc_pool(int pool, size_t bytes) {
   if (!pools_ready) init_pools();
   gc_bytes_since += bytes;
   if (profiler_memory_running) [[unlikely]] malloc_probe(bytes);
-  if (gc_bytes_since > gc_threshold && !gc_inhibit && stack_bottom) garbage_collect();
+  if (gc_bytes_since > alloc_trigger() && !gc_inhibit && stack_bottom) garbage_collect();
   if (pool >= P_VEC_FIRST) {
     if (bytes > 2048) return alloc_large(bytes);
     pool = vec_class_for16[(bytes + 15) / 16];
@@ -436,6 +458,7 @@ bool gc_marked(Value v) {
 void garbage_collect() {
   if (gc_inhibit) return;
   gc_inhibit = true;
+  auto T0 = std::chrono::steady_clock::now();
   Tracer t;
   t.stack.reserve(4096);
   for (Value* r : static_roots) t.mark(*r);
@@ -447,6 +470,7 @@ void garbage_collect() {
   mark_runtime_roots(t);
   scan_stack(t);
   drain(t);
+  auto T1 = std::chrono::steady_clock::now();
   // Ephemeron fixpoint for weak tables: entries kept alive by one weak part
   // can make other entries' parts reachable.
   for (bool more = true; more;) {
@@ -459,12 +483,27 @@ void garbage_collect() {
   extern void gc_finalizer_pass(Tracer& t);   // runtime/symwithpos.cpp
   gc_finalizer_pass(t);
   drain(t);
+  auto T2 = std::chrono::steady_clock::now();
   sweep();
+  auto T3 = std::chrono::steady_clock::now();
+  if (static const bool stats = std::getenv("ELISPP_GC_STATS") != nullptr; stats) {
+    size_t nb = 0;
+    for (int p = 0; p < N_POOLS; ++p) nb += pools[p].blocks.size();
+    auto us = [](auto a, auto b) { return (long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count(); };
+    std::fprintf(stderr, "gc: mark %ld us weak %ld us sweep %ld us live %llu KB blocks %zu large %zu\n",
+                 us(T0, T1), us(T1, T2), us(T2, T3), (unsigned long long)(live_bytes >> 10), nb, large_objects.size());
+  }
   reset_fast_pools();
   ++gc_count;
   gc_bytes_since = 0;
   gc_threshold = std::max<uint64_t>(64ull << 20, live_bytes);
   gc_inhibit = false;
+  // GNU's gcs-done / gc-elapsed, so gcmh-style Lisp and benchmarks see them.
+  static Value q_done = intern("gcs-done"), q_elapsed = intern("gc-elapsed");
+  static double elapsed = 0;
+  elapsed += std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
+  xsymbol(q_done)->val = make_fixnum(int64_t(gc_count));
+  xsymbol(q_elapsed)->val = make_float(elapsed);
 }
 
 // Debug: after a GC, count live objects by kind / vector type / native
