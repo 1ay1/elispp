@@ -9,6 +9,7 @@ struct WeakHolder;
 struct Tracer {
   std::vector<Value> stack;
   std::vector<WeakHolder*> weak;   // weak objects seen this cycle
+  bool par = false;                // marking with helper threads: atomic mark bits
   void mark(Value v);
   void mark_range(const Value* p, size_t n) { for (size_t i = 0; i < n; ++i) mark(p[i]); }
 };

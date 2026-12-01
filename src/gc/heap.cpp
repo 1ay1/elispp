@@ -8,8 +8,13 @@
 #include "runtime/runtime.hpp"
 #include <gmp.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
 #include <csetjmp>
 #include <cstdlib>
 #include <string>
@@ -45,6 +50,7 @@ struct BlockHdr {
   uint32_t objsize;
   uint32_t nobjs;
   uint32_t nwords;
+  uint32_t recip;   // floor(2^32 / objsize) + 1: offset * recip >> 32 == offset / objsize for offsets < 64 KiB
   char* first;
 };
 struct Block : BlockHdr {
@@ -104,6 +110,7 @@ Block* new_block(int pool) {
   b->kind = ps.kind;
   b->pool = uint8_t(pool);
   b->objsize = ps.objsize;
+  b->recip = uint32_t((uint64_t(1) << 32) / ps.objsize + 1);
   b->nobjs = uint32_t((BLOCK - SMALL_HDR) / ps.objsize);
   if (b->nobjs > WORDS * 64) b->nobjs = WORDS * 64;
   b->nwords = (b->nobjs + 63) / 64;
@@ -163,6 +170,10 @@ void* alloc_large(size_t bytes) {
 }
 
 inline BlockHdr* block_of(uintptr_t p) { return reinterpret_cast<BlockHdr*>(p & ~(BLOCK - 1)); }
+// Index of the object containing address P (no division: see BlockHdr::recip).
+inline size_t obj_index(const BlockHdr* b, uintptr_t p) {
+  return size_t((uint64_t(p - uintptr_t(b->first)) * b->recip) >> 32);
+}
 
 inline Tag kind_tag(uint8_t kind) {
   switch (kind) {
@@ -188,7 +199,7 @@ void mark_conservative(Tracer& t, uintptr_t w) {
   }
   Block* b = static_cast<Block*>(h);
   if (w < uintptr_t(b->first)) return;
-  size_t idx = (w - uintptr_t(b->first)) / b->objsize;
+  size_t idx = obj_index(b, w);
   if (idx >= b->nobjs) return;
   if (!(b->alloc[idx / 64] & (uint64_t(1) << (idx % 64)))) return;
   t.mark(Value{uintptr_t(b->first + idx * b->objsize) + kind_tag(b->kind)});
@@ -251,23 +262,156 @@ void trace_vec(Tracer& t, VecLike* v) {
   }
 }
 
+inline void trace_one(Tracer& t, Value v) {
+  switch (v.bits & TAG_MASK) {
+    case T_CONS: {
+      Cons* c = xcons(v);
+      t.mark(c->car);
+      t.mark(c->cdr);
+      break;
+    }
+    case T_SYMBOL: trace_symbol(t, xsymbol(v)); break;
+    case T_STRING: t.mark(xstring(v)->plist); break;
+    case T_FLOAT: break;
+    case T_VEC: trace_vec(t, xvec(v)); break;
+  }
+}
+
 void drain(Tracer& t) {
   while (!t.stack.empty()) {
     Value v = t.stack.back();
     t.stack.pop_back();
-    switch (v.bits & TAG_MASK) {
-      case T_CONS: {
-        Cons* c = xcons(v);
-        t.mark(c->car);
-        t.mark(c->cdr);
+    trace_one(t, v);
+  }
+}
+
+// ── Parallel marking ──
+// Helpers are persistent threads parked on a condition variable. A round
+// splits the root-marked stack into chunks; each participant drains its own
+// stack and, while someone is hungry, donates half of it. Mark bits are set
+// with an atomic fetch_or, so an object is traced by exactly one thread.
+// trace() methods only read the heap, so they are safe to run concurrently.
+struct MarkPool {
+  std::mutex m;
+  std::condition_variable work_cv, start_cv, end_cv;
+  std::vector<std::vector<Value>> chunks;
+  std::atomic<int> hungry{0};
+  int idle = 0, participants = 0, finished = 0;
+  bool done = false;
+  uint64_t epoch = 0;
+  std::vector<Tracer> tracers;   // one per helper
+};
+MarkPool* mark_pool = nullptr;   // never freed: helpers are detached
+
+void share(MarkPool& P, Tracer& t) {
+  size_t half = t.stack.size() / 2;
+  std::vector<Value> c(t.stack.begin(), t.stack.begin() + ptrdiff_t(half));
+  t.stack.erase(t.stack.begin(), t.stack.begin() + ptrdiff_t(half));
+  {
+    std::lock_guard lk(P.m);
+    P.chunks.push_back(std::move(c));
+  }
+  P.work_cv.notify_one();
+}
+
+void par_drain(MarkPool& P, Tracer& t) {
+  for (;;) {
+    unsigned n = 0;
+    while (!t.stack.empty()) {
+      Value v = t.stack.back();
+      t.stack.pop_back();
+      trace_one(t, v);
+      if ((++n & 63) == 0 && t.stack.size() >= 32 && P.hungry.load(std::memory_order_relaxed) > 0) share(P, t);
+    }
+    std::unique_lock lk(P.m);
+    ++P.idle;
+    P.hungry.fetch_add(1, std::memory_order_relaxed);
+    while (P.chunks.empty() && !P.done) {
+      if (P.idle == P.participants) {
+        P.done = true;
+        P.work_cv.notify_all();
         break;
       }
-      case T_SYMBOL: trace_symbol(t, xsymbol(v)); break;
-      case T_STRING: t.mark(xstring(v)->plist); break;
-      case T_FLOAT: break;
-      case T_VEC: trace_vec(t, xvec(v)); break;
+      P.work_cv.wait(lk);
     }
+    if (P.done) return;
+    --P.idle;
+    P.hungry.fetch_sub(1, std::memory_order_relaxed);
+    t.stack = std::move(P.chunks.back());
+    P.chunks.pop_back();
   }
+}
+
+void helper_main(MarkPool* P, size_t i) {
+  uint64_t seen = 0;
+  for (;;) {
+    {
+      std::unique_lock lk(P->m);
+      P->start_cv.wait(lk, [&] { return P->epoch != seen; });
+      seen = P->epoch;
+    }
+    par_drain(*P, P->tracers[i]);
+    {
+      std::lock_guard lk(P->m);
+      ++P->finished;
+    }
+    P->end_cv.notify_one();
+  }
+}
+
+size_t gc_helpers() {
+  static const size_t n = [] {
+    if (const char* e = std::getenv("ELISPP_GC_THREADS")) return size_t(std::max(1, std::atoi(e))) - 1;
+    unsigned hc = std::thread::hardware_concurrency();
+    return size_t(std::clamp(hc ? hc / 2 : 1u, 1u, 6u)) - 1;
+  }();
+  return n;
+}
+
+// Drain T (holding the root-marked objects) with the helper threads.
+void drain_parallel(Tracer& t) {
+  const size_t nh = gc_helpers();
+  if (nh == 0 || t.stack.empty()) return drain(t);
+  if (!mark_pool) {
+    // A forked child has no helper threads: forget the pool there.
+    static const int registered = pthread_atfork(nullptr, nullptr, [] { mark_pool = nullptr; });
+    (void)registered;
+    mark_pool = new MarkPool;
+    mark_pool->tracers.resize(nh);
+    for (size_t i = 0; i < nh; ++i) std::thread(helper_main, mark_pool, i).detach();
+  }
+  MarkPool& P = *mark_pool;
+  t.par = true;
+  {
+    std::lock_guard lk(P.m);
+    P.chunks.clear();
+    P.idle = 0;
+    P.finished = 0;
+    P.done = false;
+    P.participants = int(nh + 1);
+    P.hungry.store(0, std::memory_order_relaxed);
+    for (Tracer& h : P.tracers) {
+      h.par = true;
+      h.stack.clear();
+      h.weak.clear();
+    }
+    // Hand each helper a slice of the roots; the rest stays here.
+    size_t per = t.stack.size() / (nh + 1);
+    for (size_t i = 0; i < nh && per > 0; ++i) {
+      auto& s = P.tracers[i].stack;
+      s.assign(t.stack.end() - ptrdiff_t(per), t.stack.end());
+      t.stack.resize(t.stack.size() - per);
+    }
+    ++P.epoch;
+  }
+  P.start_cv.notify_all();
+  par_drain(P, t);
+  {
+    std::unique_lock lk(P.m);
+    P.end_cv.wait(lk, [&] { return P.finished == int(nh); });
+  }
+  for (Tracer& h : P.tracers) t.weak.insert(t.weak.end(), h.weak.begin(), h.weak.end());
+  t.par = false;
 }
 
 void finalize(uint8_t kind, char* obj) {
@@ -396,14 +540,25 @@ void Tracer::mark(Value v) {
   if (p < heap_lo || p >= heap_hi) return;   // static / foreign object
   BlockHdr* h = block_of(p);
   if (h->kind == K_LARGE) {
-    if (h->large_mark) return;
-    h->large_mark = 1;
+    if (par) [[unlikely]] {
+      if (std::atomic_ref<uint8_t>(h->large_mark).exchange(1, std::memory_order_relaxed)) return;
+    } else {
+      if (h->large_mark) return;
+      h->large_mark = 1;
+    }
   } else {
     Block* b = static_cast<Block*>(h);
-    size_t idx = (p - uintptr_t(b->first)) / b->objsize;
+    size_t idx = obj_index(b, p);
     uint64_t bit = uint64_t(1) << (idx % 64);
-    if (b->mark[idx / 64] & bit) return;
-    b->mark[idx / 64] |= bit;
+    uint64_t& w = b->mark[idx / 64];
+    if (par) [[unlikely]] {
+      std::atomic_ref<uint64_t> a(w);
+      if (a.load(std::memory_order_relaxed) & bit) return;
+      if (a.fetch_or(bit, std::memory_order_relaxed) & bit) return;
+    } else {
+      if (w & bit) return;
+      w |= bit;
+    }
   }
   stack.push_back(v);
 }
@@ -451,7 +606,7 @@ bool gc_marked(Value v) {
   BlockHdr* h = block_of(p);
   if (h->kind == K_LARGE) return h->large_mark;
   Block* b = static_cast<Block*>(h);
-  size_t idx = (p - uintptr_t(b->first)) / b->objsize;
+  size_t idx = obj_index(b, p);
   return b->mark[idx / 64] & (uint64_t(1) << (idx % 64));
 }
 
@@ -469,7 +624,9 @@ void garbage_collect() {
   mark_obarray_roots(t);
   mark_runtime_roots(t);
   scan_stack(t);
-  drain(t);
+  auto TR = std::chrono::steady_clock::now();
+  size_t nroots = t.stack.size();
+  drain_parallel(t);
   auto T1 = std::chrono::steady_clock::now();
   // Ephemeron fixpoint for weak tables: entries kept alive by one weak part
   // can make other entries' parts reachable.
@@ -490,8 +647,8 @@ void garbage_collect() {
     size_t nb = 0;
     for (int p = 0; p < N_POOLS; ++p) nb += pools[p].blocks.size();
     auto us = [](auto a, auto b) { return (long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count(); };
-    std::fprintf(stderr, "gc: mark %ld us weak %ld us sweep %ld us live %llu KB blocks %zu large %zu\n",
-                 us(T0, T1), us(T1, T2), us(T2, T3), (unsigned long long)(live_bytes >> 10), nb, large_objects.size());
+    std::fprintf(stderr, "gc: roots %ld us (%zu) mark %ld us weak %ld us sweep %ld us live %llu KB blocks %zu large %zu\n",
+                 us(T0, TR), nroots, us(TR, T1), us(T1, T2), us(T2, T3), (unsigned long long)(live_bytes >> 10), nb, large_objects.size());
   }
   reset_fast_pools();
   ++gc_count;
