@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <unistd.h>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <thread>
@@ -33,6 +34,8 @@ void Host::message(std::string_view text) {
   fputc('\n', stderr);
   fflush(stderr);
 }
+
+void Host::kill_emacs(int code) { std::_Exit(code); }
 
 void Host::clear_message() {
   flush_output();

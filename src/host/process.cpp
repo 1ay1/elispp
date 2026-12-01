@@ -467,6 +467,12 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     std::vector<int> watch_ids;
     if (!just_this_one)
       for (auto& w : fd_watches) { fds.push_back({w.fd, w.events, 0}); watch_ids.push_back(w.id); }
+    // The host's input: pending input ends the wait at once (keyboard.c
+    // wait_reading_process_output with READABLE_EVENTS_DO_TIMERS_NOW), so a
+    // key typed while a timer is pending isn't held for the poll interval.
+    const int input_fd = just_this_one ? -1 : elispp::host().input_fd();
+    const size_t input_slot = fds.size();
+    if (input_fd >= 0) fds.push_back({input_fd, POLLIN, 0});
     double remaining = deadline - now_seconds();
     if (remaining < 0) remaining = 0;
     double wait = std::min(remaining, next_timer);
@@ -493,6 +499,8 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     if (fds.empty() && !live_children && !std::isfinite(next_timer) && !std::isfinite(deadline)) return got;
     int ms = std::isfinite(wait) ? int(std::ceil(wait * 1000)) : -1;
     int r = fds.empty() ? (ms > 0 ? (usleep(useconds_t(ms) * 1000), 0) : 0) : poll(fds.data(), fds.size(), ms);
+    if (input_fd >= 0 && r > 0 && fds[input_slot].revents) return true;
+    if (input_fd >= 0) fds.pop_back();
     if (r > 0 || tls_buffered) {
       for (size_t i = nproc_fds; i < fds.size(); ++i) {
         if (!fds[i].revents) continue;

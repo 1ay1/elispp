@@ -72,6 +72,20 @@ struct Host {
   // nullopt on timeout. The default reads characters from stdin.
   virtual std::optional<Value> read_event(double timeout_s);
   virtual bool input_pending() { return false; }
+  // A file descriptor that is readable while input is pending (-1: none).
+  // Waits for timers and process output (sit-for, read_char with a timer
+  // pending) end as soon as it is, so input is never held for a poll tick.
+  virtual int input_fd() { return -1; }
+
+  // Printing to `t' (princ, print, terpri with standard-output t). Return
+  // true if the host took the text (an interactive editor shows it in the
+  // echo area, as Emacs does); false: batch stdout.
+  virtual bool print(std::string_view /*utf8*/) { return false; }
+
+  // kill-emacs, after kill-emacs-hook. The default exits the process; an
+  // embedder that outlives the engine may unwind the Lisp thread instead
+  // (throw an el::LispThrow nothing catches: Runtime::run then returns).
+  virtual void kill_emacs(int code);
 
   // Frames and windows are host objects. nil in batch mode.
   virtual Value selected_frame();

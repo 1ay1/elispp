@@ -17,6 +17,7 @@
 #include "io/print.hpp"
 #include "io/reader.hpp"
 #include "editor/buffer.hpp"
+#include "elispp/elispp.hpp"
 #include "prims/defun.hpp"
 #include "dump/dump.hpp"
 #include "prims/strings.hpp"
@@ -522,6 +523,7 @@ Value read_stdin_line() {
 [[noreturn]] void kill_emacs(int code) {
   flush_output();
   fflush(stderr);
+  elispp::host().kill_emacs(code);   // may unwind instead of returning
   std::_Exit(code);
 }
 

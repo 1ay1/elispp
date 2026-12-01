@@ -6,6 +6,7 @@
 #include "core/bignum.hpp"
 #include "compiler/compiler.hpp"
 #include "editor/buffer.hpp"
+#include "elispp/elispp.hpp"
 #include "io/print.hpp"
 #include "prims/strings.hpp"
 #include "prims/tail.hpp"
@@ -149,6 +150,7 @@ bool noninteractive_need_newline = false;
 void write_output(Value pcf, std::string_view text, bool multibyte) {
   if (nilp(pcf) || pcf == Qunbound) pcf = find_symbol_value(Qstandard_output);
   if (nilp(pcf) || pcf == Qt || pcf == Qunbound) {
+    if (multibyte && elispp::host().print(text)) return;   // an interactive host's echo area
     if (!text.empty()) noninteractive_need_newline = true;
     // Batch Emacs writes text in its internal encoding: raw-byte chars go
     // out as their two-byte internal form (printchar_to_stream).
