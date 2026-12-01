@@ -26,6 +26,9 @@
 #else
 #include <pthread.h>
 #define ELISPP_DARWIN 0
+// at namespace scope: declared inside el::platform it would name
+// el::platform::environ, which nothing defines
+extern "C" char** environ;
 #endif
 
 namespace el::platform {
@@ -58,8 +61,7 @@ inline char** environment() noexcept {
 #if ELISPP_DARWIN
   return *_NSGetEnviron();
 #else
-  extern char** environ;
-  return environ;
+  return ::environ;
 #endif
 }
 
