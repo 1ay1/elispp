@@ -240,6 +240,10 @@ static void overlay_hooks_after(BufferObj* b, int64_t start, int64_t end, int64_
 void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change, int64_t* preserve) {
   CurrentBuffer cb(b);
   barf_if_read_only(b, start);
+  // insdel.c prepare_to_modify_buffer_1: a change ends the selection when
+  // the command finishes (transient-mark-mode); without it an undo right
+  // after select-all-and-type acts on the whole buffer as "undo in region"
+  if (!nilp(find_symbol_value(Q<"transient-mark-mode">))) set_internal(Q<"deactivate-mark">, Qt);
   // run_undoable_change: undo-auto tracks changed buffers and boundaries.
   if (undo_enabled()) {
     static Value fn = intern("undo-auto--undoable-change");
