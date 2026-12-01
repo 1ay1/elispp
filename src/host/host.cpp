@@ -374,7 +374,7 @@ Value read_char(bool commandflag, double timeout) {
   } else {
     extern bool special_events_possible();
     extern bool handle_special_events();
-    extern bool wait_events_for_sleep(double);
+    extern bool wait_events_for_input(double);
     extern bool any_process_io();
     using clock = std::chrono::steady_clock;
     auto end = clock::now() + std::chrono::duration<double>(timeout < 0 ? 1e9 : timeout);
@@ -390,7 +390,7 @@ Value read_char(bool commandflag, double timeout) {
         xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));
       double rem = std::chrono::duration<double>(end - clock::now()).count();
       if (rem <= 0) return Qnil;
-      wait_events_for_sleep(std::min(rem, 0.05));
+      wait_events_for_input(std::min(rem, 0.05));
       if (consp(find_symbol_value(Q<"unread-command-events">))) return read_char(commandflag, timeout);
     }
     if (!ev) {

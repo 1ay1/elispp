@@ -435,7 +435,7 @@ static double run_timers() {
 // Wait up to TIMEOUT seconds (negative: forever) for process output or a
 // timer. WAIT_PROC: return as soon as that process produced output.
 // Returns true if any process output was handled.
-static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) {
+static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, bool stop_on_input = false) {
   // process.c wait_reading_process_output: once some output was handled the
   // select timeout drops to READ_OUTPUT_DELAY_INCREMENT (10ms), and the loop
   // ends at the first select that times out, i.e. when output pauses.
@@ -444,6 +444,12 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
   double settle_end = 0;
   double deadline = timeout < 0 ? INFINITY : now_seconds() + timeout;
   for (;;) {
+    // keyboard.c: while-no-input binds throw-on-input; a wait inside it
+    // (a request to a language server, accept-process-output) ends by
+    // throwing to that tag as soon as input arrives
+    if (Value tag = find_symbol_value(Q<"throw-on-input">); !nilp(tag) && tag != Qunbound &&
+        elispp::host().input_pending())
+      lisp_throw(tag, Qt);
     double next_timer = run_timers();
     reap_children();
     if (status_notify()) got = true;
@@ -467,10 +473,12 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     std::vector<int> watch_ids;
     if (!just_this_one)
       for (auto& w : fd_watches) { fds.push_back({w.fd, w.events, 0}); watch_ids.push_back(w.id); }
-    // The host's input: pending input ends the wait at once (keyboard.c
-    // wait_reading_process_output with READABLE_EVENTS_DO_TIMERS_NOW), so a
+    // The host's input, when the caller waits FOR input (read_char, sit-for):
+    // pending input ends the wait at once (keyboard.c's READABLE_EVENTS), so a
     // key typed while a timer is pending isn't held for the poll interval.
-    const int input_fd = just_this_one ? -1 : elispp::host().input_fd();
+    // accept-process-output and sleep-for don't stop for input, as in Emacs:
+    // a synchronous request (eglot connecting) must still read its answer.
+    const int input_fd = stop_on_input ? elispp::host().input_fd() : -1;
     const size_t input_slot = fds.size();
     if (input_fd >= 0) fds.push_back({input_fd, POLLIN, 0});
     double remaining = deadline - now_seconds();
@@ -499,8 +507,14 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     if (fds.empty() && !live_children && !std::isfinite(next_timer) && !std::isfinite(deadline)) return got;
     int ms = std::isfinite(wait) ? int(std::ceil(wait * 1000)) : -1;
     int r = fds.empty() ? (ms > 0 ? (usleep(useconds_t(ms) * 1000), 0) : 0) : poll(fds.data(), fds.size(), ms);
-    if (input_fd >= 0 && r > 0 && fds[input_slot].revents) return true;
-    if (input_fd >= 0) fds.pop_back();
+    // input pending ends the wait, but only after any process output that is
+    // ready too has been read (or a stuck input fd would starve processes)
+    const bool input_ready = input_fd >= 0 && r > 0 && fds[input_slot].revents;
+    if (input_fd >= 0) {
+      if (input_ready) --r;
+      fds.pop_back();
+    }
+    if (input_ready && r <= 0 && !tls_buffered) return true;
     if (r > 0 || tls_buffered) {
       for (size_t i = nproc_fds; i < fds.size(); ++i) {
         if (!fds[i].revents) continue;
@@ -525,6 +539,7 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one) 
     reap_children();
     if (status_notify()) got = true;
     if (wait_proc && (wait_proc->out_fd < 0 && wait_proc->reaped && !wait_proc->status_changed)) return got;
+    if (input_ready) return true;   // the output that was ready is read; now the input
     if (settling) {
       // More output: wait another READ_OUTPUT_DELAY_INCREMENT for the rest.
       if (r > 0 || tls_buffered) settle_end = now_seconds() + 0.01;
@@ -1013,6 +1028,8 @@ double Runtime::next_timer_delay() {
 namespace el {
 
 bool wait_events_for_sleep(double seconds) { return wait_events(seconds, nullptr, false); }
+// read_char's wait for the next event: returns as soon as input is pending.
+bool wait_events_for_input(double seconds) { return wait_events(seconds, nullptr, false, true); }
 // keyboard.c READABLE_EVENTS_DO_TIMERS_NOW: run the timers that are due.
 void run_due_timers() { run_timers(); }
 bool any_process_io() {

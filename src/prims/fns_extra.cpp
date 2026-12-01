@@ -441,6 +441,7 @@ EL_INIT(init_fns_extra) {
     BufferObj* b = current_buffer();
     int64_t p = position_arg(pos);
     if (p < 1 || p > b->z()) return Qnil;
+    if (!b->multibyte) return make_fixnum(p);   // unibyte: a character is a byte
     int64_t bytes = 1;
     for (int64_t i = 1; i < p; ++i) bytes += char_bytes(int64_t(b->text[size_t(i - 1)]));
     return make_fixnum(bytes);
@@ -451,6 +452,7 @@ EL_INIT(init_fns_extra) {
     BufferObj* b = current_buffer();
     int64_t target = byte.get();
     if (target < 1) return Qnil;
+    if (!b->multibyte) return target > b->z() ? Qnil : make_fixnum(target);
     int64_t bytes = 1, p = 1;
     while (p < b->z()) {
       int64_t nb = bytes + char_bytes(int64_t(b->text[size_t(p - 1)]));
