@@ -398,21 +398,41 @@ static double timer_time(Value t) {
   return s;
 }
 
+// keyboard.c timer_idleness_start_time: when read_char began waiting for
+// input (seconds since the epoch), or negative while a command runs. Idle
+// timers count from it; current-idle-time reports it.
+double timer_idleness_start = -1;
+
+// keyboard.c timer_start_idle: input is awaited from now on. Every idle
+// timer becomes a candidate again (timer.el internal-timer-start-idle).
+void timer_start_idle() {
+  if (timer_idleness_start >= 0) return;
+  timer_idleness_start = now_seconds();
+  if (!nilp(xsymbol(Q<"internal-timer-start-idle">)->function))
+    funcall_lisp(Q<"internal-timer-start-idle">, {});
+}
+// keyboard.c timer_stop_idle: an event arrived.
+void timer_stop_idle() { timer_idleness_start = -1; }
+// Timer functions run so far: a host that redisplays only on change (an
+// embedding frontend) compares it to know a timer may have changed things.
+uint64_t timer_runs = 0;
+// current-idle-time's answer: idle seconds, or negative when not idle.
+double current_idle_seconds() { return timer_idleness_start < 0 ? -1 : now_seconds() - timer_idleness_start; }
+
 // Run due timers once; return seconds until the next one (or INFINITY).
 // keyboard.c timer_check_2: timers also run from waits inside a timer (a
 // timer whose function calls accept-process-output lets other timers run);
 // marking the chosen timer triggered before calling it is what keeps it
-// from running twice.
+// from running twice. Idle timers (timer-idle-list) run only while input is
+// awaited, once Emacs has been idle for their time.
 static double run_timers() {
   Value handler = xsymbol(Q<"timer-event-handler">)->function;
   if (nilp(handler)) return INFINITY;
   double next = INFINITY;
   for (int pass = 0; pass < 64; ++pass) {
-    Value list = find_symbol_value(Q<"timer-list">);
-    if (!consp(list)) break;
     double t = now_seconds();
     Value due = Qnil;
-    for (Value l = list; consp(l); l = XCDR(l)) {
+    for (Value l = find_symbol_value(Q<"timer-list">); consp(l) && nilp(due); l = XCDR(l)) {
       Value tm = XCAR(l);
       if (!recordp(tm) && !vectorp(tm)) continue;
       if (!nilp(xvector(tm)->items()[0])) continue;   // already triggered
@@ -420,11 +440,23 @@ static double run_timers() {
       if (when <= t) { due = tm; break; }
       next = std::min(next, when - t);
     }
+    if (nilp(due) && timer_idleness_start >= 0) {
+      const double idle = t - timer_idleness_start;
+      for (Value l = find_symbol_value(Q<"timer-idle-list">); consp(l); l = XCDR(l)) {
+        Value tm = XCAR(l);
+        if (!recordp(tm) && !vectorp(tm)) continue;
+        if (!nilp(xvector(tm)->items()[0])) continue;   // ran in this idle period
+        double when = timer_time(tm);                    // an idleness duration
+        if (when <= idle) { due = tm; break; }
+        next = std::min(next, when - idle);
+      }
+    }
     if (nilp(due)) break;
     GcRoot keep(due);
     xvector(due)->items()[0] = Qt;
     size_t depth = specpdl.size();
     specbind(Q<"inhibit-quit">, Qt);
+    ++timer_runs;
     funcall_lisp(Q<"timer-event-handler">, {due});
     unbind_to(depth);
   }

@@ -1067,6 +1067,21 @@ EL_INIT(init_font) {
     staticpro(&prop_keys[i]);
   }
 
+  // font.c font-at: the font used at POSITION; a text terminal has none, so
+  // nil (posframe and others fall back to default-line-height). POSITION
+  // must still be a position in the buffer, or a string index.
+  DEFUN("font-at", (Value position, Opt<Value> window, Opt<Value> string) -> Value {
+    (void)window;
+    if (string && stringp(*string)) {
+      const Value len = funcall_lisp(Q<"length">, {*string});
+      if (!fixnump(position) || xfixnum(position) < 0 || xfixnum(position) >= xfixnum(len))
+        args_out_of_range(*string, position);
+      return Qnil;
+    }
+    funcall_lisp(Q<"char-after">, {position});   // signals for a non-position
+    return Qnil;
+  });
+
   DEFUN("fontp", (Value object, Opt<Value> extra_type) -> Value {
     Value et = extra_type.value_or(Qnil);
     if (nilp(et)) return fontp(object) ? Qt : Qnil;

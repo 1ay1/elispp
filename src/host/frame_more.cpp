@@ -168,7 +168,13 @@ EL_INIT_PRIO(init_frame_more, 126) {
   DEFUN("frame-total-cols", (Opt<Value> f) -> int64_t { return frame_cols(frame_value_or_selected(f.value_or(Qnil))); });
   DEFUN("frame-total-lines", (Opt<Value> f) -> int64_t { return frame_lines(frame_value_or_selected(f.value_or(Qnil))); });
   DEFUN("frame-text-width", (Opt<Value> f) -> int64_t { return frame_cols(frame_value_or_selected(f.value_or(Qnil))); });
-  DEFUN("frame-text-height", (Opt<Value> f) -> int64_t { return frame_lines(frame_value_or_selected(f.value_or(Qnil))) - 1; });
+  DEFUN("frame-text-height", (Opt<Value> f) -> int64_t {
+    // the minibuffer's line is part of the text area's height only on frames
+    // that have one (a child frame, posframe's, has none)
+    Value fv = frame_value_or_selected(f.value_or(Qnil));
+    const bool mini = pvecp(fr(fv)->minibuffer_window, PVec::Window);
+    return frame_lines(fv) - (mini ? 1 : 0);
+  });
   for (const char* n : {"frame-right-divider-width", "frame-bottom-divider-width", "frame-scroll-bar-width",
                         "frame-scroll-bar-height", "frame-fringe-width", "frame-internal-border-width",
                         "frame-child-frame-border-width", "tool-bar-height", "tab-bar-height", "tool-bar-pixel-width"})

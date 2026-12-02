@@ -151,7 +151,12 @@ EL_INIT(init_misc) {
   DEFUN("internal-set-alternative-font-family-alist", (Value a) -> Value { return a; });
   DEFUN("internal-set-alternative-font-registry-alist", (Value a) -> Value { return a; });
   DEFUN("char-resolve-modifiers", (Value c) -> Value { return c; });
-  DEFUN("current-idle-time", () -> Value { return Qnil; });
+  DEFUN("current-idle-time", () -> Value {
+    extern double current_idle_seconds();
+    const double s = current_idle_seconds();
+    if (s < 0) return Qnil;
+    return funcall_lisp(Q<"seconds-to-time">, {make_float(s)});
+  });
   DEFUN("waiting-for-user-input-p", () -> bool { return false; });
   DEFUN("daemonp", () -> bool { return false; });
   DEFUN("display-graphic-p-internal-placeholder", () -> Value { return Qnil; });

@@ -1,5 +1,6 @@
 // host/frame.cpp — frame objects, parameters, and the batch terminal frame.
 #include "host/frame.hpp"
+#include <cmath>
 #include <cstdio>
 #include "elispp/elispp.hpp"
 #include "host/window.hpp"
@@ -125,13 +126,38 @@ EL_INIT_PRIO(init_frames, 120) {
   });
   DEFUN("modify-frame-parameters", (Value f, Value alist) -> Value {
     FrameObj* fr = live_frame(f);
+    Value frame = frame_value_or_selected(f);
+    // frame.c x_set_frame_parameters: a size is cells, or (text-pixels . N)
+    // (fit-frame-to-buffer, posframe); a frame char is one pixel here
+    auto size_of = [](Value v) -> int64_t {
+      if (fixnump(v)) return xfixnum(v);
+      if (consp(v) && XCAR(v) == Q<"text-pixels"> && numberp(XCDR(v)))
+        return fixnump(XCDR(v)) ? xfixnum(XCDR(v)) : static_cast<int64_t>(std::ceil(xfloat(XCDR(v))));
+      return -1;
+    };
+    int64_t width = -1, height = -1;
+    bool moved = false;
     for (Value l = alist; consp(l); l = XCDR(l)) {
       Value e = XCAR(l);
       if (!consp(e)) continue;
-      Value cell = assq_value(XCAR(e), fr->params);
-      if (consp(cell)) xcons(cell)->cdr = XCDR(e);
-      else fr->params = funcall_lisp(Q<"nconc">, {fr->params, list1(cons(XCAR(e), XCDR(e)))});
-      if (XCAR(e) == Q<"name"> && stringp(XCDR(e))) fr->name = XCDR(e);
+      Value key = XCAR(e), v = XCDR(e);
+      if (key == Q<"width">) { if ((width = size_of(v)) >= 0) v = make_fixnum(width); }
+      else if (key == Q<"height">) { if ((height = size_of(v)) >= 0) v = make_fixnum(height); }
+      else if (key == Q<"left"> || key == Q<"top">) moved = true;
+      Value cell = assq_value(key, fr->params);
+      if (consp(cell)) xcons(cell)->cdr = v;
+      else fr->params = funcall_lisp(Q<"nconc">, {fr->params, list1(cons(key, v))});
+      if (key == Q<"name"> && stringp(v)) fr->name = v;
+    }
+    // a child frame's size is Lisp's (posframe, corfu); the main frame's is
+    // the host's window, which sends its own size
+    const bool child = !nilp(frame_param(fr, Q<"parent-frame">));
+    if (child && (width >= 0 || height >= 0) && pvecp(fr->root_window, PVec::Window)) {
+      auto cur = [&](Value k, int64_t d) { Value c = assq_value(k, fr->params); return consp(c) && fixnump(XCDR(c)) ? xfixnum(XCDR(c)) : d; };
+      funcall_lisp(Q<"set-frame-size">, {frame, make_fixnum(std::max<int64_t>(1, width >= 0 ? width : cur(Q<"width">, 80))),
+                                          make_fixnum(std::max<int64_t>(1, height >= 0 ? height : cur(Q<"height">, 25)))});
+    } else if (moved) {
+      elispp::host().window_changed(frame);
     }
     return Qnil;
   });

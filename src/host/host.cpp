@@ -376,9 +376,15 @@ Value read_char(bool commandflag, double timeout) {
     extern bool handle_special_events();
     extern bool wait_events_for_input(double);
     extern bool any_process_io();
+    extern void timer_start_idle();
+    extern void timer_stop_idle();
     using clock = std::chrono::steady_clock;
     auto end = clock::now() + std::chrono::duration<double>(timeout < 0 ? 1e9 : timeout);
     std::optional<Value> ev;
+    // keyboard.c: idle timers start counting when input is awaited with no
+    // time limit (also mid key sequence: which-key's popup after C-x)
+    if (timeout < 0 && !host().input_pending()) timer_start_idle();
+    struct StopIdle { ~StopIdle() { timer_stop_idle(); } } stop_idle;
     // While waiting, timers and process filters run (and may push
     // unread-command-events); special events go through special-event-map.
     while (special_events_possible() || timers_pending() || any_process_io() || elispp::host_input_eof()) {
