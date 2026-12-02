@@ -209,7 +209,16 @@ EL_INIT_PRIO(init_frame_more, 126) {
     elispp::host().window_changed(frame_value_or_selected(f));
     return true;
   });
-  DEFUN("set-frame-size-and-position-pixelwise", (Value f, Value w, Value h, Value x, Value y, Opt<Value> grav) -> Value { return Qnil; });
+  // frame.c: both at once (one redisplay). On a text frame a pixel is a
+  // cell, so the sizes are columns and lines; corfu places its popup by it.
+  DEFUN("set-frame-size-and-position-pixelwise", (Value f, Value w, Value h, Value x, Value y, Opt<Value> grav) -> Value {
+    if (fixnump(w) && fixnump(h)) set_frame_size(f, std::max<int64_t>(1, xfixnum(w)), std::max<int64_t>(1, xfixnum(h)));
+    FrameObj* fo = fr(f);
+    if (!nilp(x)) set_param(fo, Q<"left">, x);
+    if (!nilp(y)) set_param(fo, Q<"top">, y);
+    elispp::host().window_changed(frame_value_or_selected(f));
+    return Qnil;
+  });
   DEFUN("make-frame-visible", (Opt<Value> f) -> Value {
     Value frame = frame_value_or_selected(f.value_or(Qnil));
     set_param(fr(frame), Q<"visibility">, Qt);
@@ -329,7 +338,6 @@ EL_INIT_PRIO(init_frame_more, 126) {
     Value left = funcall_lisp(Q<"forward-line">, {make_fixnum(target)});
     return target - xfixnum(left);
   });
-  DEFUN("posn-at-point", (Opt<Value> pos, Opt<Value> w) -> Value { return Qnil; });
   DEFUN("posn-at-x-y", (Value x, Value y, Opt<Value> f, Opt<Value> whole) -> Value { return Qnil; });
   DEFUN("move-point-visually", (Value dir) -> Value { return funcall_lisp(Q<"forward-char">, {dir}); });
   DEFUN("resize-mini-window-internal", (Value w) -> Value { return Qnil; });

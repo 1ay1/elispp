@@ -992,6 +992,44 @@ EL_INIT_PRIO(init_windows, 125) {
     int64_t hs = x->hscroll;
     return list2(make_fixnum(col - hs), make_fixnum(y));
   });
+  // keyboard.c / xdisp.c on a text terminal: where POS is drawn, as
+  // (WINDOW POS (X . Y) 0 nil POS (COL . ROW) nil (0 . 0) (1 . 0)), X/Y in
+  // cells relative to the text area (1 column = 1 line = 1 pixel); nil when
+  // POS isn't on screen. corfu, company and posframe place popups by it.
+  DEFUN("posn-at-point", (Opt<Value> pos, Opt<Value> w) -> Value {
+    WindowObj* x = live_window(w.value_or(Qnil));
+    if (!nilp(find_symbol_value(Q<"noninteractive">))) return Qnil;   // no display, as batch Emacs
+    BufferObj* b = native_of<BufferObj>(x->contents);
+    const int64_t p = pos && !nilp(*pos) ? xfixnum(funcall_lisp(Q<"+">, {*pos, make_fixnum(0)}))
+                                         : (x->self == selected_win ? b->pt : marker_pos(x->pointm, 1));
+    const int64_t s = marker_pos(x->start, 1);
+    if (p < s || p > b->zv) return Qnil;
+    int64_t y = 0;
+    for (int64_t q = s; q < p; ++q)
+      if (b->text[size_t(q - 1)] == U'\n') ++y;
+    if (y >= xfixnum(funcall_lisp(Q<"window-body-height">, {x->self}))) return Qnil;
+    // the column, as current-column counts it (tabs, wide characters)
+    Value saved = current_buffer_value();
+    GcRoot ks(saved);
+    funcall_lisp(Q<"set-buffer">, {x->contents});
+    const int64_t opt = b->pt;
+    b->pt = p;
+    int64_t col = 0;
+    try {
+      col = xfixnum(funcall_lisp(Q<"current-column">, {}));
+    } catch (...) {
+      b->pt = opt;
+      funcall_lisp(Q<"set-buffer">, {saved});
+      throw;
+    }
+    b->pt = opt;
+    funcall_lisp(Q<"set-buffer">, {saved});
+    col -= x->hscroll;
+    Value xy = cons(make_fixnum(col), make_fixnum(y));
+    GcRoot kxy(xy);
+    return list({x->self, make_fixnum(p), xy, make_fixnum(0), Qnil, make_fixnum(p), xy, Qnil,
+                 cons(make_fixnum(0), make_fixnum(0)), cons(make_fixnum(1), make_fixnum(0))});
+  });
 }
 
 // Configurations are native objects; recognize them by dynamic type.
