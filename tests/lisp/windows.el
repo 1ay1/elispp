@@ -30,3 +30,4 @@
 (let ((w (split-window))) (prog1 (list (eq (window-in-direction 'below) w) (eq (window-in-direction 'above w) (selected-window))) (delete-other-windows)))
 (progn (display-buffer (get-buffer-create "*dbuf*")) (prog1 (length (window-list)) (delete-other-windows)))
 (with-current-buffer (get-buffer-create "*ptest*") (insert "xyz") (goto-char 2) (save-window-excursion (switch-to-buffer "*ptest*") (point)))
+(with-current-buffer (get-buffer-create "*margins*") (setq left-margin-width 7 right-margin-width 2) (save-window-excursion (switch-to-buffer "*margins*") (list (window-margins) (progn (set-window-margins nil nil) (window-margins)))))

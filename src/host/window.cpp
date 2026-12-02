@@ -104,7 +104,15 @@ static void set_window_buffer(WindowObj* w, Value buffer, bool keep_margins) {
     w->next_buffers = nreverse_list(out);
   }
   if (!(keep_margins && samebuf)) w->hscroll = w->min_hscroll = w->vscroll = 0;
-  if (!keep_margins) { w->left_margin = w->right_margin = Qnil; }
+  if (!keep_margins) {
+    // window.c: the window takes the buffer's margin widths (0: no margin)
+    const auto cols = [&](Value sym) -> Value {
+      Value v = funcall_lisp(Q<"buffer-local-value">, {sym, buffer});
+      return fixnump(v) && xfixnum(v) > 0 ? v : Qnil;
+    };
+    w->left_margin = cols(Q<"left-margin-width">);
+    w->right_margin = cols(Q<"right-margin-width">);
+  }
 }
 
 // ------------------------------------------------------------ tree walking
