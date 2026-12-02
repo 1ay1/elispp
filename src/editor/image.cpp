@@ -311,7 +311,8 @@ bool valid_image_p(Value object) {
 Value window_system_frame(Value frame) {
   Value f = nilp(frame) ? funcall_lisp(Q<"selected-frame">, {}) : frame;
   FrameObj* fr = live_frame(f);
-  if (fr->kind == Qt || nilp(fr->kind)) error("Window system frame should be used");
+  if ((fr->kind == Qt || nilp(fr->kind)) && !elispp::host().text_frames_show_images())
+    error("Window system frame should be used");
   return f;
 }
 

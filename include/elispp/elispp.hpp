@@ -107,6 +107,10 @@ struct Host {
   // clear-animation-cache, transforms (image-transforms-p), cache-size.
   // Specs are already validated; text frames never get here.
   virtual Value image_query(Value op, Value spec, Value frame, Value arg);
+  // The host draws images on its text frames (a GUI frontend over the
+  // terminal frame): image primitives then ask image_query there too
+  // instead of signalling "Window system frame should be used".
+  virtual bool text_frames_show_images() { return false; }
 
   // Called once after the engine's primitives exist and before any Lisp
   // runs: register host primitives here (DEFUN, defvar_lisp, ...).
