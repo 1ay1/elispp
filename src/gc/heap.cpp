@@ -571,7 +571,7 @@ uint64_t gc_idle_aborts = 0;
 
 bool gc_idle_point() {
   if (gc_bytes_since <= gc_threshold || gc_inhibit || !stack_bottom) return false;
-  if (gc_abort_idle.load(std::memory_order_relaxed)) return false;
+  if (gc_abort_idle.load(std::memory_order_relaxed)) { ++gc_idle_aborts; return false; }   // input won before it began
   const uint64_t before = gc_idle_count;
   gc_abortable = true;
   garbage_collect();
