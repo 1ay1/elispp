@@ -104,7 +104,17 @@ EL_INIT_PRIO(init_frames, 120) {
   DEFUN("selected-frame", () -> Value { return frame_value_or_selected(Qnil); });
   DEFUN("frame-list", () -> Value {
     Value h = elispp::host().frame_list();
-    return nilp(h) ? list1(batch_frame()) : h;
+    if (!nilp(h)) return h;
+    // the terminal frame, then its live child frames (oldest first); dead
+    // frames are dropped from the registry here (posframe makes and deletes many)
+    Value out = Qnil, keep = Qnil;
+    for (Value l = all_frames; consp(l); l = XCDR(l)) {
+      if (!native_of<FrameObj>(XCAR(l))->live) continue;
+      keep = cons(XCAR(l), keep);
+      if (!(XCAR(l) == the_batch_frame)) out = cons(XCAR(l), out);
+    }
+    all_frames = funcall_lisp(Q<"nreverse">, {keep});
+    return cons(batch_frame(), out);
   });
   DEFUN("visible-frame-list", () -> Value { return funcall_lisp(Q<"frame-list">, {}); });
   DEFUN("frame-parameters", (Opt<Value> f) -> Value { return funcall_lisp(Q<"copy-alist">, {live_frame(f.value_or(Qnil))->params}); });
@@ -126,7 +136,11 @@ EL_INIT_PRIO(init_frames, 120) {
     return Qnil;
   });
   DEFUN("frame--face-hash-table", (Opt<Value> f) -> Value { return live_frame(f.value_or(Qnil))->faces; });
-  DEFUN("frame-visible-p", (Value f) -> Value { live_frame(f); return Qt; });
+  DEFUN("frame-visible-p", (Value f) -> Value {
+    FrameObj* x = live_frame(f);
+    Value e = assq_value(Q<"visibility">, x->params);
+    return !consp(e) ? Qt : nilp(XCDR(e)) ? Qnil : XCDR(e) == Q<"icon"> ? Q<"icon"> : Qt;
+  });
   DEFUN("frame-focus", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("redirect-frame-focus", (Value f, Opt<Value> focus) -> Value { return Qnil; });
   DEFUN("select-frame", (Value f, Opt<Value> norecord) -> Value { live_frame(f); return f; });
@@ -137,8 +151,17 @@ EL_INIT_PRIO(init_frames, 120) {
   DEFUN("frame-char-width", (Opt<Value> f) -> int64_t { return 1; });
   DEFUN("frame-char-height", (Opt<Value> f) -> int64_t { return 1; });
   DEFUN("frame-pixel-width-placeholder", () -> Value { return Qnil; });
-  DEFUN("frame-parent", (Opt<Value> f) -> Value { return Qnil; });
-  DEFUN("frame-ancestor-p", (Value a, Value d) -> Value { return Qnil; });
+  DEFUN("frame-parent", (Opt<Value> f) -> Value {
+    Value p = frame_param(live_frame(f.value_or(Qnil)), Q<"parent-frame">);
+    return pvecp(p, PVec::Frame) && native_of<FrameObj>(p)->live ? p : Qnil;
+  });
+  DEFUN("frame-ancestor-p", (Value a, Value d) -> Value {
+    live_frame(a);
+    for (Value p = frame_param(live_frame(d), Q<"parent-frame">); pvecp(p, PVec::Frame) && native_of<FrameObj>(p)->live;
+         p = frame_param(native_of<FrameObj>(p), Q<"parent-frame">))
+      if (p == a) return Qt;
+    return Qnil;
+  });
   DEFUN("tty-type", (Opt<Value> t) -> Value { return Qnil; });
   DEFUN("tty-top-frame", (Opt<Value> t) -> Value { return frame_value_or_selected(Qnil); });
   DEFUN("controlling-tty-p", (Opt<Value> t) -> bool { return false; });

@@ -21,6 +21,23 @@ static int64_t frame_param_int(Value f, const char* key, int64_t dflt) {
 static int64_t frame_cols(Value f) { return frame_param_int(f, "width", 80); }
 static int64_t frame_lines(Value f) { return frame_param_int(f, "height", 25); }
 
+// Set (or add) one frame parameter.
+static void set_param(FrameObj* x, Value key, Value v) {
+  Value e = assq_value(key, x->params);
+  if (consp(e)) xcons(e)->cdr = v;
+  else x->params = cons(cons(key, v), x->params);
+}
+static Value param(FrameObj* x, Value key, Value dflt = Qnil) {
+  Value e = assq_value(key, x->params);
+  return consp(e) ? XCDR(e) : dflt;
+}
+// A child frame's parent (frame parameter `parent-frame'), or nil.
+static Value parent_of(Value frame) {
+  if (!pvecp(frame, PVec::Frame) || !native_of<FrameObj>(frame)->live) return Qnil;
+  Value p = param(native_of<FrameObj>(frame), Q<"parent-frame">);
+  return pvecp(p, PVec::Frame) && native_of<FrameObj>(p)->live ? p : Qnil;
+}
+
 static void set_frame_size(Value f, int64_t cols, int64_t lines) {
   Value frame = frame_value_or_selected(f);
   FrameObj* x = fr(frame);
@@ -157,9 +174,17 @@ EL_INIT_PRIO(init_frame_more, 126) {
                         "frame-child-frame-border-width", "tool-bar-height", "tab-bar-height", "tool-bar-pixel-width"})
     register_subr(n, +[](Value*, int64_t) -> Value { return make_fixnum(0); }, 0, 2);
   DEFUN("frame-scale-factor", (Opt<Value> f) -> double { return 1.0; });
-  DEFUN("frame-position", (Opt<Value> f) -> Value { return cons(make_fixnum(0), make_fixnum(0)); });
+  DEFUN("frame-position", (Opt<Value> f) -> Value {
+    FrameObj* x = fr(f.value_or(Qnil));
+    Value l = param(x, Q<"left">, make_fixnum(0)), t = param(x, Q<"top">, make_fixnum(0));
+    return cons(fixnump(l) ? l : make_fixnum(0), fixnump(t) ? t : make_fixnum(0));
+  });
   DEFUN("frame-id", (Opt<Value> f) -> int64_t { return 1; });
-  DEFUN("frame-root-frame", (Opt<Value> f) -> Value { return frame_value_or_selected(f.value_or(Qnil)); });
+  DEFUN("frame-root-frame", (Opt<Value> f) -> Value {
+    Value x = frame_value_or_selected(f.value_or(Qnil));
+    for (Value p = parent_of(x); !nilp(p); p = parent_of(p)) x = p;
+    return x;
+  });
   DEFUN("frame-pointer-visible-p", (Opt<Value> f) -> bool { return true; });
   DEFUN("frame-font-cache", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("frame-after-make-frame", (Value f, Value made) -> Value { return Qnil; });
@@ -176,10 +201,28 @@ EL_INIT_PRIO(init_frame_more, 126) {
     set_frame_size(f, frame_cols(frame_value_or_selected(f)), h);
     return Qnil;
   });
-  DEFUN("set-frame-position", (Value f, Value x, Value y) -> bool { return true; });
+  DEFUN("set-frame-position", (Value f, Value x, Value y) -> bool {
+    // child frames: relative to the parent's text area, in its units
+    FrameObj* fo = fr(f);
+    set_param(fo, Q<"left">, x);
+    set_param(fo, Q<"top">, y);
+    elispp::host().window_changed(frame_value_or_selected(f));
+    return true;
+  });
   DEFUN("set-frame-size-and-position-pixelwise", (Value f, Value w, Value h, Value x, Value y, Opt<Value> grav) -> Value { return Qnil; });
-  DEFUN("make-frame-visible", (Opt<Value> f) -> Value { return frame_value_or_selected(f.value_or(Qnil)); });
-  DEFUN("make-frame-invisible", (Opt<Value> f, Opt<Value> force) -> Value { return Qnil; });
+  DEFUN("make-frame-visible", (Opt<Value> f) -> Value {
+    Value frame = frame_value_or_selected(f.value_or(Qnil));
+    set_param(fr(frame), Q<"visibility">, Qt);
+    elispp::host().window_changed(frame);
+    return frame;
+  });
+  DEFUN("make-frame-invisible", (Opt<Value> f, Opt<Value> force) -> Value {
+    Value frame = frame_value_or_selected(f.value_or(Qnil));
+    if (frame == batch_frame()) return Qnil;   // the one terminal frame stays
+    set_param(fr(frame), Q<"visibility">, Qnil);
+    elispp::host().window_changed(frame);
+    return Qnil;
+  });
   DEFUN("iconify-frame", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("raise-frame", (Opt<Value> f) -> Value { return Qnil; });
   DEFUN("lower-frame", (Opt<Value> f) -> Value { return Qnil; });
@@ -188,7 +231,13 @@ EL_INIT_PRIO(init_frame_more, 126) {
   DEFUN("delete-frame", (Opt<Value> f, Opt<Value> force) -> Value {
     Value frame = frame_value_or_selected(f.value_or(Qnil));
     if (frame == batch_frame()) error("Attempt to delete the sole visible or iconified frame");
+    if (!native_of<FrameObj>(frame)->live) return Qnil;
+    // its own children go first, as in Emacs
+    for (Value l = funcall_lisp(Q<"frame-list">, {}); consp(l); l = XCDR(l))
+      if (parent_of(XCAR(l)) == frame) funcall_lisp(Q<"delete-frame">, {XCAR(l), Qt});
+    funcall_lisp(Q<"run-hook-with-args">, {Q<"delete-frame-functions">, frame});
     native_of<FrameObj>(frame)->live = false;
+    elispp::host().window_changed(frame);
     return Qnil;
   });
   DEFUN("mouse-position", () -> Value { return cons(frame_value_or_selected(Qnil), cons(Qnil, Qnil)); });
@@ -316,7 +365,31 @@ EL_INIT_PRIO(init_frame_more, 126) {
   DEFUN("old-selected-frame", () -> Value { return frame_value_or_selected(Qnil); });
   DEFUN("handle-switch-frame", (Value ev) -> Value { return Qnil; });
   DEFUN("reconsider-frame-fonts", (Value f) -> Value { return Qnil; });
-  DEFUN("make-terminal-frame", (Value params) -> Value { error("Unknown terminal type"); });
+  // Emacs 31 child frames on a text terminal (make-frame with a
+  // `parent-frame' parameter: posframe, corfu, which-key, transient). A
+  // top-level terminal frame still has no terminal to open.
+  DEFUN("make-terminal-frame", (Value params) -> Value {
+    Value parent = Qnil;
+    if (Value e = assq_value(Q<"parent-frame">, params); consp(e)) parent = XCDR(e);
+    if (!pvecp(parent, PVec::Frame) || !native_of<FrameObj>(parent)->live) error("Unknown terminal type");
+    extern Value make_frame(Value name, Value kind);
+    Value frame = make_frame(Qnil, Qt);
+    GcRoot keep(frame);
+    FrameObj* x = native_of<FrameObj>(frame);
+    x->terminal = native_of<FrameObj>(parent)->terminal;
+    x->params = funcall_lisp(Q<"copy-alist">, {params});
+    if (!consp(assq_value(Q<"visibility">, x->params))) set_param(x, Q<"visibility">, Qt);
+    set_param(x, Q<"minibuffer">, Qnil);
+    set_param(x, Q<"menu-bar-lines">, make_fixnum(0));
+    Value w = param(x, Q<"width">), h = param(x, Q<"height">);
+    const int64_t cols = fixnump(w) && xfixnum(w) > 0 ? xfixnum(w) : 10;
+    const int64_t lines = fixnump(h) && xfixnum(h) > 0 ? xfixnum(h) : 10;
+    set_param(x, Q<"width">, make_fixnum(cols));
+    set_param(x, Q<"height">, make_fixnum(lines));
+    init_child_frame_windows(frame, cols, lines, current_buffer_value());
+    elispp::host().window_changed(frame);
+    return frame;
+  });
   DEFUN("combine-windows", (Value a, Value b) -> Value { return Qnil; });
   DEFUN("uncombine-window", (Value w) -> Value { return Qnil; });
 }

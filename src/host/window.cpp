@@ -267,6 +267,22 @@ void init_frame_windows(Value frame, int64_t cols, int64_t lines, Value buffer) 
   if (nilp(selected_win)) selected_win = root;
 }
 
+void init_child_frame_windows(Value frame, int64_t cols, int64_t lines, Value buffer) {
+  // A child frame (posframe, corfu, which-key): one window, no minibuffer
+  // (frame parameter `minibuffer' nil), no menu bar.
+  FrameObj* f = native_of<FrameObj>(frame);
+  Value root = make_window_object();
+  WindowObj* r = xwin(root);
+  r->frame = frame;
+  r->total_cols = cols;
+  r->total_lines = lines;
+  set_window_buffer(r, buffer, false);
+  r->live_ = true;
+  f->root_window = root;
+  f->minibuffer_window = Qnil;
+  f->selected_window = root;
+}
+
 void resize_frame_windows(Value frame, int64_t cols, int64_t lines) {
   FrameObj* f = live_frame(frame);
   WindowObj* r = xwin(f->root_window);

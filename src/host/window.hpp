@@ -56,6 +56,7 @@ inline WindowObj* xwin(Value v) { return native_of<WindowObj>(v); }
 Value make_window_object();
 // Initial window tree for a frame of COLS x LINES (root + minibuffer).
 void init_frame_windows(Value frame, int64_t cols, int64_t lines, Value buffer);
+void init_child_frame_windows(Value frame, int64_t cols, int64_t lines, Value buffer);
 // Resize a frame's windows (the host calls this when its surface changes).
 void resize_frame_windows(Value frame, int64_t cols, int64_t lines);
 Value selected_window_value();
