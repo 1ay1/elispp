@@ -279,10 +279,14 @@ struct RegexCompiler {
       out.push_back({JMP, -(total - 1), 0});
       return out;
     }
-    for (int64_t k = lo; k < hi; ++k) {
-      int32_t blen = int32_t(body.size());
-      // Each optional copy: SPLIT body/skip. Nested so later copies only try after earlier match.
-      out.push_back(lazy ? Regex::Inst{SPLIT, blen + 1, 1} : Regex::Inst{SPLIT, 1, blen + 1});
+    // The optional copies nest, x(x(x)?)?)?: skipping one skips all the rest.
+    // (Flat copies, each skippable alone, give C(n,k) ways to match k chars:
+    // cc-mode's [[:alnum:]_$]\{,1000\} then never finishes failing.)
+    const int64_t n = hi - lo;
+    const int32_t step = int32_t(body.size()) + 1;
+    for (int64_t k = 0; k < n; ++k) {
+      const int32_t to_end = int32_t((n - k) * step);   // from this SPLIT past the last copy
+      out.push_back(lazy ? Regex::Inst{SPLIT, to_end, 1} : Regex::Inst{SPLIT, 1, to_end});
       out.insert(out.end(), body.begin(), body.end());
     }
     return out;
