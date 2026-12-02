@@ -145,6 +145,11 @@ class Runtime {
   // failed, as "file: message" strings.
   std::vector<std::string> bootstrap();
 
+ private:
+  std::vector<std::string> load_or_restore();
+
+ public:
+
   // Convenience entry points. Lisp errors propagate as el::LispSignal unless
   // the `_or_error` variants are used.
   Value eval(std::string_view source, bool lexical = true);

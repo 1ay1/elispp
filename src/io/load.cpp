@@ -97,7 +97,9 @@ static std::string locate(const std::string& file, bool nosuffix, bool must_suff
     else if (!must_suffix) sufs.push_back("");
   } else sufs = {""};
   std::vector<std::string> dirs;
-  if (file.starts_with("/") || file.starts_with("~") || file.starts_with("./") || file.starts_with("../")) dirs = {""};
+  // only absolute names skip load-path; GNU expands "./data/x" against each
+  // load-path directory (nerd-icons loads its data files that way)
+  if (file.starts_with("/") || file.starts_with("~")) dirs = {""};
   else {
     for (Value l = find_symbol_value(Qload_path); consp(l); l = XCDR(l))
       if (stringp(XCAR(l))) dirs.push_back(str(XCAR(l)));

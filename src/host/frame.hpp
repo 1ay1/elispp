@@ -21,6 +21,10 @@ struct FrameObj final : NativeObj {
   Value kind = Qt;              // what `framep' returns: t (tty), x, pgtk, ...
   Value terminal = Qnil;        // terminal object (nil: the initial terminal)
   bool live = true;
+  // Columns of the frame the host's own chrome takes beside the windows (a
+  // side panel, like treemacs in GNU): ordinary windows share the rest, the
+  // minibuffer still spans the frame.
+  int64_t host_inset_cols = 0;
   void* host_data = nullptr;    // owned by the host
   void trace(Tracer& t) override {
     t.mark(name);

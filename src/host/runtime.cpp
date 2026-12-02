@@ -148,6 +148,20 @@ int Runtime::run(const std::function<int()>& body) {
 }
 
 std::vector<std::string> Runtime::bootstrap() {
+  auto failures = load_or_restore();
+  // the snapshot froze the dumping run's clock; startup.el sets these when a
+  // process starts, so `emacs-init-time' (dashboard's banner) means this run.
+  // Native mode runs no startup.el: init is already over, as after `-Q'.
+  if (!opt_.run_startup) {
+    Value now = funcall_lisp(Q<"current-time">, {});
+    GcRoot k(now);
+    el::set_default(Q<"before-init-time">, now);
+    el::set_default(Q<"after-init-time">, now);
+  }
+  return failures;
+}
+
+std::vector<std::string> Runtime::load_or_restore() {
   // Startup snapshot (dump/pdump.cpp): record the init-time heap, then try
   // to restore the post-loadup state instead of evaluating ~117 files.
   el::pdump_note_preload();

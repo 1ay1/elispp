@@ -287,7 +287,12 @@ EL_INIT(init_fileio) {
   defvar_lisp("file-name-coding-system", Qnil);
   defvar_lisp("default-file-name-coding-system", Q<"utf-8-unix">);
 
-  DEFUN("file-attributes", (Str f, Opt<Value> idfmt) -> Value { return file_attributes(expand(f), idfmt && *idfmt == Q<"string">); });
+  // GNU catches expand-file-name's error: (file-attributes nil) is nil, which
+  // bookmark.el relies on before any bookmark file exists
+  DEFUN("file-attributes", (Value f, Opt<Value> idfmt) -> Value {
+    if (!stringp(f)) return Qnil;
+    return file_attributes(expand(Str::unchecked(f)), idfmt && *idfmt == Q<"string">);
+  });
   DEFUN("file-attributes-lessp", (Value a, Value b) -> bool {
     return !nilp(funcall_lisp(Q<"string<">, {car(a), car(b)}));
   });
