@@ -285,14 +285,18 @@ EL_INIT(init_indent) {
     int64_t n = as<Fixnum>(lines).get();
     // Batch Emacs (no glyph matrices) moves by buffer lines like
     // forward-line and leaves COLS unapplied; a display host overrides this.
-    Value r = funcall_lisp(Q<"forward-line">, {make_fixnum(n)});
-    int64_t moved = n - xfixnum(r);
-    if (n > 0 && xfixnum(r) > 0 && current_buffer()->pt == current_buffer()->zv &&
-        current_buffer()->pt > current_buffer()->begv &&
-        current_buffer()->text[size_t(current_buffer()->pt - 2)] != U'\n')
-      --moved;   // the partial last line was not moved over
+    // The lines moved are the newlines crossed: forward-line reports a
+    // partial last line as moved over, vertical-motion doesn't (term.el
+    // relies on it to decide whether to add a line).
+    BufferObj* cb = current_buffer();
+    const int64_t from = cb->pt;
+    (void)funcall_lisp(Q<"forward-line">, {make_fixnum(n)});
+    const int64_t lo = std::min(from, cb->pt), hi = std::max(from, cb->pt);
+    int64_t crossed = 0;
+    for (int64_t p = lo; p < hi; ++p)
+      if (cb->text[size_t(p - 1)] == U'\n') ++crossed;
     (void)cols;
-    return moved;
+    return cb->pt < from ? -crossed : crossed;
   });
   DEFUN("buffer-text-pixel-size", (Opt<Value> buffer, Opt<Value> window, Opt<Value> xlim, Opt<Value> ylim) -> Value {
     Value bv = buffer ? funcall_lisp(Q<"get-buffer">, {*buffer}) : current_buffer_value();

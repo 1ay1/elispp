@@ -15,3 +15,6 @@
 (with-temp-buffer (buffer-enable-undo) (insert "hello") (undo-boundary) (delete-region 1 3) (undo-boundary) (primitive-undo 1 (cdr buffer-undo-list)) (buffer-string))
 (let ((n 0)) (with-temp-buffer (add-hook 'first-change-hook (lambda () (setq n (1+ n))) nil t) (insert "a") (insert "b")) n)
 (let ((inhibit-modification-hooks t) (n 0)) (with-temp-buffer (add-hook 'after-change-functions (lambda (&rest _) (setq n (1+ n))) nil t) (insert "x")) n)
+(with-temp-buffer (insert "sh-5.3$ ") (goto-char 8) (list (vertical-motion 1) (point)))
+(with-temp-buffer (insert "abc\ndef") (goto-char 1) (list (vertical-motion 1) (point) (vertical-motion 1) (point) (vertical-motion -1) (point) (vertical-motion -5) (point)))
+(with-temp-buffer (insert "a\n\nb\n") (goto-char 1) (list (vertical-motion 3) (point) (vertical-motion 1) (point)))
