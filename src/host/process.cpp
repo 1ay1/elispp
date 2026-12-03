@@ -228,8 +228,11 @@ static Value status_symbol(ProcObj* p) {
   return Qnil;
 }
 
+extern uint64_t timer_runs;
+
 void run_filter(ProcObj* p, Value text) {
   GcRoot keep(text);
+  ++timer_runs;   // async Lisp ran: a host redisplays (an LSP reply, a shell's output)
   Value f = p->filter;
   if (nilp(f) || f == Q<"internal-default-process-filter">) {
     funcall_lisp(Q<"internal-default-process-filter">, {p->self, text});
@@ -259,6 +262,7 @@ static void run_sentinel(ProcObj* p) {
 
 void run_sentinel_msg(ProcObj* p, Value msg) {
   GcRoot keep(msg);
+  ++timer_runs;
   Value s = p->sentinel;
   if (nilp(s) || s == Q<"internal-default-process-sentinel">) {
     funcall_lisp(Q<"internal-default-process-sentinel">, {p->self, msg});
@@ -413,8 +417,9 @@ void timer_start_idle() {
 }
 // keyboard.c timer_stop_idle: an event arrived.
 void timer_stop_idle() { timer_idleness_start = -1; }
-// Timer functions run so far: a host that redisplays only on change (an
-// embedding frontend) compares it to know a timer may have changed things.
+// Timer functions, process filters and sentinels run so far: a host that
+// redisplays only on change (an embedding frontend) compares it to know
+// asynchronous Lisp may have changed things (GNU redisplays after each).
 uint64_t timer_runs = 0;
 // current-idle-time's answer: idle seconds, or negative when not idle.
 double current_idle_seconds() { return timer_idleness_start < 0 ? -1 : now_seconds() - timer_idleness_start; }
