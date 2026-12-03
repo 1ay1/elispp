@@ -406,6 +406,12 @@ static Value split_window(Value old, Value pixel_size, Value side, Value normal_
   resize_apply(p, horflag);
   Value buf = r->is_live() ? r->contents : (pvecp(refer, PVec::Buffer) ? refer : o->is_live() ? o->contents : Qnil);
   if (pvecp(refer, PVec::Buffer)) buf = refer;
+  // window.c: splitting an internal window (display-buffer-in-side-window
+  // splits the root) gives the new window the selected window's buffer, so a
+  // live window always has one
+  if (nilp(buf) && pvecp(selected_win, PVec::Window) && xwin(selected_win)->is_live())
+    buf = xwin(selected_win)->contents;
+  if (nilp(buf)) buf = funcall_lisp(Q<"other-buffer">, {});
   if (!nilp(buf)) set_window_buffer(n, buf, true);
   n->live_ = true;
   notify_host(frame);
