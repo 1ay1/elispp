@@ -855,6 +855,8 @@ EL_INIT(init_load) {
     if (!nilp(xsymbol(Q<"run-hooks">)->function)) {
       try { funcall_lisp(Q<"run-hooks">, {Q<"kill-emacs-hook">}); } catch (...) {}
     }
+    extern void unlock_all_files();
+    try { unlock_all_files(); } catch (...) {}
     if (arg && stringp(*arg)) {
       fwrite(xstring(*arg)->data, 1, size_t(xstring(*arg)->nbytes()), stderr);
       kill_emacs(0);

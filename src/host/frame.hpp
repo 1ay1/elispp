@@ -25,6 +25,9 @@ struct FrameObj final : NativeObj {
   // side panel, like treemacs in GNU): ordinary windows share the rest, the
   // minibuffer still spans the frame.
   int64_t host_inset_cols = 0;
+  // Of those, the columns left of the windows: the root window starts there,
+  // so frame columns are the host window's (a centred child frame centres).
+  int64_t host_inset_left = 0;
   void* host_data = nullptr;    // owned by the host
   void trace(Tracer& t) override {
     t.mark(name);

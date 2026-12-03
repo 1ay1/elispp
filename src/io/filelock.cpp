@@ -272,6 +272,18 @@ void unlock_buffer_file(BufferObj* b, Value bv) {
   if (stringp(tn)) funcall_lisp(Q<"unlock-file">, {tn});
 }
 
+// filelock.c unlock_all_files: kill-emacs releases the lock of every
+// modified file buffer, so no .#FILE is left behind for the next editor.
+void unlock_all_files() {
+  for (Value l = funcall_lisp(Q<"buffer-list">, {}); consp(l); l = XCDR(l)) {
+    Value bv = XCAR(l);
+    if (!pvecp(bv, PVec::Buffer)) continue;
+    BufferObj* b = native_of<BufferObj>(bv);
+    if (!b->live) continue;
+    try { unlock_buffer_file(b, bv); } catch (LispSignal&) {}
+  }
+}
+
 EL_INIT(init_filelock) {
   DEFUN("lock-file", (Value file) -> Value { return lock_file_f(file); });
   DEFUN("unlock-file", (Value file) -> Value { return unlock_file_f(file); });

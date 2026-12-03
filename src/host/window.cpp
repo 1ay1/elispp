@@ -297,7 +297,7 @@ void resize_frame_windows(Value frame, int64_t cols, int64_t lines) {
   int64_t mini_lines = pvecp(f->minibuffer_window, PVec::Window) ? xwin(f->minibuffer_window)->total_lines : 0;
   int64_t top = frame_top_margin(frame);
   r->top_line = top;
-  r->left_col = 0;
+  r->left_col = std::max<int64_t>(0, f->host_inset_left);
   scale_window(r, std::max<int64_t>(10, cols - std::max<int64_t>(0, f->host_inset_cols)), lines - mini_lines - top);
   if (pvecp(f->minibuffer_window, PVec::Window)) {
     WindowObj* m = xwin(f->minibuffer_window);
