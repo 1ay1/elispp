@@ -63,3 +63,4 @@
 (list (bc-dyn-in-inline 6) bc-dyn2)
 (condition-case e (bc-thrower 3) (no-catch (car e)))
 (bc-recur 18)
+(list (bc-ret 1) (bc-ret 5) (bc-throw-unwind) bc-unw (bc-throw-outer) (bc-throw-loop) (bc-throw-unwind-signal) (bc-throw-dyn) (bc-throw-same-tag))

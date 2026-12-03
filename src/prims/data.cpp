@@ -449,6 +449,7 @@ Value aset_value(Value a, Value i, Value x) {
     if (!fixnump(x) || xfixnum(x) < 0 || xfixnum(x) > MAX_CHAR) wrong_type(Qcharacterp, x);
     int64_t c = xfixnum(x);
     String* s = xstring(a);
+    ++string_mutations;
     // Emacs 31 data.c Faset: strings are not resized in place any more.
     if (s->multibyte()) {
       if (c > 0x7f) error("Attempt to store non-ASCII char into multibyte string");

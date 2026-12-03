@@ -1,5 +1,7 @@
 // editor/search.cpp — string-match, buffer searches, match data, replace-match, syntax.
 #include <algorithm>
+#include <memory>
+#include "gc/heap.hpp"
 #include "editor/buffer.hpp"
 #include "editor/regex.hpp"
 #include "prims/defun.hpp"
@@ -49,6 +51,33 @@ static std::u32string to_u32(Value s) {
   return out;
 }
 
+// The last string searched, decoded. split-string, replace-regexp-in-string
+// and every tokenizer call string-match on one string with a moving START:
+// decoding it each time made those loops quadratic (100k file names took
+// minutes). Reused for the same string object while nothing could have
+// changed it: no collection since (its address may be reused), no in-place
+// write (aset, clear-string: string_mutations), same data and size.
+static std::shared_ptr<const std::u32string> subject_of(Value s) {
+  static Value obj = Qnil;
+  static const uint8_t* data = nullptr;
+  static int64_t size = -1, size_byte = -2;
+  static uint64_t gcs = ~0ULL, muts = ~0ULL;
+  static std::shared_ptr<const std::u32string> text;
+  const String* st = xstring(s);
+  const bool same = text && s == obj && st->data == data && st->size == size && st->size_byte == size_byte &&
+                    gc_count == gcs && string_mutations == muts;
+  if (!same) {
+    text = std::make_shared<const std::u32string>(to_u32(s));
+    obj = s;
+    data = st->data;
+    size = st->size;
+    size_byte = st->size_byte;
+    gcs = gc_count;
+    muts = string_mutations;
+  }
+  return text;   // shared: a search that runs Lisp (syntax tables) may replace the cache
+}
+
 static void set_match(const std::vector<int64_t>& g, int64_t offset, Value obj) {
   match_regs = g;
   for (auto& x : match_regs)
@@ -60,7 +89,8 @@ static Value string_match(Value re, Value str, Value start, bool modify) {
   check_string(re);
   check_string(str);
   auto rx = Regex::compile(re, case_fold());
-  std::u32string text = to_u32(str);
+  const auto held = subject_of(str);
+  const std::u32string& text = *held;
   int64_t n = int64_t(text.size());
   int64_t st = 0;
   if (!nilp(start)) {

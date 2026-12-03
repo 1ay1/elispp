@@ -18,3 +18,6 @@
 (with-temp-buffer (insert "sh-5.3$ ") (goto-char 8) (list (vertical-motion 1) (point)))
 (with-temp-buffer (insert "abc\ndef") (goto-char 1) (list (vertical-motion 1) (point) (vertical-motion 1) (point) (vertical-motion -1) (point) (vertical-motion -5) (point)))
 (with-temp-buffer (insert "a\n\nb\n") (goto-char 1) (list (vertical-motion 3) (point) (vertical-motion 1) (point)))
+(let ((s (copy-sequence "abcabc"))) (list (string-match "c" s 0) (progn (aset s 2 ?x) (string-match "c" s 0)) (progn (clear-string s) (string-match "a" s 0))))
+(let ((u (copy-sequence "aaaa"))) (list (string-match "b" u) (progn (fillarray u ?b) (string-match "b" u))))
+(let ((s (mapconcat #'number-to-string (number-sequence 1 3000) ","))) (length (split-string s ",")))

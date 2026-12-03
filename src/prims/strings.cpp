@@ -69,9 +69,12 @@ int64_t string_char_at(Value v, int64_t idx) {
   return string_char(s->data + b, &len);
 }
 
+uint64_t string_mutations = 0;
+
 void string_set_char(Value v, int64_t idx, int64_t c) {
   String* s = xstring(v);
   pos_cache.s = nullptr;
+  ++string_mutations;
   if (!s->multibyte()) {
     if (c < 0x100 && (c < 0x80 || true) && c < 256) { s->data[idx] = uint8_t(c); return; }
     // Convert to multibyte.
@@ -728,6 +731,7 @@ EL_INIT(init_strings) {
     return make_fixnum(int64_t(it - h.begin()));
   });
   DEFUN("clear-string", (Str s) -> Value {
+    ++string_mutations;
     std::memset(s->data, 0, size_t(s->nbytes()));
     return Qnil;
   });

@@ -264,6 +264,7 @@ static void resume_at(VmState& st, size_t i, Value v) {
 }
 
 static void* dispatch[256];
+static Value vm_throw_subr = Qnil;   // `throw', for the VM's in-run catch path
 static void link(BcProgram& P) {
   for (Insn& in : P.insns) in.label = dispatch[in.op];
   P.linked = true;
@@ -293,6 +294,7 @@ static Value exec(VmState& st) {
 
   static bool init = false;
   if (!init) [[unlikely]] {
+    vm_throw_subr = xsymbol(Q<"throw">)->function;
     for (auto& d : dispatch) d = &&op_bad;
     dispatch[Bstack_ref] = &&op_stack_ref;
     dispatch[Bvarref] = &&op_varref;
@@ -395,6 +397,29 @@ op_call: {
   if (symbolp(fn) && !nilp(fn)) [[likely]] {
     Value def = xsymbol(fn)->function;
     if (closurep(def) || subrp(def)) fn = def;
+  }
+  // (throw TAG VALUE) to a catch of this run (cl-block / cl-return-from,
+  // catch in a loop): jump there as eval.c's unwind_to_catch does, without
+  // a C++ exception unwinding every frame (8 us each; flex completion threw
+  // once per candidate). Only when this run's catcher is the innermost one
+  // for TAG (handlers above it are this run's own, or none).
+  if (n == 2 && fn == vm_throw_subr) [[unlikely]] {
+    const Value tag = fnp[1];
+    size_t g = handlers.size();
+    while (g-- > 0 && !(handlers[g].kind == Handler::Catch && handlers[g].tag == tag)) {}
+    size_t i = hs.size();
+    while (i-- > 0 && !(hs[i].is_catch && hs[i].tag == tag)) {}
+    if (g != size_t(-1) && i != size_t(-1) && hs[i].ghand == g) {
+      st.sp = sp;
+      st.frame_top = frame_top;
+      st.pc = uint32_t(ip - insns);
+      resume_at(st, i, fnp[2]);   // may signal from an unwind form: run()'s retry loop takes it
+      load_code(st.code);
+      sp = st.sp;
+      frame_top = st.frame_top;
+      ip = insns + st.pc;
+      DISPATCH;
+    }
   }
   Value r;
   if (subrp(fn)) {
