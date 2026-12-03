@@ -29,6 +29,7 @@ static Value var(Value s) {
 static Value minibuffer_list = Qnil;        // index = depth
 static Value command_loop_level_list = Qnil;
 static int64_t minibuf_level = 0;
+Value minibuf_selected_window = Qnil;   // staticpro'd in init_minibuf
 int64_t command_loop_level = 0;
 static Value minibuf_prompt = Qnil;
 static int64_t minibuf_prompt_width = 0;
@@ -223,6 +224,9 @@ static Value read_minibuf(Value map, Value initial, Value prompt, bool expflag, 
   Value calling_frame = call(Q<"selected-frame">, {});
   Value calling_window = call(Q<"selected-window">, {});
   GcRoot k8(calling_frame), k9(calling_window);
+  // minibuf.c: the window the outermost minibuffer was entered from
+  // (minibuffer-selected-window), kept through nested minibuffers
+  if (minibuf_level == 0 && nilp(call(Q<"window-minibuffer-p">, {calling_window}))) minibuf_selected_window = calling_window;
   Value minibuffer = get_minibuffer(minibuf_level + 1);
   GcRoot k10(minibuffer);
   minibuf_level++;
@@ -258,6 +262,7 @@ static Value read_minibuf(Value map, Value initial, Value prompt, bool expflag, 
     Value expired = nth_minibuffer(minibuf_level);
     if (native_of<BufferObj>(expired)->live) call(Q<"set-buffer">, {expired});
     minibuf_level--;
+    if (minibuf_level == 0) minibuf_selected_window = Qnil;
     extern int64_t this_command_key_count;
     Value key_vec = car(minibuf_save_list);
     minibuf_save_list = cdr(minibuf_save_list);
@@ -468,6 +473,10 @@ EL_INIT_PRIO(init_minibuf, 300) {
     return call(Q<"buffer-substring-no-properties">, {minibuffer_prompt_end(), make_fixnum(current_buffer()->zv)});
   });
   DEFUN("minibuffer-depth", () -> int64_t { return minibuf_level; });
+  staticpro(&minibuf_selected_window);
+  DEFUN("minibuffer-selected-window", () -> Value {
+    return minibuf_level > 0 && !nilp(call(Q<"window-live-p">, {minibuf_selected_window})) ? minibuf_selected_window : Qnil;
+  });
   DEFUN("minibuffer-prompt", () -> Value { return nilp(minibuf_prompt) ? Qnil : call(Q<"copy-sequence">, {minibuf_prompt}); });
   DEFUN("active-minibuffer-window", () -> Value {
     if (!minibuf_level) return Qnil;

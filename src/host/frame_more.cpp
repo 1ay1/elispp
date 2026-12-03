@@ -258,7 +258,6 @@ EL_INIT_PRIO(init_frame_more, 126) {
   DEFUN("mouse-position", () -> Value { return cons(frame_value_or_selected(Qnil), cons(Qnil, Qnil)); });
   DEFUN("mouse-pixel-position", () -> Value { return cons(frame_value_or_selected(Qnil), cons(Qnil, Qnil)); });
   DEFUN("mouse-position-in-root-frame", () -> Value { return Qnil; });
-  DEFUN("minibuffer-selected-window", () -> Value { return Qnil; });
   DEFUN("other-window-for-scrolling", () -> Value {
     Value w = funcall_lisp(Q<"next-window">, {});
     if (w == funcall_lisp(Q<"selected-window">, {})) error("There is no other window");
