@@ -223,10 +223,13 @@ static Value message_impl(Rest r) {
     return Qnil;
   }
   Value s = Fformat(r.p, r.n, true);
-  elispp::current_message = batch ? Qnil : s;
   message_dolog(s);
+  // xdisp.c message3: with inhibit-message the text is logged only; the echo
+  // area (and so current-message) keeps what it showed
   Value inhibit = find_symbol_value(Q<"inhibit-message">);
-  if (nilp(inhibit) || inhibit == Qunbound) host().message(xstring(s)->sv());
+  if (!nilp(inhibit) && inhibit != Qunbound) return s;
+  elispp::current_message = batch ? Qnil : s;
+  host().message(xstring(s)->sv());
   return s;
 }
 
