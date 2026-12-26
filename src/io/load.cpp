@@ -9,11 +9,13 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include "core/platform.hpp"
 #include "compiler/compiler.hpp"
+#include "gc/heap.hpp"
 #include "io/print.hpp"
 #include "io/reader.hpp"
 #include "editor/buffer.hpp"
@@ -486,6 +488,8 @@ Value Vautoload_queue = Qnil;
 
 // eval.c un_autoload: undo the definitions and provides in the queue.
 static void un_autoload(Value oldqueue) {
+  extern uint64_t function_cells_set;   // runtime/obarray.cpp
+  ++function_cells_set;
   Value queue = Vautoload_queue;
   GcRoot kq(queue);
   Vautoload_queue = oldqueue;
@@ -643,7 +647,13 @@ EL_INIT(init_load) {
     const std::string prefix = share.substr(0, share.rfind("/share/emacs/"));
     defvar_lisp("data-directory", make_string_auto(share + "/etc/"));
     defvar_lisp("doc-directory", make_string_auto(share + "/etc/"));
-    defvar_lisp("exec-directory", make_string_auto(prefix + "/lib/emacs/" + ver + "/"));
+    // the helpers (hexl, movemail) are in a folder named for the machine:
+    // <prefix>/lib/emacs/<ver>/x86_64-pc-linux-gnu/
+    std::string exec = prefix + "/lib/emacs/" + ver + "/";
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(exec, ec), end; !ec && it != end; it.increment(ec))
+        if (std::error_code e2; std::filesystem::exists(it->path() / "hexl", e2)) { exec = it->path().string() + "/"; break; }
+    defvar_lisp("exec-directory", make_string_auto(exec));
     defvar_lisp("source-directory", make_string_auto(share + "/"));
   }
   defvar_lisp("purify-flag", Qnil);
@@ -915,7 +925,24 @@ EL_INIT(init_load) {
     return sa.st_mtime > sb.st_mtime;
   });
   DEFUN("emacs-pid", () -> int64_t { return getpid(); });
-  DEFUN("garbage-collect", () -> Value { garbage_collect(); return Qnil; });
+  DEFUN("garbage-collect", () -> Value {
+    // alloc.c: ((conses SIZE USED FREE) ...), what memory-report reads
+    garbage_collect();
+    int64_t rest = 0;
+    Value r = Qnil;
+    GcRoot keep(r);
+    const auto uses = gc_pool_use(&rest);
+    const auto entry = [](const char* name, int64_t size, int64_t used) {
+      return cons(intern(name), cons(make_fixnum(size), cons(make_fixnum(used), cons(make_fixnum(0), Qnil))));
+    };
+    r = cons(entry("vector-slots", 8, rest / 8), r);
+    r = cons(entry("buffers", 1, 0), r);
+    r = cons(entry("intervals", 1, 0), r);
+    r = cons(entry("string-bytes", 1, 0), r);
+    for (const GcPoolUse& u : uses)
+      r = cons(cons(intern(u.name), cons(make_fixnum(u.size), cons(make_fixnum(u.used), cons(make_fixnum(u.free), Qnil)))), r);
+    return r;
+  });
   DEFUN("elispp--heap-census", () -> Value {
     extern std::vector<std::pair<std::string, int64_t>> heap_census();
     Value r = Qnil;

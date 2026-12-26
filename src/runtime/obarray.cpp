@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace el {
@@ -168,14 +169,32 @@ bool expand_shorthand(std::string_view name, std::string* out) {
   return false;
 }
 
-// Debugging aid: the symbol whose function cell holds FN (directly or as a macro).
+// The symbol whose function cell holds FN (directly or as a macro). Every
+// frame of a backtrace asks (called-interactively-p walks them each time a
+// minor mode is toggled), and finding out reads every symbol there is: the
+// answers are kept, an owner for as long as its cell still holds FN, "nobody"
+// until a function cell is set. A collection (which frees objects) drops all.
+uint64_t function_cells_set = 0;   // bumped by fset, defalias, un_autoload
+
 Value function_owner(Value fn) {
   if (nilp(fn)) return Qnil;
+  struct Answer { Value owner; uint64_t at; };
+  static std::unordered_map<uint64_t, Answer> known;
+  static uint64_t gcs = 0;
+  if (gcs != gc_count + gc_idle_count) {
+    known.clear();
+    gcs = gc_count + gc_idle_count;
+  }
+  auto owns = [&](Value sym) {
+    Value f = xsymbol(sym)->function;
+    return f == fn || (consp(f) && XCDR(f) == fn);
+  };
+  if (auto it = known.find(fn.bits); it != known.end() &&
+      (nilp(it->second.owner) ? it->second.at == function_cells_set : owns(it->second.owner)))
+    return it->second.owner;
   Value owner = Qnil;
-  initial_obarray->each([&](Value v) {
-    Value f = xsymbol(v)->function;
-    if (nilp(owner) && (f == fn || (consp(f) && XCDR(f) == fn))) owner = v;
-  });
+  initial_obarray->each([&](Value v) { if (nilp(owner) && owns(v)) owner = v; });
+  known.insert_or_assign(fn.bits, Answer{owner, function_cells_set});
   return owner;
 }
 

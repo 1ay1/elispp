@@ -32,7 +32,12 @@
     "textmodes/fill" "newcomment" "replace" "emacs-lisp/tabulated-list" "buff-menu"
     "progmodes/elisp-mode" "emacs-lisp/float-sup" "vc/vc-hooks" "vc/ediff-hook"
     "uniquify" "electric" "paren" "emacs-lisp/shorthands" "emacs-lisp/eldoc"
-    "emacs-lisp/cconv" (cus-start) "tooltip" "international/iso-transl" "emacs-lisp/rmc"))
+    "emacs-lisp/cconv" (cus-start) "tooltip" "international/iso-transl" "emacs-lisp/rmc"
+    ;; what loadup.el adds in an Emacs built for a window system, which is the
+    ;; Emacs every init.el and package is written against: `scroll-bar-mode',
+    ;; `fringe-mode', `mouse-wheel-up-event', `image-property' are there before
+    ;; anything is loaded
+    "emacs-lisp/regexp-opt" "mwheel" "scroll-bar" "fringe" "image" "dnd" "tool-bar" "touch-screen"))
 
 ;; loadup.el: (dlet ((cus-start--preload t)) (load "cus-start")), which
 ;; gives the C variables their custom types and standard-value.

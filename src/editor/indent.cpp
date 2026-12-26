@@ -283,8 +283,8 @@ EL_INIT(init_indent) {
       if (!numberp(cols)) wrong_type(Qnumberp, cols);
     }
     int64_t n = as<Fixnum>(lines).get();
-    // Batch Emacs (no glyph matrices) moves by buffer lines like
-    // forward-line and leaves COLS unapplied; a display host overrides this.
+    // Moves by buffer lines, like forward-line. (Batch Emacs, above, leaves
+    // COLS unapplied; with a display it is where on the line to stop.)
     // The lines moved are the newlines crossed: forward-line reports a
     // partial last line as moved over, vertical-motion doesn't (term.el
     // relies on it to decide whether to add a line).
@@ -295,8 +295,15 @@ EL_INIT(init_indent) {
     int64_t crossed = 0;
     for (int64_t p = lo; p < hi; ++p)
       if (cb->text[size_t(p - 1)] == U'\n') ++crossed;
-    (void)cols;
-    return cb->pt < from ? -crossed : crossed;
+    const int64_t to = cb->pt;   // the lines moved are counted to here: COLS stays on this one
+    if (!nilp(cols)) {
+      const double want = floatp(cols) ? xfloat(cols) : fixnump(cols) ? double(xfixnum(cols)) : 0;
+      const int64_t goal = want > 0 ? int64_t(std::min(want, 1e9)) : 0;
+      cb->pt = line_start(cb, cb->pt);
+      const ColumnScan s = scan_for_column(cb, cb->pt, cb->zv, goal);
+      cb->pt = s.col > goal ? s.prev_pos : s.pos;   // a wide character or a tab over COLS: before it
+    }
+    return to < from ? -crossed : crossed;
   });
   DEFUN("buffer-text-pixel-size", (Opt<Value> buffer, Opt<Value> window, Opt<Value> xlim, Opt<Value> ylim) -> Value {
     Value bv = buffer ? funcall_lisp(Q<"get-buffer">, {*buffer}) : current_buffer_value();

@@ -317,9 +317,15 @@ void PropList::insert_gap(int64_t pos, int64_t n, bool inherit) {
   } else if (i >= 0 && inherit && plists_equal(runs[size_t(i)].plist, inherited)) {
     extend = true;
   }
-  for (PropRun& r : runs) {
-    if (r.start >= pos && !(extend && &r == &runs[size_t(i)])) r.start += n;
-    if (r.end > pos || (extend && &r == &runs[size_t(i)])) r.end += n;
+  // Only the runs that reach POS move. They are in order and don't overlap, so
+  // the first of them is found by its end: appending to a buffer of a hundred
+  // thousand runs (a terminal's scrollback, a line each) touches one, not all.
+  const PropRun* grown = extend ? &runs[size_t(i)] : nullptr;
+  auto first = std::lower_bound(runs.begin(), runs.end(), pos, [](const PropRun& r, int64_t p) { return r.end < p; });
+  for (auto it = first; it != runs.end(); ++it) {
+    PropRun& r = *it;
+    if (r.start >= pos && &r != grown) r.start += n;
+    if (r.end > pos || &r == grown) r.end += n;
   }
   if (extend) return;
   // Create a new run [pos, pos+n), splitting the run that contained pos.

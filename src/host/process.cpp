@@ -230,8 +230,26 @@ static Value status_symbol(ProcObj* p) {
 
 extern uint64_t timer_runs;
 
+namespace {
+// process.c record_unwind_current_buffer: a filter or a sentinel leaves the
+// current buffer as it was. If it killed that buffer, the selected window's
+// (the command loop would go on in a dead one, failing at every key).
+struct KeepBuffer {
+  Value saved = current_buffer_value();
+  GcRoot root{saved};
+  ~KeepBuffer() {
+    auto live = [](Value b) { return pvecp(b, PVec::Buffer) && native_of<BufferObj>(b)->live; };
+    Value to = saved;
+    if (!live(to)) to = live(current_buffer_value()) ? current_buffer_value()
+                                                      : funcall_lisp(Q<"window-buffer">, {});
+    if (live(to) && !(to == current_buffer_value())) funcall_lisp(Q<"set-buffer">, {to});
+  }
+};
+}  // namespace
+
 void run_filter(ProcObj* p, Value text) {
   GcRoot keep(text);
+  KeepBuffer buffer;
   ++timer_runs;   // async Lisp ran: a host redisplays (an LSP reply, a shell's output)
   Value f = p->filter;
   if (nilp(f) || f == Q<"internal-default-process-filter">) {
@@ -262,6 +280,7 @@ static void run_sentinel(ProcObj* p) {
 
 void run_sentinel_msg(ProcObj* p, Value msg) {
   GcRoot keep(msg);
+  KeepBuffer buffer;
   ++timer_runs;
   Value s = p->sentinel;
   if (nilp(s) || s == Q<"internal-default-process-sentinel">) {
@@ -1001,6 +1020,7 @@ static Value make_process(Rest r) {
   p->in_fd = s.in_fd;
   p->out_fd = s.out_fd;
   fcntl(p->out_fd, F_SETFL, fcntl(p->out_fd, F_GETFL) | O_NONBLOCK);
+  set_nonblock(p->in_fd);   // timers and filters run while a long send waits (process.c create_process)
   p->filter = plist_get_kw(r, ":filter") == Qunbound ? Qnil : get(":filter");
   p->sentinel = plist_get_kw(r, ":sentinel") == Qunbound ? Qnil : get(":sentinel");
   Value noquery = get(":noquery");
@@ -1267,6 +1287,18 @@ EL_INIT_PRIO(init_process, 150) {
   DEFUN("set-process-thread", (Value p, Value t) -> Value { return t; });
   DEFUN("set-process-window-size", (Value p, Value h, Value w) -> Value { return Qnil; });
   DEFUN("process-running-child-p", (Opt<Value> p) -> Value { return Qnil; });
+  // Waiting for room runs timers and filters, and one of them may send to the
+  // same process: what it sends goes after what was here first, never into it.
+  static const auto flush_unsent = [](ProcObj* x) {
+    while (!x->unsent.empty()) {
+      const ssize_t w = ::write(x->in_fd, x->unsent.data(), x->unsent.size());
+      if (w > 0) { x->unsent.erase(0, size_t(w)); continue; }
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0 && errno == EAGAIN) { wait_events(0.01, nullptr, false); continue; }
+      x->unsent.clear();
+      error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+    }
+  };
   DEFUN("process-send-string", (Value p, Str s) -> Value {
     ProcObj* x = get_process(p);
     if (x->kind == ProcObj::Kind::Network) {
@@ -1312,13 +1344,8 @@ EL_INIT_PRIO(init_process, 150) {
       }
       return Qnil;
     }
-    while (off < data.size()) {
-      ssize_t w = ::write(x->in_fd, data.data() + off, data.size() - off);
-      if (w < 0 && errno == EINTR) continue;
-      if (w < 0 && errno == EAGAIN) { wait_events(0.01, nullptr, false); continue; }
-      if (w <= 0) error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
-      off += size_t(w);
-    }
+    x->unsent += data;
+    flush_unsent(x);
     return Qnil;
   });
   DEFUN("process-send-region", (Value p, Value a, Value b) -> Value {
@@ -1326,6 +1353,7 @@ EL_INIT_PRIO(init_process, 150) {
   });
   DEFUN("process-send-eof", (Opt<Value> p) -> Value {
     ProcObj* x = get_process(p.value_or(Qnil));
+    if (x->in_fd >= 0) flush_unsent(x);
     // process.c: a pty gets the VEOF char (canonical mode turns it into EOF);
     // pipes and sockets are closed for writing.
     if (!x->tty_in.empty()) {

@@ -57,13 +57,19 @@ static std::u32string to_u32(Value s) {
 // minutes). Reused for the same string object while nothing could have
 // changed it: no collection since (its address may be reused), no in-place
 // write (aset, clear-string: string_mutations), same data and size.
+// A long string and a short one are kept apart: a parser that goes through a
+// page matches names and numbers in between, and the page stays decoded.
 static std::shared_ptr<const std::u32string> subject_of(Value s) {
-  static Value obj = Qnil;
-  static const uint8_t* data = nullptr;
-  static int64_t size = -1, size_byte = -2;
-  static uint64_t gcs = ~0ULL, muts = ~0ULL;
-  static std::shared_ptr<const std::u32string> text;
+  struct Kept {
+    Value obj = Qnil;
+    const uint8_t* data = nullptr;
+    int64_t size = -1, size_byte = -2;
+    uint64_t gcs = ~0ULL, muts = ~0ULL;
+    std::shared_ptr<const std::u32string> text;
+  };
+  static Kept kept[2];
   const String* st = xstring(s);
+  auto& [obj, data, size, size_byte, gcs, muts, text] = kept[st->size > 2000];
   const bool same = text && s == obj && st->data == data && st->size == size && st->size_byte == size_byte &&
                     gc_count == gcs && string_mutations == muts;
   if (!same) {

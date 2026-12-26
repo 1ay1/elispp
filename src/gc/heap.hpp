@@ -57,6 +57,10 @@ struct GcRoot {
 
 void gc_set_stack_bottom(void* p);
 void garbage_collect();
+// What each kind of object takes after a collection (alloc.c's total_...),
+// and in *REST the bytes that are none of these's own size.
+struct GcPoolUse { const char* name; int64_t size, used, free; };
+std::vector<GcPoolUse> gc_pool_use(int64_t* rest);
 extern uint64_t gc_threshold;
 extern uint64_t gc_bytes_since;
 extern uint64_t gc_count;

@@ -386,14 +386,23 @@ Value read_char(bool commandflag, double timeout) {
     std::optional<Value> ev;
     // keyboard.c: idle timers start counting when input is awaited with no
     // time limit (also mid key sequence: which-key's popup after C-x)
+    extern double current_idle_seconds();
+    // (a wait with a time limit inside an idle timer, sit-for, leaves the
+    // idleness it runs in alone: stopping it there kept every other idle
+    // timer from running until the next key)
+    const bool keep_idle = timeout >= 0 && current_idle_seconds() >= 0;
     if (timeout < 0 && !host().input_pending()) timer_start_idle();
-    struct StopIdle { ~StopIdle() { timer_stop_idle(); } } stop_idle;
+    struct StopIdle { bool keep; ~StopIdle() { if (!keep) timer_stop_idle(); } } stop_idle{keep_idle};
     // While waiting, timers and process filters run (and may push
     // unread-command-events); special events go through special-event-map.
     while (special_events_possible() || timers_pending() || any_process_io() || elispp::host_input_eof()) {
       handle_special_events();
       if (consp(find_symbol_value(Q<"unread-command-events">))) return read_char(commandflag, timeout);
       if ((ev = host().read_event(0))) break;
+      // What was pending as the wait began was no input after all (a host's
+      // own work, queued beside the keys): idle from now. Without this the
+      // idle timers of a session stayed off until its first key.
+      if (timeout < 0 && !host().input_pending()) timer_start_idle();
       if (timeout < 0 && elispp::host_input_eof() && !special_events_possible() && !finite_timers_pending() &&
           !any_process_io())
         xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));

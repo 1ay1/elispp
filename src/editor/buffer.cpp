@@ -120,8 +120,10 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   ins.reserve(cs.size());
   for (int64_t c : cs) ins.push_back(char32_t(c));
   TsEdit tse = treesit_pre_change(b, at, at);
+  // room to type after a file's text: growing 46 MB of it is a dropped frame or two
+  if (b->text.size() + ins.size() > b->text.capacity()) b->text.reserve(b->text.size() + ins.size() + ins.size() / 16 + 256);
   b->text.insert(size_t(at - 1), ins);
-  treesit_text_changed(b);
+  treesit_text_changed(b, at);
   for (MarkerObj* m : b->markers)
     if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
   b->props.insert_gap(at - 1, n, inherit);
@@ -176,7 +178,7 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   record_delete(b, from, text);
   TsEdit tse = treesit_pre_change(b, from, to);
   b->text.erase(size_t(from - 1), size_t(to - from));
-  treesit_text_changed(b);
+  treesit_text_changed(b, from);
   int64_t n = to - from;
   for (MarkerObj* m : b->markers) {
     if (m->pos >= to) m->pos -= n;
@@ -208,7 +210,7 @@ void buffer_set_char(BufferObj* b, int64_t pos, int64_t c, bool record_undo) {
   }
   TsEdit tse = treesit_pre_change(b, pos, pos + 1);
   b->text[size_t(pos - 1)] = char32_t(c);
-  treesit_text_changed(b);
+  treesit_text_changed(b, pos);
   treesit_post_change(b, tse, pos + 1);
   notify_change(b, pos, pos + 1, pos + 1);
 }
@@ -243,10 +245,10 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
   TsEdit tse = treesit_pre_change(b, from, to);
   if (oldlen == newlen) {
     b->text.replace(size_t(from - 1), size_t(oldlen), ins);
-    treesit_text_changed(b);
+    treesit_text_changed(b, from);
   } else {
     b->text.replace(size_t(from - 1), size_t(oldlen), ins);
-    treesit_text_changed(b);
+    treesit_text_changed(b, from);
     int64_t d = newlen - oldlen;
     auto map = [&](int64_t p) { return p >= to ? p + d : p > from + newlen ? from + newlen : p; };
     for (MarkerObj* m : b->markers) m->pos = map(m->pos);
@@ -293,7 +295,7 @@ void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, b
   for (int64_t c : cs) ins.push_back(char32_t(c));
   TsEdit tse = treesit_pre_change(b, from, to);
   b->text.replace(size_t(from - 1), size_t(oldlen), ins);
-  treesit_text_changed(b);
+  treesit_text_changed(b, from);
   // insdel.c: record the insertion first (after the deletion), so undo
   // deletes the new text before restoring the old.
   if (!nilp(deletion)) {
@@ -1309,16 +1311,19 @@ EL_INIT_PRIO(init_buffers, 30) {
     if (count <= 0) {
       int64_t need = 1 - count;
       while (need > 0 && p > b->begv) {
-        if (b->text[size_t(p - 2)] == U'\n' && --need == 0) break;
-        --p;
+        const int64_t nl = prev_newline(b, p, b->begv);
+        if (nl < b->begv) break;
+        p = nl + 1;
+        if (--need == 0) break;
+        p = nl;
       }
       if (need > 0) p = b->begv;
       shortage = need;
     } else {
       int64_t need = count;
       while (need > 0 && p < b->zv) {
-        if (b->text[size_t(p - 1)] == U'\n') --need;
-        ++p;
+        p = next_newline(b, p, b->zv);
+        if (p < b->zv) --need, ++p;
       }
       shortage = need;
     }

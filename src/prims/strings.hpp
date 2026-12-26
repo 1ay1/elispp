@@ -15,6 +15,8 @@ void string_set_char(Value s, int64_t idx, int64_t c);
 // fillarray...): caches of a string's decoded text compare it.
 extern uint64_t string_mutations;
 int64_t string_char_to_byte(Value s, int64_t idx);
+// Remember that character CI of S is at byte BI.
+void note_string_position(Value s, int64_t ci, int64_t bi);
 // Append a Lisp string's characters to `out` in internal multibyte form.
 void append_as_multibyte(std::string& out, Value s);
 // Build a string from internal bytes; `multibyte` forced if any input was multibyte.

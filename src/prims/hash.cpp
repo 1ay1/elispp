@@ -140,7 +140,20 @@ struct HashTable final : NativeObj, WeakHolder {
       if (i >= 0 && hashes[size_t(i)] == h && same(keys[size_t(i)], k)) return i;
     }
   }
-  int32_t lookup(Value k) const { return count ? find(k, hash(k)) : -1; }
+  int32_t lookup(Value k) const {
+    if (!count) return -1;
+    // An `eq' table (the usual): no test to choose, a key is itself.
+    if (test.kind == 0 && !symbols_with_pos_enabled_flag) [[likely]] {
+      const uint64_t h = sxhash_eq(k);
+      const size_t mask = buckets.size() - 1;
+      for (size_t b = h & mask;; b = (b + 1) & mask) {
+        const int32_t i = buckets[b];
+        if (i == -1) return -1;
+        if (i >= 0 && keys[size_t(i)] == k) return i;
+      }
+    }
+    return find(k, hash(k));
+  }
 
   void put(Value k, Value v) {
     check_mutable();
@@ -297,10 +310,10 @@ Value hash_table_get(Value h, Value k, Value dflt) {
   return i < 0 ? dflt : t->vals[size_t(i)];
 }
 void hash_table_remove(Value h, Value k) { native_of<HashTable>(h)->remove(k); }
+void hash_table_put(Value h, Value k, Value v) { native_of<HashTable>(h)->put(k, v); }
 Value hash_table_test_name(Value h) { return native_of<HashTable>(h)->test.name; }
 Value hash_table_weakness_of(Value h) { return native_of<HashTable>(h)->weakness; }
 int64_t hash_table_count_of(Value h) { return native_of<HashTable>(h)->count; }
-void hash_table_put(Value h, Value k, Value v) { native_of<HashTable>(h)->put(k, v); }
 void hash_table_each(Value hv, void (*fn)(void*, Value, Value), void* ctx) {
   HashTable* h = native_of<HashTable>(hv);
   for (size_t i = 0; i < h->keys.size(); ++i)

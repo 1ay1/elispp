@@ -2,7 +2,12 @@
 // compilation, query-capture with #eq?/#match?/#pred? predicates, thing
 // predicates (treesit-thing-settings), tree search and navigation
 // (search-subtree/-forward, induce-sparse-tree, node-match-p, subtree-stat).
+#include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
 #include "libs/treesit.hpp"
 #include "prims/defun.hpp"
 
@@ -601,6 +606,48 @@ EL_INIT_PRIO(init_treesit_query, 173) {
     GcRoot k(lq);
     if (!nilp(eager.value_or(Qnil))) ensure_query_compiled_signal(lq);
     return lq;
+  });
+  // Not in GNU Emacs: compile QUERIES (strings or sexps) for LANGUAGE at once,
+  // each on a core of its own. A mode's font-lock rules are a couple of dozen
+  // queries of 5 ms each: one after another that is the pause before a
+  // language's first file shows. Returns the compiled queries in order; one
+  // that is invalid comes back uncompiled, and signals when it is used.
+  DEFUN("treesit-query-compile-many", (Value language, Value queries) -> Value {
+    if (!symbolp(language)) wrong_type(Qsymbolp, language);
+    Value sig = Qnil, data = Qnil, out = Qnil;
+    GcRoot k1(sig), k2(data), k3(out);
+    Value remapped = resolve_language_symbol(language);
+    const TSLanguage* lang = symbolp(remapped) ? treesit_load_language(remapped, &sig, &data) : nullptr;
+    if (!lang) xsignal(Q<"treesit-query-error">, list2(str("Language unavailable"), language));
+    std::vector<TsQueryObj*> objs;
+    std::vector<std::string> sources;
+    for (Value l = queries; consp(l); l = XCDR(l)) {
+      Value q = XCAR(l);
+      if (!(consp(q) || stringp(q))) wrong_type(Q<"treesit-query-p">, q);
+      Value src = consp(q) ? query_expand(q) : q;
+      GcRoot ks(src);
+      auto* o = new TsQueryObj;
+      o->language = language;
+      o->source = q;
+      out = cons(make_lib(o), out);
+      objs.push_back(o);
+      sources.emplace_back(xstring(src)->sv());
+    }
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+      for (size_t i; (i = next.fetch_add(1)) < objs.size();) {
+        uint32_t off;
+        TSQueryError et;
+        objs[i]->query = ts_query_new(lang, sources[i].data(), uint32_t(sources[i].size()), &off, &et);
+      }
+    };
+    {
+      std::vector<std::jthread> pool;
+      const size_t threads = std::min<size_t>({objs.size(), std::max(1u, std::thread::hardware_concurrency()), 8});
+      for (size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+      work();
+    }
+    return funcall_lisp(Q<"nreverse">, {out});
   });
   DEFUN("treesit-query-eagerly-compiled-p", (Value query) -> bool {
     TsQueryObj* q = xts_query(query);

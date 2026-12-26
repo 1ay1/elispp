@@ -48,18 +48,57 @@ Value char_to_string(int64_t c) {
   return make_string(s, true);
 }
 
-// Byte offset of char index, with a one-entry cache for sequential access.
-static struct { String* s = nullptr; int64_t ci = 0, bi = 0; } pos_cache;
+uint64_t string_mutations = 0;
+
+// Byte offset of char index. The last places asked for are remembered, a few
+// strings' worth: going through a text (or two at once) starts from the
+// nearest one, whichever way it goes. A place is good until a collection (the
+// string's memory may be another's by then) or a write into a string.
+namespace {
+struct StringPlace { const String* s = nullptr; int64_t ci = 0, bi = 0; uint64_t stamp = 0; };
+StringPlace string_places[8];
+unsigned next_place = 0;
+uint64_t places_stamp() { return string_mutations + (gc_count << 40); }
+}  // namespace
+
+void note_string_position(Value v, int64_t ci, int64_t bi) {
+  const String* s = xstring(v);
+  const uint64_t now = places_stamp();
+  for (StringPlace& p : string_places)
+    if (p.s == s) { p = {s, ci, bi, now}; return; }
+  string_places[next_place++ % 8] = {s, ci, bi, now};
+}
 
 int64_t string_char_to_byte(Value v, int64_t idx) {
   String* s = xstring(v);
   if (!s->multibyte() || s->size == s->size_byte) return idx;
-  int64_t ci = 0, bi = 0;
-  if (pos_cache.s == s && pos_cache.ci <= idx) { ci = pos_cache.ci; bi = pos_cache.bi; }
+  int64_t ci = 0, bi = 0, away = idx;
+  if (s->size - idx < away) { ci = s->size; bi = s->size_byte; away = s->size - idx; }
+  const uint64_t now = places_stamp();
+  for (const StringPlace& p : string_places)
+    if (p.s == s && p.stamp == now && std::abs(p.ci - idx) < away) { ci = p.ci; bi = p.bi; away = std::abs(p.ci - idx); }
   while (ci < idx) { bi += head_len(s->data[bi]); ++ci; }
-  pos_cache = {s, ci, bi};
+  while (ci > idx) { do --bi; while ((s->data[bi] & 0xC0) == 0x80); --ci; }
+  if (s->size > 64) note_string_position(v, ci, bi);
   return bi;
 }
+
+namespace {
+/// A string's characters one after another from IDX on (nothing may run or
+/// be allocated between two of them).
+struct CharCursor {
+  const String* s;
+  int64_t at;   // a byte offset when multibyte, else an index
+  CharCursor(Value v, int64_t idx) : s(xstring(v)), at(string_char_to_byte(v, idx)) {}
+  int64_t next() {
+    if (!s->multibyte()) return s->data[at++];
+    int len;
+    const int64_t c = string_char(s->data + at, &len);
+    at += len;
+    return c;
+  }
+};
+}  // namespace
 
 int64_t string_char_at(Value v, int64_t idx) {
   String* s = xstring(v);
@@ -69,11 +108,8 @@ int64_t string_char_at(Value v, int64_t idx) {
   return string_char(s->data + b, &len);
 }
 
-uint64_t string_mutations = 0;
-
 void string_set_char(Value v, int64_t idx, int64_t c) {
   String* s = xstring(v);
-  pos_cache.s = nullptr;
   ++string_mutations;
   if (!s->multibyte()) {
     if (c < 0x100 && (c < 0x80 || true) && c < 256) { s->data[idx] = uint8_t(c); return; }
@@ -560,23 +596,20 @@ EL_INIT(init_strings) {
     return x.size() - i < y.size() - j;
   });
   DEFUN("string-prefix-p", (Str p, Str s, Opt<Value> ic) -> bool {
-    std::vector<int64_t> a = string_to_chars(p.value()), b = string_to_chars(s.value());
-    if (a.size() > b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-      int64_t x = a[i], y = b[i];
+    if (p->size > s->size) return false;
+    CharCursor a(p.value(), 0), b(s.value(), 0);
+    for (int64_t i = 0; i < p->size; ++i) {
+      int64_t x = a.next(), y = b.next();
       if (ic) { x = downcase_char(x); y = downcase_char(y); }
       if (x != y) return false;
     }
     return true;
   });
   DEFUN("compare-strings", (Str a, Value s1, Value e1, Str b, Value s2, Value e2, Opt<Value> ic) -> Value {
-    std::vector<int64_t> x = string_to_chars(a.value()), y = string_to_chars(b.value());
-    // As multibyte: a unibyte string's bytes >= 0x80 are raw bytes.
-    if (!a->multibyte()) for (int64_t& c : x) if (c >= 0x80) c += 0x3FFF00;
-    if (!b->multibyte()) for (int64_t& c : y) if (c >= 0x80) c += 0x3FFF00;
+    const int64_t xn = a->size, yn = b->size;
     // fns.c: too-large positive ends are clamped, then validate_subarray.
-    if (fixnump(e1) && int64_t(x.size()) < xfixnum(e1)) e1 = make_fixnum(int64_t(x.size()));
-    if (fixnump(e2) && int64_t(y.size()) < xfixnum(e2)) e2 = make_fixnum(int64_t(y.size()));
+    if (fixnump(e1) && xn < xfixnum(e1)) e1 = make_fixnum(xn);
+    if (fixnump(e2) && yn < xfixnum(e2)) e2 = make_fixnum(yn);
     auto validate = [](Value arr, Value from, Value to, int64_t size, int64_t* f, int64_t* t) {
       if (fixnump(from)) { *f = xfixnum(from); if (*f < 0) *f += size; }
       else if (nilp(from)) *f = 0;
@@ -587,12 +620,16 @@ EL_INIT(init_strings) {
       if (!(0 <= *f && *f <= *t && *t <= size)) xsignal3(Qargs_out_of_range, arr, from, to);
     };
     int64_t a0, a1, b0, b1;
-    validate(a.value(), s1, e1, int64_t(x.size()), &a0, &a1);
-    validate(b.value(), s2, e2, int64_t(y.size()), &b0, &b1);
+    validate(a.value(), s1, e1, xn, &a0, &a1);
+    validate(b.value(), s2, e2, yn, &b0, &b1);
     bool fold = ic && !nilp(*ic);
     int64_t i = a0, j = b0;
+    // As multibyte: a unibyte string's bytes >= 0x80 are raw bytes. Only what is
+    // compared is decoded, so a look at a long text's beginning stays cheap.
+    CharCursor x(a.value(), a0), y(b.value(), b0);
+    const auto raw = [](const String* s, int64_t c) { return !s->multibyte() && c >= 0x80 ? c + 0x3FFF00 : c; };
     while (i < a1 && j < b1) {
-      int64_t p = x[size_t(i)], q = y[size_t(j)];
+      int64_t p = raw(a.operator->(), x.next()), q = raw(b.operator->(), y.next());
       ++i; ++j;
       if (p == q) continue;
       if (fold) { p = upcase_char(p); q = upcase_char(q); }
@@ -719,6 +756,22 @@ EL_INIT(init_strings) {
   DEFUN("string-search", (Str needle, Str hay, Opt<Value> start) -> Value {
     int64_t st = start ? as<Fixnum>(*start).get() : 0;
     if (st < 0 || st > hay->size) args_out_of_range(hay, *start);
+    // The same kind of text on both sides (or plain ASCII, which is the same in
+    // either): the bytes are searched, from where START is. Decoding the whole
+    // of HAY for each call made a scan of a long text quadratic.
+    const auto ascii = [](String* s) { return s->multibyte() && s->size == s->size_byte; };
+    if (needle->multibyte() == hay->multibyte() || ascii(xstring(needle.value())) ||
+        (!needle->multibyte() && std::none_of(needle->sv().begin(), needle->sv().end(), [](char c) { return uint8_t(c) >= 0x80; }))) {
+      const int64_t from = string_char_to_byte(hay.value(), st);
+      const std::string_view text = hay->sv(), what = needle->sv();
+      const size_t at = text.find(what, size_t(from));
+      if (at == std::string_view::npos) return Qnil;
+      if (!hay->multibyte() || hay->size == hay->size_byte) return make_fixnum(int64_t(at));
+      int64_t ci = st;
+      for (size_t i = size_t(from); i < at; ++i) ci += (uint8_t(text[i]) & 0xC0) != 0x80;
+      note_string_position(hay.value(), ci, int64_t(at));
+      return make_fixnum(ci);
+    }
     std::vector<int64_t> n = string_to_chars(needle), h = string_to_chars(hay);
     // fns.c: a unibyte string's bytes >= 0x80 are raw bytes ("\377" does not
     // match "ÿ" in a multibyte string).

@@ -582,6 +582,7 @@ EL_INIT_PRIO(init_charsets, 38) {
       int64_t b = fixnump(bytes[d]) ? xfixnum(bytes[d]) : s.code_space[2 * (s.dimension - 1 - d)];
       code = (code << 8) | b;
     }
+    if (s.iso_final >= 0) code &= 0x7F7F7F7F;   // charset.c Fmake_char: an ISO charset's codes may come with the 8th bit set
     Value r = decode_char(s, code);
     if (nilp(r)) args_out_of_range(cs, make_fixnum(code));
     return r;

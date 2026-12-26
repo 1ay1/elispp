@@ -27,6 +27,12 @@ struct LispThrow {
 };
 
 [[noreturn]] void xsignal(Value sym, Value data);
+/// keyboard.c's QUIT: `quit-flag' set by Lisp ((setq quit-flag t), map-y-or-n-p's
+/// C-g) or `quit_pending' by a host (C-g pressed while Lisp is busy, from any
+/// thread) signals `quit' here, unless `inhibit-quit'. Called where Lisp waits
+/// for input and at a loop's backward jump.
+extern std::atomic<bool> quit_pending;
+void maybe_quit();
 [[noreturn]] void xsignal0(Value sym);
 [[noreturn]] void xsignal1(Value sym, Value a);
 [[noreturn]] void xsignal2(Value sym, Value a, Value b);

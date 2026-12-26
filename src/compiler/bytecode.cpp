@@ -14,6 +14,7 @@
 // unwinds back into this frame.
 #include <memory>
 #include "compiler/nodes.hpp"
+#include "compiler/vm_host.hpp"
 #include "editor/buffer.hpp"
 #include "prims/arith.hpp"
 #include "prims/defun.hpp"
@@ -43,8 +44,15 @@ enum : uint8_t {
   Bnumberp, Bintegerp,
   BlistN = 175, BconcatN, BinsertN, Bstack_set, Bstack_set2, BdiscardN = 182, Bswitch, Bconstant = 192,
   // Synthetic op for primitives called through the table below.
-  Bprim = 128
+  Bprim = 128,
+  // The host's (compiler/vm_host.hpp). Decoded, an operation of 187-189 is
+  // an op of its own: Jop2 + N, Jop1 + N, Jop3 + N.
+  Bhost_true = 184, Bhost_get, Bhost_put, Bhost_op2, Bhost_op1, Bhost_op3
 };
+constexpr int Jop2 = 193, Jop1 = Jop2 + VmHost::NOp2, Jop3 = Jop1 + VmHost::NOp1;
+static_assert(Jop3 + VmHost::NOp3 <= 256);
+
+VmHost vm_host;
 
 struct Insn {
   void* label;     // direct threading: handler address (linked on first run)
@@ -100,8 +108,17 @@ static Subr* subr_insert = nullptr;
   // bytecode.c calls the C primitive (Faset, Fcar ...) directly, whatever
   // the symbol's current definition is: advice or redefinition must not be
   // dereferenced as a subr.
+  // (a handful of symbols ask, again and again: the last ones are remembered)
+  struct Known { uint64_t sym; Subr* subr; };
+  static Known known[8];
+  Known& k = known[(sym.bits >> 4) & 7];
+  if (k.sym == sym.bits && k.subr) {
+    SubrFrame bt(sym, args, n);
+    return k.subr->fn(args, n);
+  }
   static std::unordered_map<uint64_t, Subr*> prims;
   Subr*& s = prims[sym.bits];
+  if (s) k = {sym.bits, s};
   if (!s) {
     extern Value primitive_function(std::string_view name);
     Value o = primitive_function(symbol_name(sym));
@@ -171,6 +188,11 @@ static std::shared_ptr<BcProgram> decode(Value code_string) {
           break;
         case BlistN: case BconcatN: case BinsertN: case Bstack_set: case BdiscardN: in.arg = fetch(); break;
         case Bstack_set2: in.op = Bstack_set; in.arg = fetch2(); break;
+        case Bhost_true: if (!vm_host.truth) bad_bytecode("no host"); break;
+        case Bhost_get: case Bhost_put: if (!vm_host.get || !vm_host.put) bad_bytecode("no host"); in.arg = fetch2(); break;
+        case Bhost_op2: in.arg = fetch(); if (in.arg >= uint32_t(VmHost::NOp2) || !vm_host.op2[in.arg]) bad_bytecode("no host"); in.op = uint8_t(Jop2 + in.arg); break;
+        case Bhost_op1: in.arg = fetch(); if (in.arg >= uint32_t(VmHost::NOp1) || !vm_host.op1[in.arg]) bad_bytecode("no host"); in.op = uint8_t(Jop1 + in.arg); break;
+        case Bhost_op3: in.arg = fetch(); if (in.arg >= uint32_t(VmHost::NOp3) || !vm_host.op3[in.arg]) bad_bytecode("no host"); in.op = uint8_t(Jop3 + in.arg); break;
         default:
           if (prim_index_of_op[op] >= 0) {
             in.prim = uint16_t(prim_index_of_op[op]);
@@ -366,6 +388,27 @@ static Value exec(VmState& st) {
     dispatch[Bstack_set] = &&op_stack_set;
     dispatch[BdiscardN] = &&op_discardN;
     dispatch[Bswitch] = &&op_switch;
+    dispatch[Bhost_true] = &&op_host_true;
+    dispatch[Bhost_get] = &&op_host_get;
+    dispatch[Bhost_put] = &&op_host_put;
+    for (int i = 0; i < VmHost::NOp2; ++i) dispatch[Jop2 + i] = &&op_host_op2;
+    for (int i = 0; i < VmHost::NOp1; ++i) dispatch[Jop1 + i] = &&op_host_op1;
+    for (int i = 0; i < VmHost::NOp3; ++i) dispatch[Jop3 + i] = &&op_host_op3;
+    dispatch[Jop2 + VmHost::Add] = &&op_host_add;
+    dispatch[Jop2 + VmHost::Sub] = &&op_host_sub;
+    dispatch[Jop2 + VmHost::Mul] = &&op_host_mul;
+    dispatch[Jop2 + VmHost::Lt] = &&op_host_lt;
+    dispatch[Jop2 + VmHost::Gt] = &&op_host_gt;
+    dispatch[Jop2 + VmHost::Le] = &&op_host_le;
+    dispatch[Jop2 + VmHost::Ge] = &&op_host_ge;
+    dispatch[Jop2 + VmHost::Same] = &&op_host_same;
+    dispatch[Jop2 + VmHost::Equal] = &&op_host_equal;
+    dispatch[Jop2 + VmHost::And] = &&op_host_and;
+    dispatch[Jop2 + VmHost::Or] = &&op_host_or;
+    dispatch[Jop2 + VmHost::Xor] = &&op_host_xor;
+    dispatch[Jop2 + VmHost::GetEl] = &&op_host_get_el;
+    dispatch[Jop1 + VmHost::Inc] = &&op_host_inc;
+    dispatch[Jop1 + VmHost::Dec] = &&op_host_dec;
     init = true;
   }
   load_code(code);
@@ -391,6 +434,7 @@ op_varset: {
 }
 op_varbind: { specbind(K[ip->arg], POP); NEXT; }
 op_call: {
+  if (quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();   // eval.c's QUIT at a call
   int64_t n = ip->arg;
   Value* fnp = sp - n;
   Value fn = *fnp;
@@ -516,13 +560,17 @@ op_aref: {
   Value i = POP;
   if (vectorp(TOP) && fixnump(i) && xfixnum(i) >= 0 && uint64_t(xfixnum(i)) < xvector(TOP)->size) [[likely]]
     TOP = xvector(TOP)->items()[xfixnum(i)];
+  else if (recordp(TOP) && fixnump(i) && xfixnum(i) >= 0 && uint64_t(xfixnum(i)) < xvector(TOP)->size)
+    TOP = xvector(TOP)->items()[xfixnum(i)];
+  else if (stringp(TOP) && fixnump(i) && xfixnum(i) >= 0 && xfixnum(i) < xstring(TOP)->size && !xstring(TOP)->multibyte())
+    TOP = make_fixnum(xstring(TOP)->data[xfixnum(i)]);
   else
     TOP = op_slow(Q<"aref">, sp, 2);
   NEXT;
 }
 op_aset: {
   sp -= 2;
-  if (vectorp(sp[0]) && fixnump(sp[1]) && xfixnum(sp[1]) >= 0 && uint64_t(xfixnum(sp[1])) < xvector(sp[0])->size)
+  if ((vectorp(sp[0]) || recordp(sp[0])) && fixnump(sp[1]) && xfixnum(sp[1]) >= 0 && uint64_t(xfixnum(sp[1])) < xvector(sp[0])->size)
       [[likely]]
     TOP = xvector(sp[0])->items()[xfixnum(sp[1])] = sp[2];
   else
@@ -600,22 +648,43 @@ op_condition_case_obsolete: {
   NEXT;
 }
 op_constant: { PUSH(K[ip->arg]); NEXT; }
-op_goto: { ip = insns + ip->arg; DISPATCH; }
+op_goto: {
+  // (a loop comes back this way: where a C-g pressed while Lisp runs stops it)
+  if (insns + ip->arg <= ip && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();
+  ip = insns + ip->arg;
+  DISPATCH;
+}
 op_gotoifnil: {
-  if (nilp(POP)) { ip = insns + ip->arg; DISPATCH; }
+  if (nilp(POP)) {
+    if (insns + ip->arg <= ip && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();
+    ip = insns + ip->arg;
+    DISPATCH;
+  }
   NEXT;
 }
 op_gotoifnonnil: {
-  if (!nilp(POP)) { ip = insns + ip->arg; DISPATCH; }
+  if (!nilp(POP)) {
+    if (insns + ip->arg <= ip && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();
+    ip = insns + ip->arg;
+    DISPATCH;
+  }
   NEXT;
 }
 op_gotoifnilelsepop: {
-  if (nilp(TOP)) { ip = insns + ip->arg; DISPATCH; }
+  if (nilp(TOP)) {
+    if (insns + ip->arg <= ip && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();
+    ip = insns + ip->arg;
+    DISPATCH;
+  }
   --sp;
   NEXT;
 }
 op_gotoifnonnilelsepop: {
-  if (!nilp(TOP)) { ip = insns + ip->arg; DISPATCH; }
+  if (!nilp(TOP)) {
+    if (insns + ip->arg <= ip && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();
+    ip = insns + ip->arg;
+    DISPATCH;
+  }
   --sp;
   NEXT;
 }
@@ -698,6 +767,101 @@ op_switch: {
   }
   NEXT;
 }
+// The host's operations (compiler/vm_host.hpp): the plain cases here, its
+// own function for the others. A host's function may run anything, and
+// signal: like a primitive's, its frame is this one's.
+#define HOST_SMALL(v) (fixnump(v) && uint64_t(xfixnum(v) + vm_host.whole) <= uint64_t(2 * vm_host.whole))
+#define HOST_INT32(v) int64_t(int32_t(uint32_t(uint64_t(xfixnum(v)))))
+op_host_true: {
+  Value v = TOP;
+  if (fixnump(v)) TOP = boolv(v.bits != 0);
+  else if (symbolp(v)) TOP = boolv(!(nilp(v) || v == vm_host.no || v == vm_host.null));
+  else if (veclikep(v)) TOP = Qt;
+  else TOP = boolv(vm_host.truth(v));
+  NEXT;
+}
+op_host_get: { TOP = vm_host.get(TOP, K[ip->arg]); NEXT; }
+op_host_put: { Value v = POP; TOP = vm_host.put(TOP, K[ip->arg], v); NEXT; }
+op_host_op2: { Value b = POP; TOP = vm_host.op2[ip->arg](TOP, b); NEXT; }
+op_host_op1: { TOP = vm_host.op1[ip->arg](TOP); NEXT; }
+op_host_op3: { sp -= 2; TOP = vm_host.op3[ip->arg](sp[0], sp[1], sp[2]); NEXT; }
+op_host_get_el: { Value b = POP; TOP = vm_host.op2[VmHost::GetEl](TOP, b); NEXT; }
+op_host_add: {
+  Value b = POP, a = TOP;
+  if (HOST_SMALL(a) && HOST_SMALL(b)) [[likely]] {
+    int64_t r = xfixnum(a) + xfixnum(b);
+    if (uint64_t(r + vm_host.whole) <= uint64_t(2 * vm_host.whole)) [[likely]] { TOP = make_fixnum(r); NEXT; }
+  }
+  TOP = vm_host.op2[VmHost::Add](a, b);
+  NEXT;
+}
+op_host_sub: {
+  Value b = POP, a = TOP;
+  if (HOST_SMALL(a) && HOST_SMALL(b)) [[likely]] {
+    int64_t r = xfixnum(a) - xfixnum(b);
+    if (uint64_t(r + vm_host.whole) <= uint64_t(2 * vm_host.whole)) [[likely]] { TOP = make_fixnum(r); NEXT; }
+  }
+  TOP = vm_host.op2[VmHost::Sub](a, b);
+  NEXT;
+}
+op_host_mul: {
+  Value b = POP, a = TOP;
+  int64_t r;
+  // (nothing times less than nothing is the host's: its zero has a sign)
+  if (HOST_SMALL(a) && HOST_SMALL(b) && !((xfixnum(a) == 0 && xfixnum(b) < 0) || (xfixnum(b) == 0 && xfixnum(a) < 0)) &&
+      !__builtin_mul_overflow(xfixnum(a), xfixnum(b), &r) && uint64_t(r + vm_host.whole) <= uint64_t(2 * vm_host.whole)) [[likely]]
+    TOP = make_fixnum(r);
+  else TOP = vm_host.op2[VmHost::Mul](a, b);
+  NEXT;
+}
+#define HOST_COMPARE(NAME, OP, WHICH)                                                   \
+  NAME: {                                                                               \
+    Value b = POP, a = TOP;                                                             \
+    TOP = fixnump(a) && fixnump(b) ? boolv(xfixnum(a) OP xfixnum(b)) : vm_host.op2[WHICH](a, b); \
+    NEXT;                                                                               \
+  }
+HOST_COMPARE(op_host_lt, <, VmHost::Lt)
+HOST_COMPARE(op_host_gt, >, VmHost::Gt)
+HOST_COMPARE(op_host_le, <=, VmHost::Le)
+HOST_COMPARE(op_host_ge, >=, VmHost::Ge)
+#undef HOST_COMPARE
+#define HOST_BITS(NAME, OP, WHICH)                                                      \
+  NAME: {                                                                               \
+    Value b = POP, a = TOP;                                                             \
+    TOP = fixnump(a) && fixnump(b) ? make_fixnum(HOST_INT32(a) OP HOST_INT32(b)) : vm_host.op2[WHICH](a, b); \
+    NEXT;                                                                               \
+  }
+HOST_BITS(op_host_and, &, VmHost::And)
+HOST_BITS(op_host_or, |, VmHost::Or)
+HOST_BITS(op_host_xor, ^, VmHost::Xor)
+#undef HOST_BITS
+// (the same thing is the same, but a number that is none; two small integers or two things that are no text and no number are not)
+op_host_same: {
+  Value b = POP, a = TOP;
+  if (a == b && !floatp(a)) TOP = Qt;
+  else if ((fixnump(a) && fixnump(b)) || symbolp(a) || symbolp(b) || (veclikep(a) && veclikep(b))) TOP = Qnil;
+  else TOP = vm_host.op2[VmHost::Same](a, b);
+  NEXT;
+}
+op_host_equal: {
+  Value b = POP, a = TOP;
+  if (a == b && !floatp(a)) TOP = Qt;
+  else if (fixnump(a) && fixnump(b)) TOP = Qnil;
+  else TOP = vm_host.op2[VmHost::Equal](a, b);
+  NEXT;
+}
+op_host_inc: {
+  Value a = TOP;
+  TOP = HOST_SMALL(a) && xfixnum(a) < vm_host.whole ? make_fixnum(xfixnum(a) + 1) : vm_host.op1[VmHost::Inc](a);
+  NEXT;
+}
+op_host_dec: {
+  Value a = TOP;
+  TOP = HOST_SMALL(a) && xfixnum(a) > -vm_host.whole ? make_fixnum(xfixnum(a) - 1) : vm_host.op1[VmHost::Dec](a);
+  NEXT;
+}
+#undef HOST_SMALL
+#undef HOST_INT32
 op_bad:
   error("Invalid byte opcode: op=%d, ptr=%td", int(ip->op), ip - insns);
 
@@ -857,6 +1021,19 @@ EL_INIT_PRIO(init_bytecode, 950) {
     Code* code = new_bc_code(s[CLOSURE_ARGLIST], pc->bc, nc, xfixnum(s[CLOSURE_STACK_DEPTH]));
     xclosure(c)->code = make_native(PVec::Other, code);
     return c;
+  });
+  // A and B, byte-code functions with as many slots, trade what they are and
+  // stay the objects they were: what a function compiled on its first call
+  // needs. One that is running may be traded; it goes on as it was, as long as
+  // the caller keeps the other alive until it returns.
+  DEFUN("internal-swap-closures", (Value a, Value b) -> Value {
+    for (const Value v : {a, b})
+      if (!closurep(v) || !stringp(xclosure(v)->slots()[CLOSURE_CODE])) wrong_type(Q<"byte-code-function-p">, v);
+    Closure *p = xclosure(a), *q = xclosure(b);
+    if (p->size != q->size || p->ncaps() != 0 || q->ncaps() != 0) error("Closures of different shapes");
+    for (uint64_t i = 0; i < p->size; ++i) std::swap(p->slots()[i], q->slots()[i]);
+    std::swap(p->code, q->code);
+    return Qnil;
   });
   DEFUN("internal-get-closed-var", (Int64 n) -> Value { error("internal-get-closed-var called at runtime"); });
 }

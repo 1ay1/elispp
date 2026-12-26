@@ -1,4 +1,5 @@
 // print.cpp — the Lisp printer.
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -150,7 +151,9 @@ bool noninteractive_need_newline = false;
 void write_output(Value pcf, std::string_view text, bool multibyte) {
   if (nilp(pcf) || pcf == Qunbound) pcf = find_symbol_value(Qstandard_output);
   if (nilp(pcf) || pcf == Qt || pcf == Qunbound) {
-    if (multibyte && elispp::host().print(text)) return;   // an interactive host's echo area
+    // an interactive host's echo area (ASCII is unibyte here and is text all the same;
+    // only raw bytes aren't)
+    if ((multibyte || std::ranges::none_of(text, [](char c) { return uint8_t(c) >= 0x80; })) && elispp::host().print(text)) return;
     if (!text.empty()) noninteractive_need_newline = true;
     // Batch Emacs writes text in its internal encoding: raw-byte chars go
     // out as their two-byte internal form (printchar_to_stream).

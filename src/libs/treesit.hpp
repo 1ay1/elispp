@@ -6,6 +6,14 @@
 #include "editor/buffer.hpp"
 #include "libs/libobj.hpp"
 #if ELISPP_HAVE_TREESIT
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 #include <tree_sitter/api.h>
 #endif
 
@@ -20,18 +28,65 @@ using TsLinecol = BufferObj::TsLinecol;
 struct TsEdit {
   bool active = false;
   int64_t start_byte = 0, old_end_byte = 0;
+  int64_t end_gen = -1;   // the text_gen the buffer's end byte was known at, when it was
   TsLinecol start_lc, old_end_lc;
 };
 TsEdit treesit_pre_change(BufferObj* b, int64_t start, int64_t old_end);
 void treesit_post_change(BufferObj* b, const TsEdit& e, int64_t new_end);
-// Any text modification invalidates the char<->byte cache.
-inline void treesit_text_changed(BufferObj* b) { ++(b->base ? b->base : b)->text_gen; }
+// The text from position FROM on changed: the char<->byte and line anchors
+// before it still hold, one after it starts over.
+inline void treesit_text_changed(BufferObj* buf, int64_t from = 0) {
+  BufferObj* b = buf->base ? buf->base : buf;
+  const bool bytes = b->byte_cache_gen == b->text_gen && b->byte_cache_char <= from;
+  const bool lines = b->line_cache_gen == b->text_gen && b->line_cache_pos <= from;
+  ++b->text_gen;
+  if (bytes) b->byte_cache_gen = b->text_gen;
+  if (lines) b->line_cache_gen = b->text_gen;
+}
+// The line (from 1, of the whole buffer) POS is on: counted from the last
+// place asked about, so asking at every key costs nothing in a big file.
+int64_t buf_line_at(BufferObj* b, int64_t pos);
 
 // Emacs-internal byte positions (1-based) of a buffer.
 int64_t buf_charpos_to_bytepos(BufferObj* b, int64_t charpos);
 int64_t buf_bytepos_to_charpos(BufferObj* b, int64_t bytepos);
 
 #if ELISPP_HAVE_TREESIT
+// A parse on a thread of its own, over a copy of the text: Lisp goes on
+// meanwhile, and what it edits is replayed on the tree when it is taken.
+struct TsBackground {
+  std::string text;
+  TSParser* parser = nullptr;
+  TSTree* base = nullptr;   // the tree so far (a copy): only what changed is parsed
+  TSTree* tree = nullptr;
+  TSRange* changed = nullptr;   // what differs from `base'
+  uint32_t n_changed = 0;
+  int64_t depth = 0, width = 0;   // of a first tree: how deep, and the most children of one node
+  std::vector<TSInputEdit> edits;
+  bool had_base = false;        // it parsed what changed in a tree; else a text from nothing
+  double ms = 0;                // how long the parse took
+  std::atomic<bool> done{false}, cancel{false};
+  std::thread thread;
+  ~TsBackground() {
+    cancel = true;
+    if (thread.joinable()) thread.join();
+    free(changed);
+    if (base) ts_tree_delete(base);
+    if (tree) ts_tree_delete(tree);
+    if (parser) ts_parser_delete(parser);
+  }
+};
+// What changed in a text since a copy of it was made, as one range:
+// [beg, old_end) of the copy is [beg, new_end) now.
+struct TsDirty {
+  int64_t beg = 0, old_end = 0, new_end = 0;
+  void add(int64_t s, int64_t oe, int64_t ne) {
+    if (beg == old_end && beg == new_end) { beg = s; old_end = oe; new_end = ne; return; }
+    if (oe > new_end) { old_end += oe - new_end; new_end = oe; }
+    new_end += ne - oe;
+    beg = std::min(beg, s);
+  }
+};
 struct TsParserObj final : LibObj {
   Value language_symbol = Qnil, after_change_functions = Qnil, tag = Qnil, last_set_ranges = Qnil,
         embed_level = Qnil, buffer = Qnil;
@@ -41,6 +96,12 @@ struct TsParserObj final : LibObj {
   bool need_reparse = true, deleted = false, need_to_gc_buffer = false, within_reparse = false;
   int64_t visible_beg = 1, visible_end = 1, timestamp = 0;
   TsLinecol visi_beg_linecol, visi_end_linecol;
+  std::unique_ptr<TsBackground> background;
+  std::string copy;   // the text the last background parse read, `dirty' since
+  int64_t copy_beg = 0;
+  TsDirty dirty;
+  int64_t depth = 0, width = 0;
+  double last_ms = 0;           // how long its last parse took (a slow one is not waited for: treesit-defer-slow-parses)
   ~TsParserObj() override;
   std::string print_desc() const override;
   Value type_symbol() const override { return intern("treesit-parser"); }

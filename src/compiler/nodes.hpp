@@ -2,6 +2,7 @@
 #pragma once
 #include "prims/arith.hpp"
 #include "compiler/compiler.hpp"
+#include "runtime/runtime.hpp"
 
 namespace el {
 
@@ -190,7 +191,10 @@ struct NWhile : Node {
   Node* c;
   Node* body;
   NODE_EV(NWhile)
-    while (!nilp(EV(n->c, f))) EV(n->body, f);
+    while (!nilp(EV(n->c, f))) {
+      EV(n->body, f);
+      if (quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();   // eval.c Fwhile's maybe_quit
+    }
     return Qnil;
   END_EV
 };

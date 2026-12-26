@@ -8,6 +8,7 @@
 #include <vector>
 #include "editor/buffer.hpp"
 #include "editor/events.hpp"
+#include "elispp/elispp.hpp"
 #include "gc/heap.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
@@ -142,7 +143,9 @@ static int read_key_sequence(Value* keybuf, Value prompt, bool dont_downcase_las
   GcRoot k1(current_binding), k2(original_uppercase);
   KeyRemap indec, fkey, keytran;
   GcRoot k3(indec.parent), k4(indec.map), k5(fkey.parent), k6(fkey.map), k7(keytran.parent), k8(keytran.map);
-  (void)prompt;
+  // keyboard.c echo_prompt: what is being asked is in the echo area while the
+  // keys are read (query-replace's "Query replacing a with b: (? for help)")
+  if (stringp(prompt) && nilp(find_symbol_value(Q<"noninteractive">))) elispp::host().message(xstring(prompt)->sv());
   indec.map = indec.parent = var(Q<"input-decode-map">);
   fkey.map = fkey.parent = var(Q<"local-function-key-map">);
   keytran.map = keytran.parent = var(Q<"key-translation-map">);
@@ -544,27 +547,51 @@ void command_loop_level_run() {
     // outside the command loop (ERT's) must not see errors it handles.
     HandlerState hs;
     handlers.push_back({Handler::CondCase, list2(Qerror, Qquit), Qnil});
+    Value err = Qnil, eof_data = Qnil;
+    bool eof = false;
+    GcRoot ke(err), kd(eof_data);
+    const auto ours = [](LispSignal& e) {
+      Value conds = get(e.sym, Qerror_conditions);
+      return !nilp(memq_value(Qerror, conds)) || !nilp(memq_value(Qquit, conds));
+    };
     try {
       command_loop_1();
       hs.restore();
       // command_loop_1 returns at the end of a keyboard macro or EOF.
       return;
     } catch (LispSignal& e) {
-      Value conds = get(e.sym, Qerror_conditions);
-      if (nilp(memq_value(Qerror, conds)) && nilp(memq_value(Qquit, conds))) {
+      if (!ours(e)) {
         handlers.resize(hs.hand);
         throw;
       }
-      Value err = e.err();
-      GcRoot ke(err);
-      hs.restore();
-      // EOF on batch stdin can never recover: leave the loop.
-      if (e.sym == Q<"end-of-file">) throw;
-      cmd_error(err);
+      err = e.err();
+      eof = e.sym == Q<"end-of-file">;
+      eof_data = e.data;
     } catch (...) {
       handlers.resize(hs.hand);
       throw;
     }
+    // Unwind outside the catch clause (eval.c unwind_to_catch): an unwind form
+    // that signals in its turn (calc-do's, with no Calculator buffer) is an
+    // error of this loop too. Raised inside the clause it left the loop, the
+    // recursive edit and every handler above: the editor was gone.
+    for (;;) {
+      try {
+        hs.restore();
+        break;
+      } catch (LispSignal& e) {
+        if (!ours(e)) {
+          handlers.resize(hs.hand);
+          throw;
+        }
+        err = e.err();
+        eof = e.sym == Q<"end-of-file">;
+        eof_data = e.data;
+      }
+    }
+    // EOF on batch stdin can never recover: leave the loop.
+    if (eof) xsignal(Q<"end-of-file">, eof_data);
+    cmd_error(err);
   }
 }
 

@@ -6,6 +6,7 @@
 // by the conservative stack scan resolve to object starts in O(1).
 #include "gc/heap.hpp"
 #include "runtime/runtime.hpp"
+#include <bit>
 #include <gmp.h>
 #include <algorithm>
 #include <atomic>
@@ -763,6 +764,27 @@ void garbage_collect() {
 
 // Debug: after a GC, count live objects by kind / vector type / native
 // C++ type (typeid name). Used to scope the startup snapshot.
+std::vector<GcPoolUse> gc_pool_use(int64_t* rest) {
+  static const char* names[] = {"conses", "floats", "symbols", "strings", "vectors"};
+  int64_t used[5] = {}, total[5] = {}, size[5] = {}, bytes = 0;
+  for (int p = 0; p < N_POOLS; ++p)
+    for (Block* b : pools[p].blocks) {
+      const int k = b->kind;
+      int64_t n = 0;
+      for (uint64_t w : b->alloc) n += std::popcount(w);
+      used[k] += n;
+      total[k] += b->nobjs;
+      if (k != K_VEC) size[k] = b->objsize, bytes += n * int64_t(b->objsize);
+    }
+  used[K_VEC] += int64_t(large_objects.size());
+  size[K_VEC] = 16;
+  bytes += used[K_VEC] * 16;
+  *rest = std::max<int64_t>(0, int64_t(live_bytes) - bytes);
+  std::vector<GcPoolUse> out;
+  for (int k = 0; k < 5; ++k) out.push_back({names[k], size[k], used[k], std::max<int64_t>(0, total[k] - used[k])});
+  return out;
+}
+
 std::vector<std::pair<std::string, int64_t>> heap_census() {
   garbage_collect();
   std::unordered_map<std::string, int64_t> n;

@@ -7,6 +7,7 @@
 // the parser's visible_beg, as in Emacs; buffers store chars, so
 // buf_charpos_to_bytepos/buf_bytepos_to_charpos convert through a per-buffer
 // anchor cache.
+#include <chrono>
 #include <dlfcn.h>
 #include <algorithm>
 #include <cstring>
@@ -33,7 +34,20 @@ static void ensure_byte_cache(BufferObj* b) {
 }
 int64_t buf_charpos_to_bytepos(BufferObj* buf, int64_t charpos) {
   BufferObj* b = buf->base ? buf->base : buf;
+  // The two ends are asked for at every use of a parser (the region it may
+  // see). Through the one anchor each such pair walked the whole text twice:
+  // 70 us in a 170 KB file, a thousand times over for one syntax-propertize.
+  if (charpos <= 1) return 1;
   ensure_byte_cache(b);
+  if (charpos >= b->z()) {
+    if (b->end_byte_gen != b->text_gen) {
+      int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
+      for (const int64_t z = b->z(); c < z;) by += char_len(b, c++);
+      b->end_byte = by;
+      b->end_byte_gen = b->text_gen;
+    }
+    return b->end_byte;
+  }
   int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
   if (charpos < c / 2) { c = 1; by = 1; }
   while (c < charpos) by += char_len(b, c++);
@@ -55,8 +69,29 @@ int64_t buf_bytepos_to_charpos(BufferObj* buf, int64_t bytepos) {
   return c;
 }
 
+int64_t buf_line_at(BufferObj* buf, int64_t pos) {
+  BufferObj* b = buf->base ? buf->base : buf;
+  if (b->line_cache_gen != b->text_gen) {
+    b->line_cache_pos = b->line_cache_line = 1;
+    b->line_cache_gen = b->text_gen;
+  }
+  int64_t p = b->line_cache_pos, line = b->line_cache_line;
+  if (pos < p / 2) p = line = 1;
+  const char32_t* t = b->text.data();   // t[i]: the character at position i + 1
+  if (pos > p) line += std::count(t + (p - 1), t + (pos - 1), U'\n');
+  else line -= std::count(t + (pos - 1), t + (p - 1), U'\n');
+  b->line_cache_pos = pos;
+  b->line_cache_line = line;
+  return line;
+}
+// An edit begins at START: bring the line anchor back before it, when near.
+static void line_anchor_before(BufferObj* buf, int64_t start) {
+  BufferObj* b = buf->base ? buf->base : buf;
+  if (b->line_cache_gen == b->text_gen && b->line_cache_pos > start) buf_line_at(b, start);
+}
+
 #if !ELISPP_HAVE_TREESIT
-TsEdit treesit_pre_change(BufferObj*, int64_t, int64_t) { return {}; }
+TsEdit treesit_pre_change(BufferObj* b, int64_t start, int64_t) { line_anchor_before(b, start); return {}; }
 void treesit_post_change(BufferObj*, const TsEdit&, int64_t) {}
 #else
 
@@ -207,7 +242,7 @@ void record_change_1(BufferObj* cur, int64_t start_byte, int64_t old_end_byte, i
     TsParserObj* p = check_ts_parser(XCAR(l));
     TSTree* tree = p->tree;
     bool parser_tracks = p->visi_beg_linecol.bytepos != 0;
-    if (!tree) continue;
+    if (!tree && !p->background) continue;
     int64_t vb = p->visible_beg, ve = p->visible_end;
     int64_t start_offset = std::min(ve, std::max(vb, start_byte)) - vb;
     int64_t old_end_offset = std::min(ve, std::max(vb, old_end_byte)) - vb;
@@ -228,7 +263,10 @@ void record_change_1(BufferObj* cur, int64_t start_byte, int64_t old_end_byte, i
       sp = make_ts_point(nb, start_lc);
       np = make_ts_point(nb, new_end_lc);
     }
-    tree_edit_1(tree, start_offset, old_end_offset, new_end_offset, sp, op, np);
+    if (tree) tree_edit_1(tree, start_offset, old_end_offset, new_end_offset, sp, op, np);
+    if (p->background || !p->copy.empty()) p->dirty.add(start_offset, old_end_offset, new_end_offset);
+    if (p->background)
+      p->background->edits.push_back({uint32_t(start_offset), uint32_t(old_end_offset), uint32_t(new_end_offset), sp, op, np});
     p->need_reparse = true;
   }
 }
@@ -369,21 +407,28 @@ void call_after_change_functions(Value parser, Value ranges) {
   }
 }
 
-// treesit_read_buffer: one character at BYTE_INDEX past visible_beg.
+// treesit_read_buffer: the text from BYTE_INDEX past visible_beg on, a chunk of
+// whole characters at a time (Emacs hands out one; a call each costs more than
+// the parsing).
 const char* read_buffer(void* payload, uint32_t byte_index, TSPoint, uint32_t* bytes_read) {
   auto* p = static_cast<TsParserObj*>(payload);
   BufferObj* b = parser_buffer(p);
   int64_t byte_pos = int64_t(byte_index) + p->visible_beg;
-  thread_local uint8_t buf[8];
+  constexpr size_t kChunk = 2048;
+  thread_local uint8_t buf[kChunk + 8];
   if (!b->live || byte_pos >= p->visible_end) {
     *bytes_read = 0;
     return nullptr;
   }
   int64_t cpos = buf_bytepos_to_charpos(b, byte_pos);
-  int64_t c = int64_t(b->text[size_t(cpos - 1)]);
-  int n;
-  if (b->multibyte) n = char_string(c, buf);
-  else { buf[0] = uint8_t(c); n = 1; }
+  const size_t limit = size_t(std::min<int64_t>(int64_t(kChunk), p->visible_end - byte_pos));
+  const size_t size = b->text.size();
+  size_t n = 0;
+  for (size_t i = size_t(cpos - 1); n < limit && i < size; ++i) {
+    int64_t c = int64_t(b->text[i]);
+    if (!b->multibyte || c < 0x80) buf[n++] = uint8_t(c);
+    else n += size_t(char_string(c, buf + n));
+  }
   *bytes_read = uint32_t(n);
   return reinterpret_cast<const char*>(buf);
 }
@@ -519,10 +564,12 @@ void treesit_initialize() {}
 // ------------------------------------------------------------ change hooks
 TsEdit treesit_pre_change(BufferObj* b, int64_t start, int64_t old_end) {
   TsEdit e;
+  line_anchor_before(b, start);
   if (nilp(base_of(b)->ts_parser_list)) return e;
   e.active = true;
-  e.start_byte = buf_charpos_to_bytepos(b, start);
   e.old_end_byte = buf_charpos_to_bytepos(b, old_end);
+  e.start_byte = buf_charpos_to_bytepos(b, start);   // last: leaves the anchor before the change
+  if (BufferObj* bb = base_of(b); bb->end_byte_gen == bb->text_gen) e.end_gen = bb->text_gen;
   e.start_lc = linecol_maybe(b, e.start_byte, b->ts_linecol_point);
   e.old_end_lc = linecol_maybe(b, e.old_end_byte, e.start_lc.bytepos ? e.start_lc : b->ts_linecol_point);
   return e;
@@ -532,6 +579,13 @@ TsEdit treesit_pre_change(BufferObj* b, int64_t start, int64_t old_end) {
 void treesit_post_change(BufferObj* b, const TsEdit& e, int64_t new_end) {
   if (!e.active) return;
   int64_t new_end_byte = buf_charpos_to_bytepos(b, new_end);
+  // the end moved by what the change added: known without walking there
+  // (a key typed at the top of a 46 MB file would walk all of it)
+  // (only when this change is the one thing that happened since it was known)
+  if (BufferObj* bb = base_of(b); e.end_gen >= 0 && bb->end_byte_gen == e.end_gen && bb->text_gen == e.end_gen + 1) {
+    bb->end_byte += new_end_byte - e.old_end_byte;
+    bb->end_byte_gen = bb->text_gen;
+  }
   TsLinecol new_end_lc = linecol_maybe(b, new_end_byte, e.start_lc);
   record_change_1(b, e.start_byte, e.old_end_byte, new_end_byte, e.start_lc, e.old_end_lc, new_end_lc);
   if (new_end_lc.bytepos != 0) {
@@ -623,18 +677,180 @@ static Value make_treesit_parser(Value buffer, TSParser* parser, Value language,
   return make_lib(p);
 }
 
+// treesit-subtree-stat's depth and width: a walk over the whole tree, so done
+// on the parse's thread.
+static void measure(TsBackground* b) {
+  TSTreeCursor cur = ts_tree_cursor_new(ts_tree_root_node(b->tree));
+  int64_t depth = 1;
+  std::vector<int64_t> width{1};
+  b->depth = b->width = 1;
+  for (bool down = true;;) {
+    if (b->cancel.load(std::memory_order_relaxed)) break;
+    if (down && ts_tree_cursor_goto_first_child(&cur)) {
+      b->depth = std::max(b->depth, ++depth);
+      width.push_back(1);
+    } else if (ts_tree_cursor_goto_next_sibling(&cur)) {
+      b->width = std::max(b->width, ++width.back());
+      down = true;
+    } else if (ts_tree_cursor_goto_parent(&cur)) {
+      --depth;
+      width.pop_back();
+      down = false;
+    } else {
+      break;
+    }
+  }
+  ts_tree_cursor_delete(&cur);
+}
+
+// Take the tree a background parse made (waiting for it if it isn't done):
+// edits since it began are applied to it, and leave it to be reparsed.
+static Value take_background(Value parser) {
+  TsParserObj* p = xts_parser(parser);
+  std::unique_ptr<TsBackground> bg = std::move(p->background);
+  bg->thread.join();
+  p->copy = std::move(bg->text);
+  if (bg->depth) p->depth = bg->depth, p->width = bg->width;
+  if (!bg->tree) return Qnil;
+  p->last_ms = bg->ms;
+  TSTree* old = p->tree;
+  TSTree* made = std::exchange(bg->tree, nullptr);
+  for (const TSInputEdit& e : bg->edits) ts_tree_edit(made, &e);
+  p->tree = made;
+  p->need_reparse = !bg->edits.empty();
+  p->timestamp++;
+  Value ranges = Qnil;
+  if (old && !bg->had_base) {   // (a stand-in was asked meanwhile: all of this is new)
+    ts_tree_delete(old);
+    old = nullptr;
+  }
+  if (old) {
+    // worked out over there; moved by what was edited since
+    for (uint32_t i = 0; i < bg->n_changed; ++i)
+      for (uint32_t* at : {&bg->changed[i].start_byte, &bg->changed[i].end_byte})
+        for (const TSInputEdit& e : bg->edits) {
+          if (*at >= e.old_end_byte) *at += e.new_end_byte - e.old_end_byte;
+          else if (*at > e.start_byte) *at = e.new_end_byte;
+        }
+    ranges = make_ranges(bg->changed, bg->n_changed, parser, parser_buffer(p));
+    // a big tree takes tens of ms to free
+    std::thread([old] { ts_tree_delete(old); }).detach();
+  } else {
+    ranges = get_affected_ranges(nullptr, made, parser);
+  }
+  return ranges;
+}
+
+// Start parsing PARSER's buffer on another thread, unless its tree is current.
+static bool parse_in_background(Value parser) {
+  TsParserObj* p = xts_parser(parser);
+  if (p->background) return true;
+  BufferObj* buffer = parser_buffer(p);
+  if (p->within_reparse || !buffer->live || !nilp(p->last_set_ranges)) return false;
+  check_buffer_size(buffer);
+  sync_visible_region(parser);
+  if (p->tree && !p->need_reparse) return false;
+  auto bg = std::make_unique<TsBackground>();
+  const size_t from = size_t(buffer->begv - 1), to = size_t(buffer->zv - 1);
+  const auto utf8 = [&](std::string& out, size_t a, size_t z) {
+    uint8_t enc[8];
+    for (size_t i = a; i < z; ++i) {
+      const int64_t c = int64_t(buffer->text[i]);
+      if (!buffer->multibyte || c < 0x80) out.push_back(char(c));
+      else out.append(reinterpret_cast<const char*>(enc), size_t(char_string(c, enc)));
+    }
+  };
+  // the last parse's copy, with what changed since spliced in; else a new one
+  const int64_t bytes = p->visible_end - p->visible_beg;
+  bg->text = std::move(p->copy);
+  p->copy.clear();
+  if (const TsDirty& d = p->dirty; !bg->text.empty() && p->copy_beg == p->visible_beg &&
+      int64_t(bg->text.size()) + (d.new_end - d.old_end) == bytes && size_t(d.old_end) <= bg->text.size()) {
+    if (d.new_end > d.beg || d.old_end > d.beg) {
+      std::string now;
+      utf8(now, size_t(buf_bytepos_to_charpos(buffer, p->visible_beg + d.beg) - 1),
+           size_t(buf_bytepos_to_charpos(buffer, p->visible_beg + d.new_end) - 1));
+      bg->text.replace(size_t(d.beg), size_t(d.old_end - d.beg), now);
+    }
+  } else {
+    bg->text.clear();
+    bg->text.reserve(size_t(bytes) + size_t(bytes) / 16 + 64);
+    utf8(bg->text, from, to);
+  }
+  p->dirty = {};
+  p->copy_beg = p->visible_beg;
+  bg->parser = ts_parser_new();
+  ts_parser_set_language(bg->parser, ts_parser_language(p->parser));
+  if (p->tree) bg->base = ts_tree_copy(p->tree), bg->had_base = true;
+  bg->thread = std::thread([b = bg.get()] {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto read = [](void* payload, uint32_t at, TSPoint, uint32_t* n) -> const char* {
+      auto* b = static_cast<TsBackground*>(payload);
+      if (at >= b->text.size() || b->cancel.load(std::memory_order_relaxed)) { *n = 0; return ""; }
+      *n = uint32_t(std::min<size_t>(b->text.size() - at, 65536));
+      return b->text.data() + at;
+    };
+    b->tree = ts_parser_parse(b->parser, b->base, TSInput{b, read, TSInputEncodingUTF8, nullptr});
+    if (!b->base && b->tree) measure(b);
+    if (b->base && b->tree) b->changed = ts_tree_get_changed_ranges(b->base, b->tree, &b->n_changed);
+    b->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    b->done.store(true, std::memory_order_release);
+  });
+  p->background = std::move(bg);
+  return true;
+}
+
+// A tree to answer with while a big text's first parse is still on its way: an
+// empty one. What is asked of it finds nothing; the real tree replaces it.
+static void stand_in(TsParserObj* p) {
+  if (p->tree) return;
+  p->tree = ts_parser_parse_string(p->parser, nullptr, "", 0);
+  p->timestamp++;
+}
+
 // treesit_ensure_parsed: reparse if needed; returns the changed ranges.
+//
+// Not in GNU Emacs: with `treesit-defer-slow-parses' non-nil a parse that would
+// take longer than a key may (a big text: tree-sitter rebuilds every sibling
+// after an edit, half a second in a 20 MB file) is not waited for. It runs on
+// another thread and the tree so far answers meanwhile: edited, so its
+// positions are the text's, and out of date only where the text changed. An
+// editor asks its parser from many places at every key (colours, the brackets,
+// what the cursor is in): any one of them waiting is the typing waiting.
 Value treesit_ensure_parsed(Value parser) {
   TsParserObj* p = xts_parser(parser);
   if (p->within_reparse) return Qnil;
+  BufferObj* buffer = parser_buffer(p);
+  const bool defer = buffer->live && buffer->zv - buffer->begv > 200000 && nilp(p->last_set_ranges) &&
+                     !nilp(find_symbol_value(Q<"treesit-defer-slow-parses">));
+  if (defer) {
+    if (p->background && !p->background->done.load(std::memory_order_acquire)) {
+      stand_in(p);
+      return Qnil;
+    }
+    if (!p->background && parse_in_background(parser)) {   // (false: the tree is the text's)
+      stand_in(p);
+      return Qnil;
+    }
+  }
   p->within_reparse = true;
   struct Guard { TsParserObj* p; ~Guard() { p->within_reparse = false; } } guard{p};
-  BufferObj* buffer = parser_buffer(p);
+  if (p->background) {
+    Value ranges = take_background(parser);
+    GcRoot k(ranges);
+    call_after_change_functions(parser, ranges);
+    if (!p->need_reparse) {
+      sync_visible_region(parser);
+      if (!p->need_reparse) return ranges;
+    }
+  }
   check_buffer_size(buffer);
   sync_visible_region(parser);
   if (!p->need_reparse) return Qnil;
   TSTree* tree = p->tree;
+  const auto t0 = std::chrono::steady_clock::now();
   TSTree* new_tree = ts_parser_parse(p->parser, tree, p->input);
+  p->last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   if (!new_tree) xsignal1(Q<"treesit-parse-error">, p->buffer);
   p->tree = new_tree;
   p->need_reparse = false;
@@ -784,6 +1000,7 @@ EL_INIT_PRIO(init_treesit, 172) {
   funcall_lisp(Q<"make-variable-buffer-local">, {Q<"treesit-language-remap-alist">});
   defvar_lisp("treesit-languages-require-line-column-tracking", list1(Q<"haskell">));
   defvar_lisp("treesit-major-mode-remap-alist", Qnil);
+  defvar_lisp("treesit-defer-slow-parses", Qnil);   // (treesit_ensure_parsed)
 
   DEFUN("treesit-available-p", () -> bool { return true; });
   DEFUN("treesit-language-available-p", (Value language, Opt<Value> detail) -> Value {
@@ -956,6 +1173,35 @@ EL_INIT_PRIO(init_treesit, 172) {
     xts_parser(parser)->need_to_gc_buffer = true;
     native_of<BufferObj>(buffer)->ts_parser_list = Qnil;
     return parser_root_node(parser);
+  });
+  // Not in GNU Emacs: t while PARSER's buffer is being parsed on another thread
+  // (started now if its tree is out of date), nil when the tree is current.
+  DEFUN("treesit-parse-in-background", (Value parser) -> bool {
+    treesit_check_parser(parser);
+    return parse_in_background(parser);
+  });
+  // Take the tree a finished background parse made: the ranges that changed.
+  // Unlike treesit-parser-changed-regions it doesn't parse what was edited since.
+  DEFUN("treesit-take-background", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    TsParserObj* p = xts_parser(parser);
+    if (!p->background || p->within_reparse) return Qnil;
+    Value ranges = take_background(parser);
+    GcRoot k(ranges);
+    call_after_change_functions(parser, ranges);
+    return ranges;
+  });
+  // (DEPTH . WIDTH) of the tree a background parse made first, or nil.
+  DEFUN("treesit-background-shape", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    TsParserObj* p = xts_parser(parser);
+    return p->depth ? cons(make_fixnum(p->depth), make_fixnum(p->width)) : Qnil;
+  });
+  // Is a background parse running and not done? Never waits.
+  DEFUN("treesit-background-busy-p", (Value parser) -> bool {
+    treesit_check_parser(parser);
+    TsParserObj* p = xts_parser(parser);
+    return p->background && !p->background->done.load(std::memory_order_acquire);
   });
   DEFUN("treesit-parser-changed-regions", (Value parser) -> Value {
     treesit_check_parser(parser);

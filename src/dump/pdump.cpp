@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -352,6 +353,26 @@ std::string cache_path(const std::string& key) {
   char name[64];
   snprintf(name, sizeof name, "/elispp/loadup-%016llx.dump", (unsigned long long)h);
   return base + name;
+}
+
+// One snapshot per binary, and every rebuild is a new one: keep the few used
+// last (pdump_restore touches the one it reads), or they pile up for good.
+void prune_cache(const std::string& path) {
+  if (std::getenv("ELISPP_SNAPSHOT_FILE")) return;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  std::vector<std::pair<fs::file_time_type, fs::path>> all;
+  for (fs::directory_iterator it(fs::path(path).parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+    std::string name = it->path().filename().string();
+    if (!name.starts_with("loadup-") || !name.ends_with(".dump")) continue;
+    std::error_code te;
+    auto t = it->last_write_time(te);
+    if (!te) all.emplace_back(t, it->path());
+  }
+  constexpr size_t keep = 12;
+  if (all.size() <= keep) return;
+  std::sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  for (size_t i = keep; i < all.size(); ++i) fs::remove(all[i].second, ec);
 }
 
 bool disabled() {
@@ -983,9 +1004,12 @@ void pdump_save(const PdumpKey& key) {
     file.bytes(meta.buf);
     file.bytes(W.out.buf);
     file.u64(checksum(meta.buf, W.out.buf));
-    if (write_atomic(path, file.buf) && verbose())
-      fprintf(stderr, "[snapshot] wrote %s (%zu objects, %zu base, %zu bytes)\n", path.c_str(), W.objs.size(),
-              base_objects.size(), file.buf.size());
+    if (write_atomic(path, file.buf)) {
+      prune_cache(path);
+      if (verbose())
+        fprintf(stderr, "[snapshot] wrote %s (%zu objects, %zu base, %zu bytes)\n", path.c_str(), W.objs.size(),
+                base_objects.size(), file.buf.size());
+    }
   } catch (const DumpUnsupported& e) {
     if (verbose()) fprintf(stderr, "[snapshot] not written: %s\n", e.what.c_str());
   }
@@ -1027,6 +1051,8 @@ bool pdump_restore(const PdumpKey& key) {
     if ((now != nullptr) != set || (now && val != now)) return reject("environment changed");
   }
   if (meta.bad) return reject("corrupt metadata");
+
+  ::utimensat(AT_FDCWD, path.c_str(), nullptr, 0);   // used now: prune_cache keeps it
 
   // Committed from here: the snapshot is keyed to this exact binary, so a
   // decoding failure is a corrupt file (half-restored heaps can't be

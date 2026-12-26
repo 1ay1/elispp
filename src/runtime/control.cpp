@@ -9,6 +9,17 @@
 
 namespace el {
 
+std::atomic<bool> quit_pending{false};
+void maybe_quit() {
+  if (!quit_pending.load(std::memory_order_relaxed)) return;
+  Value inhibit = find_symbol_value(Q<"inhibit-quit">);
+  if (!nilp(inhibit) && inhibit != Qunbound) return;   // it waits, as in Emacs, until quitting is allowed again
+  quit_pending.store(false, std::memory_order_relaxed);
+  set_internal(Q<"quit-flag">, Qnil);
+  xsignal0(Q<"quit">);
+}
+
+
 void load_file_for_autoload(Value file);   // io/load.cpp
 
 // ------------------------------------------------------------ registries
@@ -367,6 +378,8 @@ Value Fdefalias_value(Value sym, Value def, Value doc) {
     for (Value f = def; symbolp(f) && !nilp(f); f = xsymbol(f)->function)
       if (f == sym) xsignal1(Qcyclic_function_indirection, sym);
     xsymbol(sym)->function = def;
+    extern uint64_t function_cells_set;   // runtime/obarray.cpp
+    ++function_cells_set;
   }
   if (!nilp(doc)) put(sym, Qfunction_documentation, doc);
   return sym;
@@ -440,6 +453,7 @@ EL_INIT_PRIO(init_control, 20) {
   defvar_lisp("inhibit-debugger", Qnil);
   defvar_lisp("signal-hook-function", Qnil);
   defvar_lisp("quit-flag", Qnil);
+  xsymbol(Q<"quit-flag">)->trap = Trap::Notify;   // setting it is seen at once (eval.cpp notify_watchers)
   defvar_lisp("inhibit-quit", Qnil);
   defvar_lisp("throw-on-input", Qnil);
   defvar_lisp("lexical-binding", Qnil);

@@ -1,5 +1,7 @@
 // editor/buffer.hpp — buffer and marker objects.
 #pragma once
+#include <algorithm>
+#include <cwchar>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +63,10 @@ struct BufferObj final : NativeObj {
   // shared) and valid while byte_cache_gen == text_gen; every text change
   // bumps text_gen (libs/treesit.hpp treesit_text_changed).
   int64_t byte_cache_char = 1, byte_cache_byte = 1, byte_cache_gen = -1, text_gen = 0;
+  // ... and the end's byte position, which every parse asks for
+  int64_t end_byte = 1, end_byte_gen = -1;
+  // the same for line numbers: `line_cache_pos' is on line `line_cache_line'
+  int64_t line_cache_pos = 1, line_cache_line = 1, line_cache_gen = -1;
   // Unique per buffer object (never reused), for caches keyed on a buffer.
   uint64_t serial = ++serial_counter();
   static uint64_t& serial_counter() { static uint64_t n = 0; return n; }
@@ -148,5 +154,30 @@ Value current_buffer_value();
 Value marker_object(MarkerObj* m);
 // Accepts an integer or marker; signals otherwise.
 int64_t position_arg(Value v);
+
+// The first newline at a position in [P, LIMIT), or LIMIT; the last one in
+// [LIMIT, P), or LIMIT - 1. In blocks: a line may be a megabyte.
+inline int64_t next_newline(const BufferObj* b, int64_t p, int64_t limit) {
+  const char32_t* t = b->text.data() - 1;   // t[p]: the character at P
+  if (p >= limit) return limit;
+  if constexpr (sizeof(wchar_t) == sizeof(char32_t)) {
+    const void* at = std::wmemchr(reinterpret_cast<const wchar_t*>(t + p), L'\n', size_t(limit - p));
+    return at ? static_cast<const char32_t*>(at) - t : limit;
+  } else {
+    return std::find(t + p, t + limit, U'\n') - t;
+  }
+}
+inline int64_t prev_newline(const BufferObj* b, int64_t p, int64_t limit) {
+  const char32_t* t = b->text.data() - 1;
+  constexpr int64_t kBlock = 64;
+  while (p - limit >= kBlock) {
+    uint32_t hit = 0;
+    for (int64_t i = p - kBlock; i < p; ++i) hit |= uint32_t(t[i] == U'\n');
+    if (hit) break;
+    p -= kBlock;
+  }
+  while (p > limit && t[p - 1] != U'\n') --p;
+  return p - 1;
+}
 
 }  // namespace el

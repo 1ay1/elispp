@@ -43,6 +43,21 @@ Value make_string(std::string_view bytes, bool multibyte) {
   return make_string_value(s);
 }
 
+// A then B as one string of NCHARS characters: copied once, not counted again.
+Value make_string_joined(std::string_view a, std::string_view b, int64_t nchars, bool multibyte) {
+  String* s = static_cast<String*>(gc_alloc_pool(P_STRING, sizeof(String)));
+  const size_t n = a.size() + b.size();
+  s->data = static_cast<uint8_t*>(std::malloc(n + 1));
+  if (!a.empty()) std::memcpy(s->data, a.data(), a.size());
+  if (!b.empty()) std::memcpy(s->data + a.size(), b.data(), b.size());
+  s->data[n] = 0;
+  s->plist = Qnil;
+  s->size_byte = multibyte ? int64_t(n) : -1;
+  s->size = nchars;
+  gc_bytes_since += n;
+  return make_string_value(s);
+}
+
 Value make_unibyte_string(std::string_view bytes) { return make_string(bytes, false); }
 
 Value make_string_auto(std::string_view b) {

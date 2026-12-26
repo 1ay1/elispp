@@ -160,6 +160,14 @@ void xsignal(Value sym, Value data) {
       (void)keep; (void)saved;
     }
   }
+  if (trace_sym && symbolp(sym) && symbol_name(sym) == trace_sym) {
+    extern Value prin1_to_string(Value, bool);
+    fprintf(stderr, "  [handlers %zu, target %zd]", handlers.size(), ssize_t(target));
+    for (size_t i = 0; i < handlers.size(); ++i)
+      fprintf(stderr, " %zu:%s%s", i, handlers[i].kind == Handler::CondCase ? "cc" : handlers[i].kind == Handler::Catch ? "catch" : "hb",
+              std::string(xstring(prin1_to_string(handlers[i].tag, false))->sv()).substr(0, 30).c_str());
+    fprintf(stderr, "\n");
+  }
   LispSignal s(sym, data);
   s.obj = obj;
   s.target = target;
@@ -549,6 +557,8 @@ Value funcall_local_variable_p(Value sym, Value buf) { return funcall_lisp(Q<"lo
 // data.c notify_variable_watchers.
 static void notify_watchers(Value sym, Value newval, Value op, Value where) {
   sym = indirect_variable(sym);
+  // (setq quit-flag t) is a quit at the next call or loop turn (control.cpp maybe_quit)
+  if (sym == Q<"quit-flag">) quit_pending.store(!nilp(newval), std::memory_order_relaxed);
   Value watchers = get(sym, intern("watchers"));
   if (nilp(watchers)) return;
   Symbol* s = xsymbol(sym);

@@ -221,8 +221,30 @@ EL_INIT(init_completion) {
     names = nreverse_list(names);
     GcRoot keep(names);
     if (nilp(flag)) return funcall_lisp(Q<"try-completion">, {string, names, pred});
-    if (flag == Qt) return funcall_lisp(Q<"all-completions">, {string, names, pred});
+    if (flag == Qt) {
+      Value res = funcall_lisp(Q<"all-completions">, {string, names, pred});
+      // minibuf.c: with nothing typed the internal buffers (" *temp*") are
+      // left out, unless there are no others
+      if (stringp(string) && xstring(string)->sv().empty()) {
+        GcRoot keep_res(res);
+        Value shown = Qnil;
+        GcRoot keep_shown(shown);
+        for (Value l = res; consp(l); l = XCDR(l))
+          if (!(stringp(XCAR(l)) && xstring(XCAR(l))->sv().starts_with(' '))) shown = cons(XCAR(l), shown);
+        if (!nilp(shown)) return nreverse_list(shown);
+      }
+      return res;
+    }
     if (flag == Q<"lambda">) return funcall_lisp(Q<"test-completion">, {string, names, pred});
+    if (flag == Q<"metadata">) {
+      Value md = Qnil;
+      GcRoot keep_md(md);
+      Value sort = cons(Q<"cycle-sort-function">, Q<"identity">);
+      md = cons(sort, md);
+      Value cat = cons(Q<"category">, Q<"buffer">);
+      md = cons(cat, md);
+      return cons(Q<"metadata">, md);
+    }
     return Qnil;
   });
   DEFUN("read-no-blanks-input", (Str prompt, Opt<Value> initial, Opt<Value> inherit) -> Value {

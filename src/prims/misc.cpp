@@ -6,6 +6,7 @@
 #include <cmath>
 #include <ctime>
 #include "editor/buffer.hpp"
+#include "libs/treesit.hpp"
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -16,16 +17,21 @@ namespace el {
 // found (for backward scans, the start of the line after it), or the
 // accessible limit if fewer were found; *COUNTED is how many were found.
 static int64_t find_newline(BufferObj* b, int64_t from, int64_t cnt, int64_t* counted) {
-  auto at = [&](int64_t q) { return b->text[size_t(q - 1)]; };
   *counted = 0;
   int64_t p = from;
   if (cnt > 0) {
-    for (; p < b->zv; ++p)
-      if (at(p) == U'\n' && ++*counted == cnt) return p + 1;
+    while ((p = next_newline(b, p, b->zv)) < b->zv) {
+      ++p;
+      if (++*counted == cnt) return p;
+    }
     return b->zv;
   }
-  for (; p > b->begv; --p)
-    if (at(p - 1) == U'\n' && ++*counted == -cnt) return p;
+  while (p > b->begv) {
+    const int64_t nl = prev_newline(b, p, b->begv);
+    if (nl < b->begv) break;
+    if (++*counted == -cnt) return nl + 1;
+    p = nl;
+  }
   return b->begv;
 }
 
@@ -105,15 +111,16 @@ EL_INIT(init_misc) {
     int64_t start = abs ? 1 : b->begv, n = 1;
     // fns.c: position outside the (accessible or whole) buffer is an error.
     if (p < start || p > (abs ? b->z() : b->zv)) xsignal3(Qargs_out_of_range, make_fixnum(p), make_fixnum(start), make_fixnum(abs ? b->z() : b->zv));
-    for (int64_t q = start; q < p && q < b->z(); ++q) if (b->text[size_t(q - 1)] == U'\n') ++n;
-    return n;
+    if (start > 1) n -= buf_line_at(b, start) - 1;
+    return n + buf_line_at(b, p) - 1;
   });
   DEFUN("count-lines-placeholder", () -> Value { return Qnil; });
   DEFUN("documentation-stringp", (Value s) -> bool {
     return stringp(s) || fixnump(s) || (consp(s) && stringp(car(s)) && fixnump(cdr(s)));
   });
   DEFUN("get-load-suffixes", () -> Value {
-    return list({make_string_auto(".so"), make_string_auto(".elc"), make_string_auto(".elc.gz"),
+    // (no ".so": there is no `module-load' here, and a module beside its .el must not be read as Lisp)
+    return list({make_string_auto(".elc"), make_string_auto(".elc.gz"),
                  make_string_auto(".el"), make_string_auto(".el.gz")});
   });
   DEFUN("frame-or-buffer-changed-p", (Opt<Value> var) -> bool { return true; });
