@@ -198,6 +198,26 @@ Value function_owner(Value fn) {
   return owner;
 }
 
+// The same where nothing may be allocated (a signal handler: the one above
+// keeps its answers in a map, and a signal that lands inside malloc waits for
+// malloc for ever). Answers are remembered in a fixed table.
+Value function_owner_in_handler(Value fn) {
+  if (nilp(fn)) return Qnil;
+  struct Slot { uint64_t fn, gcs, cells; Value owner; };
+  static Slot slots[1024];
+  const uint64_t gcs = gc_count + gc_idle_count;
+  Slot& s = slots[((fn.bits >> 3) ^ (fn.bits >> 13)) & 1023];
+  if (s.fn == fn.bits && s.gcs == gcs && s.cells == function_cells_set) return s.owner;
+  Value owner = Qnil;
+  initial_obarray->each([&](Value v) {
+    if (!nilp(owner)) return;
+    const Value f = xsymbol(v)->function;
+    if (f == fn || (consp(f) && XCDR(f) == fn)) owner = v;
+  });
+  s = Slot{fn.bits, gcs, function_cells_set, owner};
+  return owner;
+}
+
 static void init_static_symbol(Symbol& s, const char* name) {
   s.name = make_unibyte_string(name);
   s.function = Qnil;

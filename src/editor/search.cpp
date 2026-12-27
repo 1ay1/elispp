@@ -113,6 +113,89 @@ static Value string_match(Value re, Value str, Value start, bool modify) {
 }
 
 // Search the accessible region of the current buffer.
+// A string looked for as it is written (search-forward, search-backward) is
+// found by the far end of the place it is tried at, a pattern's length at a
+// time where that character is not in it (Horspool).  As a quoted regexp it
+// was tried wherever its first character stood: at every line of a file of
+// lines that begin alike.  Returns where it starts (an index into T), or -1.
+// Forward: the first start in [START, LIM - length].  Backward: the last in
+// [LIM, START - length].
+static int64_t literal_find(const TextView& t, const std::u32string& pat, bool fold, int64_t start, int64_t lim, bool forward) {
+  extern int64_t canon_char(int64_t);
+  const int64_t m = int64_t(pat.size());
+  // (the case table's first 256, kept while it is the same table: as the regexp matcher keeps its own)
+  extern const void* canon_table_id();
+  static char32_t low[256];
+  static const void* low_of = reinterpret_cast<const void*>(1);
+  if (fold && low_of != canon_table_id()) {
+    low_of = canon_table_id();
+    for (int c = 0; c < 256; ++c) low[c] = char32_t(canon_char(c));
+  }
+  const auto canon = [&](char32_t c) -> char32_t { return !fold ? c : c < 256 ? low[c] : char32_t(canon_char(c)); };
+  std::u32string p(pat);
+  for (char32_t& c : p) c = canon(c);
+  int64_t skip[256];
+  for (int64_t& k : skip) k = m;
+  if (forward) {
+    for (int64_t i = 0; i + 1 < m; ++i) skip[p[size_t(i)] & 255] = m - 1 - i;
+    for (int64_t at = start; at + m <= lim;) {
+      // Where the text lies in one piece (all of it but at the gap), by its own address.
+      size_t from, to;
+      const char32_t* d = t.stretch(size_t(at), &from, &to);
+      const int64_t piece = std::min<int64_t>(int64_t(to), lim);
+      if (t.raw == 0 && at + m <= piece) {
+        const char32_t want = p[size_t(m - 1)];
+        while (at + m <= piece) {
+          const char32_t c = d[at + m - 1];
+          const char32_t last = !fold ? c : c < 256 ? low[c] : char32_t(canon_char(c));
+          if (last == want) {
+            int64_t k = m - 2;
+            while (k >= 0 && canon(d[at + k]) == p[size_t(k)]) --k;
+            if (k < 0) return at;
+          }
+          at += skip[last & 255];
+        }
+        continue;
+      }
+      const char32_t last = canon(t[size_t(at + m - 1)]);
+      if (last == p[size_t(m - 1)]) {
+        int64_t k = m - 2;
+        while (k >= 0 && canon(t[size_t(at + k)]) == p[size_t(k)]) --k;
+        if (k < 0) return at;
+      }
+      at += skip[last & 255];
+    }
+    return -1;
+  }
+  for (int64_t i = m - 1; i >= 1; --i) skip[p[size_t(i)] & 255] = i;
+  for (int64_t at = start - m; at >= lim;) {
+    size_t from, to;
+    const char32_t* d = t.stretch(size_t(at + m - 1), &from, &to);   // (the piece the place's far end is in)
+    const int64_t piece = std::max<int64_t>(int64_t(from), lim);
+    if (t.raw == 0 && at >= piece) {
+      while (at >= piece) {
+        const char32_t c = d[at];
+        const char32_t first = !fold ? c : c < 256 ? low[c] : char32_t(canon_char(c));
+        if (first == p[0]) {
+          int64_t k = 1;
+          while (k < m && canon(d[at + k]) == p[size_t(k)]) ++k;
+          if (k == m) return at;
+        }
+        at -= skip[first & 255];
+      }
+      continue;
+    }
+    const char32_t first = canon(t[size_t(at)]);
+    if (first == p[0]) {
+      int64_t k = 1;
+      while (k < m && canon(t[size_t(at + k)]) == p[size_t(k)]) ++k;
+      if (k == m) return at;
+    }
+    at -= skip[first & 255];
+  }
+  return -1;
+}
+
 static Value buffer_search(Value re, Value bound, Value noerror, Value count, bool forward, bool regexp) {
   BufferObj* b = current_buffer();
   int64_t n = count.bits && !nilp(count) ? as<Fixnum>(count).get() : 1;
@@ -124,24 +207,51 @@ static Value buffer_search(Value re, Value bound, Value noerror, Value count, bo
     if (forward ? lim < b->pt : lim > b->pt) error("Invalid search bound (wrong side of point)");
     lim = std::clamp(lim, b->begv, b->zv);
   }
+  // The text where it lies, around the gap. regex-emacs.c: in a unibyte buffer
+  // bytes >= 0x80 are raw-byte chars (read as such, not copied to be).
+  TextView view = b->text.view(size_t(b->begv - 1), size_t(b->zv - 1));
+  if (!b->multibyte) view.raw = 0x3FFF00;
+  if (!regexp && xstring(re)->size == 0) {   // search.c search_buffer: nothing to find is found where point is, however often
+    set_match({b->pt - b->begv, b->pt - b->begv}, b->begv, current_buffer_value());
+    return make_fixnum(b->pt);
+  }
+  if (!regexp && xstring(re)->size > 0) {
+    // (plain characters only: a raw byte, or a unibyte buffer's, is the regexp matcher's to read)
+    const std::u32string pat = to_u32(re);
+    bool plain = b->multibyte;
+    for (char32_t c : pat) if (c >= 0x80 && (!xstring(re)->multibyte() || c >= 0x3FFF00)) plain = false;
+    if (plain) {
+      const int64_t origin = b->begv, m = int64_t(pat.size());
+      const bool fold = case_fold();
+      int64_t pt = b->pt, found = -1;
+      for (int64_t k = 0; k < n; ++k) {
+        const int64_t last = found;
+        found = literal_find(view, pat, fold, pt - origin, lim - origin, forward);
+        if (found < 0) {
+          // (search.c records each match as it is made: of several asked for, the last one found stays)
+          if (k > 0) set_match({last, last + m}, origin, current_buffer_value());
+          if (nilp(noerror)) xsignal1(Q<"search-failed">, re);
+          if (!(noerror == Qt)) b->pt = lim;
+          return Qnil;
+        }
+        pt = (forward ? found + m : found) + origin;
+      }
+      set_match({found, found + m}, origin, current_buffer_value());
+      b->pt = pt;
+      return make_fixnum(pt);
+    }
+  }
   Value pattern = re;
   if (!regexp) pattern = funcall_lisp(Q<"regexp-quote">, {re});
   auto rx = Regex::compile(pattern, case_fold());
-  std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
-  // regex-emacs.c: in a unibyte buffer bytes >= 0x80 are raw-byte chars.
-  std::u32string mapped;
-  if (!b->multibyte && std::any_of(view.begin(), view.end(), [](char32_t c) { return c >= 0x80 && c < 0x100; })) {
-    mapped.assign(view);
-    for (char32_t& c : mapped) if (c >= 0x80 && c < 0x100) c += 0x3FFF00;
-    view = mapped;
-  }
   Subject s{view, b->pt - b->begv, true};
   subject_lookup_props(s, b, b->begv);
   int64_t origin = b->begv;
-  std::vector<int64_t> g;
+  std::vector<int64_t> g, made;
   int64_t pt = b->pt;
   for (int64_t k = 0; k < n; ++k) {
     int64_t found;
+    if (k > 0) made = g;
     if (forward) {
       found = rx->search(s, pt - origin, lim - origin, lim - origin, g);
       if (found >= 0) {
@@ -149,14 +259,13 @@ static Value buffer_search(Value re, Value bound, Value noerror, Value count, bo
         if (g[1] == g[0] && k + 1 < n) ++pt;
       }
     } else {
-      // Backward: find a match starting at or before pt that ends <= original pt.
-      found = -1;
-      for (int64_t p = pt - origin; p >= lim - origin; --p) {
-        if (rx->match_at(s, p, pt - origin, g)) { found = p; break; }
-      }
+      // Backward: find a match starting at or before pt that ends <= original pt
+      // (places no match can start at are passed without the matcher: Regex::search).
+      found = rx->search(s, pt - origin, lim - origin, pt - origin, g);
       if (found >= 0) pt = g[0] + origin;
     }
     if (found < 0) {
+      if (k > 0) set_match(made, origin, current_buffer_value());   // (as above: the last one found)
       if (nilp(noerror)) xsignal1(Q<"search-failed">, re);
       if (!(noerror == Qt)) b->pt = lim;
       return Qnil;
@@ -351,17 +460,20 @@ static int64_t skip_chars(Value spec, Value lim, bool forward, bool syntax) {
   int64_t limit = nilp(lim) ? (forward ? b->zv : b->begv) : std::clamp(position_arg(lim), b->begv, b->zv);
   Subject lp{};
   if (syntax) subject_lookup_props(lp, b, 1);
-  auto ok = [&](int64_t c, int64_t pos) {
-    if (!syntax) return false;
-    std::vector<int64_t> s = string_to_chars(spec);
-    bool neg = !s.empty() && s[0] == '^';
-    int cls = lp.prop_buf ? syntax_class_at(b, pos, c, &lp.done) : syntax_class_of(c);
-    bool in = false;
+  // The classes asked for, read once (they were read again for every character passed).
+  uint64_t classes = 0;
+  bool neg = false;
+  if (syntax) {
+    const std::vector<int64_t> s = string_to_chars(spec);
+    neg = !s.empty() && s[0] == '^';
     for (size_t i = neg ? 1 : 0; i < s.size(); ++i) {
-      const char* p = std::strchr(kClassChars, int(s[i] == '-' ? ' ' : s[i]));
-      if (p && int(p - kClassChars) == cls) in = true;
+      const char* p = s[i] > 0 && s[i] < 128 ? std::strchr(kClassChars, int(s[i] == '-' ? ' ' : s[i])) : nullptr;
+      if (p && p - kClassChars < 64) classes |= uint64_t(1) << (p - kClassChars);
     }
-    return in != neg;
+  }
+  auto ok = [&](int64_t c, int64_t pos) {
+    const int cls = lp.prop_buf ? syntax_class_in(lp, pos - 1, c) : syntax_class_of(c);
+    return (cls >= 0 && cls < 64 && ((classes >> cls) & 1)) != neg;
   };
   SkipSet set;
   if (!syntax) set = parse_skip(spec);
@@ -394,13 +506,8 @@ EL_INIT(init_search) {
   DEFUN("looking-at", (Str re, Opt<Value> inhibit) -> Value {
     BufferObj* b = current_buffer();
     auto rx = Regex::compile(re, case_fold());
-    std::u32string_view view(b->text.data() + (b->begv - 1), size_t(b->zv - b->begv));
-    std::u32string mapped;
-    if (!b->multibyte && std::any_of(view.begin(), view.end(), [](char32_t c) { return c >= 0x80 && c < 0x100; })) {
-      mapped.assign(view);
-      for (char32_t& c : mapped) if (c >= 0x80 && c < 0x100) c += 0x3FFF00;
-      view = mapped;
-    }
+    TextView view = b->text.view(size_t(b->begv - 1), size_t(b->zv - 1));
+    if (!b->multibyte) view.raw = 0x3FFF00;
     Subject s{view, b->pt - b->begv, true};
     subject_lookup_props(s, b, b->begv);
     std::vector<int64_t> g;

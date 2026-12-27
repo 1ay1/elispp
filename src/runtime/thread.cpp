@@ -54,6 +54,7 @@ void restore_match_state(const MatchState& m);
 void queue_special_event(Value ev);               // libs/inotify.cpp
 extern GcRoot* gcroot_head;
 extern GcVec* gcvec_head;
+extern void* vm_run_top;   // compiler/bytecode.cpp
 extern void* stack_bottom;
 extern char* c_stack_limit;
 void gc_mark_conservative(Tracer& t, uintptr_t w);
@@ -82,6 +83,8 @@ struct SavedState {
   LispThrow* throw_head = nullptr;
   GcRoot* gcroot_head = nullptr;
   GcVec* gcvec_head = nullptr;
+  uint32_t c_barrier = 0;      // (runtime.hpp, jumps)
+  void* vm_run_top = nullptr;
   Value current_buffer = Qnil;
   MatchState match;
 };
@@ -250,6 +253,8 @@ static void save_globals(SavedState& s) {
   s.throw_head = throw_chain_head();
   s.gcroot_head = gcroot_head;
   s.gcvec_head = gcvec_head;
+  s.c_barrier = c_barrier;
+  s.vm_run_top = vm_run_top;
   s.current_buffer = current_buffer_value();
   save_match_state(s.match);
 }
@@ -267,6 +272,8 @@ static void restore_globals(SavedState& s) {
   throw_chain_head() = s.throw_head;
   gcroot_head = s.gcroot_head;
   gcvec_head = s.gcvec_head;
+  c_barrier = s.c_barrier;
+  vm_run_top = s.vm_run_top;
   Value b = s.current_buffer;
   if (!nilp(b) && native_of<BufferObj>(b)->live) set_current_buffer_internal(b);
   restore_match_state(s.match);

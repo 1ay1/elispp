@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include "core/chars.hpp"
 #include "libs/treesit.hpp"
 #include "prims/defun.hpp"
@@ -32,32 +33,40 @@ static void ensure_byte_cache(BufferObj* b) {
     b->byte_cache_gen = b->text_gen;
   }
 }
+// The bytes of positions [FROM, TO) of a multibyte buffer.
+static int64_t bytes_between(const BufferObj* b, int64_t from, int64_t to) {
+  int64_t n = 0;
+  b->text.each(size_t(from - 1), size_t(to - from), [&](const char32_t* t, size_t k) { n += int64_t(chars_bytes(t, k)); });
+  return n;
+}
 int64_t buf_charpos_to_bytepos(BufferObj* buf, int64_t charpos) {
   BufferObj* b = buf->base ? buf->base : buf;
   // The two ends are asked for at every use of a parser (the region it may
   // see). Through the one anchor each such pair walked the whole text twice:
   // 70 us in a 170 KB file, a thousand times over for one syntax-propertize.
   if (charpos <= 1) return 1;
+  if (!b->multibyte) return std::min(charpos, b->z());   // one byte a character
   ensure_byte_cache(b);
   if (charpos >= b->z()) {
     if (b->end_byte_gen != b->text_gen) {
-      int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
-      for (const int64_t z = b->z(); c < z;) by += char_len(b, c++);
-      b->end_byte = by;
+      const int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
+      b->end_byte = by + bytes_between(b, c, b->z());
       b->end_byte_gen = b->text_gen;
     }
     return b->end_byte;
   }
   int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
   if (charpos < c / 2) { c = 1; by = 1; }
-  while (c < charpos) by += char_len(b, c++);
-  while (c > charpos) by -= char_len(b, --c);
+  if (c < charpos) by += bytes_between(b, c, charpos);
+  else if (c > charpos) by -= bytes_between(b, charpos, c);
+  c = charpos;
   b->byte_cache_char = c;
   b->byte_cache_byte = by;
   return by;
 }
 int64_t buf_bytepos_to_charpos(BufferObj* buf, int64_t bytepos) {
   BufferObj* b = buf->base ? buf->base : buf;
+  if (!b->multibyte) return std::clamp<int64_t>(bytepos, 1, b->z());
   ensure_byte_cache(b);
   int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
   if (bytepos < by / 2) { c = 1; by = 1; }
@@ -77,9 +86,13 @@ int64_t buf_line_at(BufferObj* buf, int64_t pos) {
   }
   int64_t p = b->line_cache_pos, line = b->line_cache_line;
   if (pos < p / 2) p = line = 1;
-  const char32_t* t = b->text.data();   // t[i]: the character at position i + 1
-  if (pos > p) line += std::count(t + (p - 1), t + (pos - 1), U'\n');
-  else line -= std::count(t + (pos - 1), t + (p - 1), U'\n');
+  const auto count = [&](int64_t from, int64_t to) {   // newlines at positions [from, to)
+    int64_t k = 0;
+    b->text.each(size_t(from - 1), size_t(to - from), [&](const char32_t* t, size_t n) { k += std::count(t, t + n, U'\n'); });
+    return k;
+  };
+  if (pos > p) line += count(p, pos);
+  else line -= count(pos, p);
   b->line_cache_pos = pos;
   b->line_cache_line = line;
   return line;
@@ -753,12 +766,18 @@ static bool parse_in_background(Value parser) {
   auto bg = std::make_unique<TsBackground>();
   const size_t from = size_t(buffer->begv - 1), to = size_t(buffer->zv - 1);
   const auto utf8 = [&](std::string& out, size_t a, size_t z) {
-    uint8_t enc[8];
-    for (size_t i = a; i < z; ++i) {
-      const int64_t c = int64_t(buffer->text[i]);
-      if (!buffer->multibyte || c < 0x80) out.push_back(char(c));
-      else out.append(reinterpret_cast<const char*>(enc), size_t(char_string(c, enc)));
+    if (!buffer->multibyte) {
+      for (size_t i = a; i < z; ++i) out.push_back(char(buffer->text[i]));
+      return;
     }
+    size_t bytes = 0;
+    buffer->text.each(a, z - a, [&](const char32_t* t, size_t k) { bytes += chars_bytes(t, k); });
+    const size_t base = out.size();
+    out.resize_and_overwrite(base + bytes, [&](char* p, size_t) {
+      uint8_t* o = reinterpret_cast<uint8_t*>(p) + base;
+      buffer->text.each(a, z - a, [&](const char32_t* t, size_t k) { o = chars_encode(t, k, o); });
+      return base + bytes;
+    });
   };
   // the last parse's copy, with what changed since spliced in; else a new one
   const int64_t bytes = p->visible_end - p->visible_beg;
@@ -1322,6 +1341,48 @@ EL_INIT_PRIO(init_treesit, 172) {
     TSNode tn = xts_node(node)->node;
     TSNode s = nilp(named.value_or(Qnil)) ? ts_node_prev_sibling(tn) : ts_node_prev_named_sibling(tn);
     return ts_node_is_null(s) ? Qnil : make_treesit_node(xts_node(node)->parser, s);
+  });
+  // treesit.el's treesit--children-covering-range-recurse, with a cursor.
+  // Its own asks each child for its next sibling, which tree-sitter answers by
+  // counting from the parent's first: a file's root has a child a declaration,
+  // and far down a 300 000 line file every ask was a millisecond, a dozen of
+  // them for each stretch fontified.
+  DEFUN("treesit-children-covering-range", (Value node, Value start, Value end, Value threshold, Opt<Value> limit) -> Value {
+    if (nilp(node)) return Qnil;
+    treesit_check_node(node);
+    const Value parser = xts_node(node)->parser;
+    TsParserObj* p = xts_parser(parser);
+    BufferObj* buf = parser_buffer(p);
+    const int64_t from = treesit_check_position(start, buf), to = position_arg(end);
+    const int64_t big = position_arg(threshold);
+    const int64_t from_byte = buf_charpos_to_bytepos(buf, from) - p->visible_beg;
+    const auto charpos = [&](uint32_t off) { return buf_bytepos_to_charpos(buf, int64_t(off) + p->visible_beg); };
+    const std::function<Value(TSNode, int64_t)> covering = [&](TSNode nd, int64_t lim) -> Value {
+      GcRoot result(Qnil);
+      TSTreeCursor cursor = ts_tree_cursor_new(nd);
+      bool have = cursor_first_child_for_byte(&cursor, from_byte, false);
+      while (lim > 0 && have) {
+        const TSNode child = ts_tree_cursor_current_node(&cursor);
+        const int64_t cs = charpos(ts_node_start_byte(child));
+        if (cs > to) break;
+        if (charpos(ts_node_end_byte(child)) - cs > big) {   // still too large: its children
+          Value sub = covering(child, lim - 1);
+          GcRoot keep(sub);
+          for (Value l = sub; consp(l); l = XCDR(l)) result.v = cons(XCAR(l), result.v);
+        } else {
+          Value made = make_treesit_node(parser, child);
+          GcRoot keep(made);
+          result.v = cons(made, result.v);
+        }
+        have = ts_tree_cursor_goto_next_sibling(&cursor);
+      }
+      ts_tree_cursor_delete(&cursor);
+      if (!nilp(result.v) || lim <= 0) return result.v;
+      return list1(make_treesit_node(parser, nd));   // no child (or none here): the node itself
+    };
+    const int64_t lim = limit && !nilp(*limit) ? position_arg(*limit) : 100;
+    Value r = covering(xts_node(node)->node, lim);
+    return r;
   });
   DEFUN("treesit-node-first-child-for-pos", (Value node, Value pos, Opt<Value> named) -> Value {
     if (nilp(node)) return Qnil;

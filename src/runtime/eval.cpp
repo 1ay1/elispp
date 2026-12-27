@@ -23,6 +23,70 @@ BtFrame* bt_end;
 void bt_overflow() { xsignal1(Qexcessive_lisp_nesting, make_fixnum(lisp_eval_depth)); }
 char* c_stack_limit = nullptr;
 
+// ---------------------------------------------------------------- jumps (runtime.hpp)
+uint32_t c_barrier = 0;
+Value jump_a = Qnil, jump_b = Qnil, jump_obj = Qnil;
+size_t jump_target = 0, jump_final = 0;
+bool jump_is_throw = false;
+extern GcRoot* gcroot_head;   // gc/heap.cpp
+extern GcVec* gcvec_head;
+extern void* vm_run_top;                  // compiler/bytecode.cpp: the innermost live byte-code run
+void vm_release_runs(void* mark);         // ... those above MARK give their memory back
+JumpPoint::JumpPoint() : roots(gcroot_head), vecs(gcvec_head), runs(vm_run_top), barrier(c_barrier) {}
+
+/// May a raise here go to handler I by a jump? (see runtime.hpp)
+[[gnu::always_inline]] static inline bool jumpable(size_t i) {
+#if ELISPP_JUMPS
+  const JumpPoint* jp = handlers[i].jp;
+  if (!jp || jp->barrier != c_barrier || gcvec_head != jp->vecs) return false;
+  // roots made since: all in the frames about to be jumped over, or no jump
+  // (nothing live lies under this frame: any stack address below the handler's will do)
+  char here;
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(&here) - 65536, hi = reinterpret_cast<uintptr_t>(jp);
+  for (const GcRoot* r = gcroot_head; r != jp->roots; r = r->prev)
+    if (!r || reinterpret_cast<uintptr_t>(r) < lo || reinterpret_cast<uintptr_t>(r) >= hi) return false;
+  return true;
+#else
+  (void)i;
+  return false;
+#endif
+}
+[[noreturn, gnu::noinline]] static void jump_to(size_t i) {
+#if ELISPP_JUMPS
+  JumpPoint* jp = handlers[i].jp;
+  jump_target = i;
+  gcroot_head = jp->roots;
+  if (vm_run_top != jp->runs) vm_release_runs(jp->runs);
+  __builtin_longjmp(jp->jb, 1);
+#else
+  (void)i;
+  __builtin_unreachable();
+#endif
+}
+/// Send an exit (a signal: A its symbol, B its data, OBJ its object or nil; a
+/// throw: A the tag, B the value) to handler TARGET by a jump, stopping first
+/// at the innermost unwind-protect on the way. Returns if it may not jump.
+[[gnu::always_inline]] static inline void exit_by_jump(bool is_throw, size_t target, Value a, Value b, Value obj) {
+  size_t stop = target;
+  for (size_t i = handlers.size(); i-- > target + 1;)
+    if (handlers[i].kind == Handler::Unwind) { stop = i; break; }
+  if (!jumpable(stop)) return;
+  jump_a = a;
+  jump_b = b;
+  jump_obj = obj;
+  jump_is_throw = is_throw;
+  jump_final = target;
+  jump_to(stop);
+}
+void continue_exit(bool is_throw, size_t target, Value a, Value b, Value obj) {
+  exit_by_jump(is_throw, target, a, b, obj);
+  if (is_throw) throw LispThrow(a, b);
+  LispSignal s(a, b);
+  s.obj = obj;
+  s.target = target;
+  throw s;
+}
+
 static LispSignal* sig_head = nullptr;
 static LispThrow* throw_head = nullptr;
 
@@ -71,6 +135,9 @@ void mark_runtime_roots(Tracer& t) {
   extern void mark_profiler_roots(Tracer&);
   mark_profiler_roots(t);
   t.mark(Vtoplevel_specials);
+  t.mark(jump_a);
+  t.mark(jump_b);
+  t.mark(jump_obj);
   extern Value uncaught_backtrace;
   t.mark(uncaught_backtrace);
 }
@@ -105,7 +172,11 @@ static void capture_uncaught_backtrace() {
   busy = false;
 }
 
-void xsignal(Value sym, Value data) {
+[[noreturn]] static void signal_from(Value sym, Value data, bool lisp);
+void xsignal(Value sym, Value data) { signal_from(sym, data, false); }
+void xsignal_lisp(Value sym, Value data) { signal_from(sym, data, true); }
+
+static void signal_from(Value sym, Value data, bool lisp) {
   // Emacs allows (signal ERROR-OBJECT nil) meaning (car . cdr).
   Value obj = Qnil;
   if (nilp(sym) && consp(data)) { obj = data; sym = XCAR(data); data = XCDR(data); }
@@ -168,10 +239,11 @@ void xsignal(Value sym, Value data) {
               std::string(xstring(prin1_to_string(handlers[i].tag, false))->sv()).substr(0, 30).c_str());
     fprintf(stderr, "\n");
   }
+  if (target == size_t(-1)) capture_uncaught_backtrace();
+  else if (lisp) exit_by_jump(false, target, sym, data, obj);
   LispSignal s(sym, data);
   s.obj = obj;
   s.target = target;
-  if (target == size_t(-1)) capture_uncaught_backtrace();
   throw s;
 }
 void xsignal0(Value s) { xsignal(s, Qnil); }
@@ -179,6 +251,7 @@ void xsignal1(Value s, Value a) { xsignal(s, list1(a)); }
 void xsignal2(Value s, Value a, Value b) { xsignal(s, list2(a, b)); }
 void xsignal3(Value s, Value a, Value b, Value c) { xsignal(s, list3(a, b, c)); }
 void wrong_type(Value pred, Value x) { xsignal2(Qwrong_type_argument, pred, x); }
+void wrong_type_lisp(Value pred, Value x) { xsignal_lisp(Qwrong_type_argument, list2(pred, x)); }
 void args_out_of_range(Value a, Value b) { xsignal2(Qargs_out_of_range, a, b); }
 void error(const char* fmt, ...) {
   // eval.c verror -> doprnt: ` and ' in the format text itself (not in %
@@ -210,6 +283,14 @@ void error(const char* fmt, ...) {
 void lisp_throw(Value tag, Value value) {
   for (size_t i = handlers.size(); i-- > 0;)
     if (handlers[i].kind == Handler::Catch && handlers[i].tag == tag) throw LispThrow(tag, value);
+  xsignal2(Qno_catch, tag, value);
+}
+void lisp_throw_lisp(Value tag, Value value) {
+  for (size_t i = handlers.size(); i-- > 0;)
+    if (handlers[i].kind == Handler::Catch && handlers[i].tag == tag) {
+      exit_by_jump(true, i, tag, value, Qnil);
+      throw LispThrow(tag, value);
+    }
   xsignal2(Qno_catch, tag, value);
 }
 
@@ -623,13 +704,19 @@ Value call_subr(Subr* s, Value* args, int64_t n) {
   // the backtrace (record_in_backtrace), like Lisp function calls.
   if (s->max_args == MANY || n == s->max_args) {
     SubrFrame fr(make_vec_value(s), args, n);
-    return s->fn(args, n);
+    c_barrier += s->barrier;
+    Value r = s->fn(args, n);
+    c_barrier -= s->barrier;
+    return r;
   }
   Value buf[8];
   for (int64_t i = 0; i < n; ++i) buf[i] = args[i];
   for (int64_t i = n; i < s->max_args; ++i) buf[i] = Qnil;
   SubrFrame fr(make_vec_value(s), args, n);
-  return s->fn(buf, n);
+  c_barrier += s->barrier;
+  Value r = s->fn(buf, n);
+  c_barrier -= s->barrier;
+  return r;
 }
 
 static Value lambda_list_to_closure(Value fn) {
@@ -651,6 +738,12 @@ static Value lambda_list_to_closure(Value fn) {
 }
 
 Value funcall(Value fn, Value* args, int64_t n) {
+  // C++ calling Lisp: whatever called has frames of its own (runtime.hpp, jumps)
+  Barrier from_cxx;
+  return funcall_raw(fn, args, n);
+}
+
+Value funcall_raw(Value fn, Value* args, int64_t n) {
   Value orig = fn;
   for (int guard = 0;; ++guard) {
     if (veclikep(fn)) {
@@ -675,6 +768,7 @@ Value funcall(Value fn, Value* args, int64_t n) {
       if (nilp(f)) xsignal1(Qvoid_function, fn);
       if (guard > 100) xsignal1(Qcyclic_function_indirection, orig);
       if (consp(f) && XCAR(f) == Qautoload) {
+        Barrier loading;
         funcall_lisp(intern("autoload-do-load"), {f, fn});
         f = xsymbol(fn)->function;
         if (consp(f) && XCAR(f) == Qautoload) xsignal1(Qvoid_function, fn);
@@ -687,6 +781,7 @@ Value funcall(Value fn, Value* args, int64_t n) {
       if (h == Qlambda || h == Qclosure) {
         Value c = lambda_list_to_closure(fn);
         GcRoot keep(c);
+        Barrier catches;   // (the arity error below is caught as C++)
         try {
           return call_closure(c, args, n);
         } catch (LispSignal& e) {

@@ -20,6 +20,15 @@ Value get(Value sym, Value prop);
 #define NODE_EV(T) static Value run(Node* n_, Frame* f) { auto* n = static_cast<T*>(n_); (void)n; (void)f;
 #define END_EV }
 
+// A `throw' whose `catch' the compiler sees around it in the same function,
+// with nothing between the two but sequencing, loops, branches and bindings
+// (a `cl-return' from a `dolist'), is no C++ exception: it notes where it is
+// going, and those forms return at once (their run_exit) until the catch
+// takes it.  Unwinding C++ frames that far costs ten microseconds a throw;
+// this costs what a return costs.
+extern int32_t local_exit;        // the catch a local throw is on its way to (0: none)
+extern Value local_exit_value;    // what it carries
+
 struct NConst : Node {
   Value v;
   NODE_EV(NConst) return n->v; END_EV
@@ -132,6 +141,26 @@ struct NProgn : Node {
     for (int32_t i = 0; i < last; ++i) EV(n->xs[i], f);
     return EV(n->xs[last], f);
   END_EV
+  static Value run_exit(Node* n_, Frame* f) {   // (on the way from a local throw to its catch)
+    auto* n = static_cast<NProgn*>(n_);
+    int32_t last = n->n - 1;
+    for (int32_t i = 0; i < last; ++i) {
+      EV(n->xs[i], f);
+      if (local_exit) [[unlikely]] return Qnil;
+    }
+    return EV(n->xs[last], f);
+  }
+};
+
+struct NLocalThrow : Node {
+  int32_t id;
+  Node* val;
+  NODE_EV(NLocalThrow)
+    Value v = EV(n->val, f);
+    local_exit_value = v;
+    local_exit = n->id;
+    return Qnil;
+  END_EV
 };
 
 struct NProg1 : Node {
@@ -197,6 +226,15 @@ struct NWhile : Node {
     }
     return Qnil;
   END_EV
+  static Value run_exit(Node* n_, Frame* f) {
+    auto* n = static_cast<NWhile*>(n_);
+    while (!nilp(EV(n->c, f))) {
+      EV(n->body, f);
+      if (local_exit) [[unlikely]] return Qnil;
+      if (quit_pending.load(std::memory_order_relaxed)) [[unlikely]] maybe_quit();
+    }
+    return Qnil;
+  }
 };
 
 // ---------------------------------------------------------------- binding
@@ -268,18 +306,30 @@ struct NLet1 : Node {
 struct NCatch : Node {
   Node* tag;
   Node* body;
+  int32_t id = 0;   // what local throws to it are marked with (0: there are none)
   NODE_EV(NCatch)
     Value tag = EV(n->tag, f);
     HandlerState st;
-    handlers.push_back({Handler::Catch, tag, Qnil});
+    JumpPoint jp;
+    handlers.push_back({Handler::Catch, tag, Qnil, &jp});
     Value result = Qnil;
-    try {
-      Value v = EV(n->body, f);
-      handlers.resize(st.hand);
-      return v;
-    } catch (LispThrow& t) {
-      if (!(t.tag == tag)) throw;
-      result = t.value;
+    if (EL_SETJMP(jp)) [[unlikely]] {   // a throw that jumped here (runtime.hpp)
+      result = jump_b;
+      jump_a = jump_b = Qnil;
+    } else {
+      try {
+        Value v = EV(n->body, f);
+        handlers.resize(st.hand);
+        if (local_exit && local_exit == n->id) [[unlikely]] {
+          local_exit = 0;
+          v = local_exit_value;
+          local_exit_value = Qnil;
+        }
+        return v;
+      } catch (LispThrow& t) {
+        if (!(t.tag == tag)) throw;
+        result = t.value;
+      }
     }
     // Unwind outside the catch clause: an unwind form may throw to TAG
     // again (eval.c unwind_to_catch keeps the catch live meanwhile).
@@ -301,14 +351,30 @@ struct NUnwind : Node {
   Node* unwind;
   NODE_EV(NUnwind)
     HandlerState st;
+    JumpPoint jp;
+    handlers.push_back({Handler::Unwind, Qnil, Qnil, &jp});
     Value v;
+    if (EL_SETJMP(jp)) [[unlikely]] {
+      // an exit on its way out by a jump stops here (runtime.hpp): the unwind
+      // forms run in this frame, then it goes on to the handler it was for
+      const bool is_throw = jump_is_throw;
+      const size_t target = jump_final;
+      Value a = jump_a, b = jump_b, o = jump_obj;
+      jump_a = jump_b = jump_obj = Qnil;
+      GcRoot ka(a), kb(b), ko(o);
+      st.restore();
+      EV(n->unwind, f);
+      continue_exit(is_throw, target, a, b, o);
+    }
     try {
       v = EV(n->body, f);
     } catch (...) {
       st.restore();
+      Barrier in_catch;   // (the exception being handled is let go of by the rethrow below)
       EV(n->unwind, f);
       throw;
     }
+    handlers.resize(st.hand);
     GcRoot keep(v);
     EV(n->unwind, f);
     return v;
@@ -334,7 +400,8 @@ struct NCondCase : Node {
   }
   NODE_EV(NCondCase)
     HandlerState st;
-    handlers.push_back({Handler::CondCase, n->specs, Qnil});
+    JumpPoint jp;
+    handlers.push_back({Handler::CondCase, n->specs, Qnil, &jp});
     Value v;
     int32_t which = -1;
     Value err = Qnil;
@@ -346,12 +413,21 @@ struct NCondCase : Node {
       return which >= 0 && e.target == st.hand;
     };
     bool caught = false;
-    try {
-      v = EV(n->body, f);
-    } catch (LispSignal& e) {
-      if (!match(e)) throw;
-      err = e.err();
+    if (EL_SETJMP(jp)) [[unlikely]] {   // a signal that jumped here: it chose this handler (runtime.hpp)
+      Value conditions = get(jump_a, Qerror_conditions);
+      for (int32_t i = 0; i < n->nh; ++i)
+        if (error_matches(conditions, n->conds[i])) { which = i; break; }
+      err = nilp(jump_obj) ? cons(jump_a, jump_b) : jump_obj;
+      jump_a = jump_b = jump_obj = Qnil;
       caught = true;
+    } else {
+      try {
+        v = EV(n->body, f);
+      } catch (LispSignal& e) {
+        if (!match(e)) throw;
+        err = e.err();
+        caught = true;
+      }
     }
     if (caught) {
       // Unwind outside the catch clause: a signal from an unwind form can
@@ -455,6 +531,10 @@ struct NCallSym : Node {
   bool lexical;
   NODE_EV(NCallSym)
     Value fn = xsymbol(n->sym)->function;
+    const Value direct = fn;
+    // an alias (string= is string-equal): what it names now, as funcall would find
+    if (symbolp(fn) && !nilp(fn)) [[unlikely]]
+      for (int g = 0; g < 16 && symbolp(fn) && !nilp(fn); ++g) fn = xsymbol(fn)->function;
     if (subrp(fn)) {
       Subr* s = xsubr(fn);
       int32_t na = n->n;
@@ -465,7 +545,10 @@ struct NCallSym : Node {
         for (int32_t i = 0; i < na; ++i) buf[i] = EV(n->args[i], f);
         for (int32_t i = na; i < s->max_args; ++i) buf[i] = Qnil;
         SubrFrame bt(fn, buf, na);
-        return s->fn(buf, na);
+        c_barrier += s->barrier;
+        Value r = s->fn(buf, na);
+        c_barrier -= s->barrier;
+        return r;
       }
       if (s->max_args == MANY) {
         if (na < s->min_args) [[unlikely]] xsignal2(Qwrong_number_of_arguments, n->sym, make_fixnum(na));
@@ -479,7 +562,9 @@ struct NCallSym : Node {
         Value r;
         {
           SubrFrame bt(fn, base, na);
+          c_barrier += s->barrier;
           r = s->fn(base, na);
+          c_barrier -= s->barrier;
         }
         vm_sp = base;
         return r;
@@ -500,7 +585,7 @@ struct NCallSym : Node {
       vm_sp = base;
       return r;
     }
-    return eval_lazy_call(n, f, fn);
+    return eval_lazy_call(n, f, direct);
   END_EV
 };
 
@@ -533,6 +618,7 @@ struct NCallRec : Node {
   NODE_EV(NCallRec)
     lexrec_stack.push_back({backtrace_depth(), n->call, f});
     struct Pop { ~Pop() { lexrec_stack.pop_back(); } } pop;
+    Barrier pops;   // (that pop has to run)
     // eval.c eval_sub records the call before evaluating its arguments, so
     // edebug sees (edebug-after (edebug-before N) M FORM) while FORM runs.
     SubrFrame bt(n->call->sym, &n->args, -1);
@@ -564,7 +650,7 @@ struct NFuncall : Node {
       Code* code = xcode(c->code);
       r = invoke_simple(code, c->ncaps() ? c->caps() : code->own_caps.data(), base + 1, n->n, fn);
     } else {
-      r = closurep(fn) ? call_closure(fn, base + 1, n->n, true) : funcall(fn, base + 1, n->n);
+      r = closurep(fn) ? call_closure(fn, base + 1, n->n, true) : funcall_raw(fn, base + 1, n->n);
     }
     vm_sp = base;
     return r;
@@ -677,12 +763,12 @@ namespace inl {
 inline Value car(Value x) {
   if (consp(x)) [[likely]] return XCAR(x);
   if (nilp(x)) return Qnil;
-  wrong_type(Qlistp, x);
+  wrong_type_lisp(Qlistp, x);
 }
 inline Value cdr(Value x) {
   if (consp(x)) [[likely]] return XCDR(x);
   if (nilp(x)) return Qnil;
-  wrong_type(Qlistp, x);
+  wrong_type_lisp(Qlistp, x);
 }
 inline Value car_safe(Value x) { return consp(x) ? XCAR(x) : Qnil; }
 inline Value cdr_safe(Value x) { return consp(x) ? XCDR(x) : Qnil; }
@@ -716,12 +802,12 @@ inline Value le(Value a, Value b) { return boolv(fast_le(a, b)); }
 inline Value ge(Value a, Value b) { return boolv(fast_ge(a, b)); }
 inline Value numeq(Value a, Value b) { return boolv(fast_numeq(a, b)); }
 inline Value setcar(Value c, Value v) {
-  if (!consp(c)) wrong_type(Qconsp, c);
+  if (!consp(c)) wrong_type_lisp(Qconsp, c);
   xcons(c)->car = v;
   return v;
 }
 inline Value setcdr(Value c, Value v) {
-  if (!consp(c)) wrong_type(Qconsp, c);
+  if (!consp(c)) wrong_type_lisp(Qconsp, c);
   xcons(c)->cdr = v;
   return v;
 }

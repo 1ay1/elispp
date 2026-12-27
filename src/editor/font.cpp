@@ -1171,8 +1171,12 @@ EL_INIT(init_font) {
   defvar_lisp("font-width-table", wd);
   for (const char* n : style_var_names) xsymbol(intern(n))->trap = Trap::NoWrite;
   staticpro(&font_style_table);
-  font_style_table = list({w, s, wd});
-  font_style_table = funcall_lisp(Q<"vconcat">, {font_style_table});
+  // (made here, not with `vconcat': whether that is defined yet depends on
+  // the order the files were linked in)
+  font_style_table = make_vector(3, Qnil);
+  xvector(font_style_table)->items()[0] = w;
+  xvector(font_style_table)->items()[1] = s;
+  xvector(font_style_table)->items()[2] = wd;
   defvar_lisp("font-log", getenv("EMACS_FONT_LOG") ? Qnil : Qt);
   defvar_bool("inhibit-compacting-font-caches", &inhibit_compacting_font_caches);
   defvar_bool("xft-ignore-color-fonts", &xft_ignore_color_fonts);

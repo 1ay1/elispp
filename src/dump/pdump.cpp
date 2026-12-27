@@ -808,6 +808,8 @@ void restore_body(Reader& R, Value v, Pending& P) {
       }
       uint64_t no = in.u64();
       b->overlays.clear();
+      overlays_touched(b);
+      b->overlay_hooks = true;   // (not looked into here: asked, as before)
       for (uint64_t i = 0; i < no && !in.bad; ++i) b->overlays.push_back(in.val());
       return;
     }

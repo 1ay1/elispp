@@ -185,7 +185,7 @@ struct Ctx {
   }
 
   [[noreturn]] void xsignal_scan(const char* msg, int64_t a, int64_t b2) const {
-    xsignal3(Q<"scan-error">, make_string_auto(msg), make_fixnum(a), make_fixnum(b2));
+    xsignal_lisp(Q<"scan-error">, list3(make_string_auto(msg), make_fixnum(a), make_fixnum(b2)));
   }
 
   // syntax.c char_quoted: is the char at POS quoted by escapes before it?
@@ -1145,6 +1145,35 @@ int syntax_class_at(BufferObj* b, int64_t pos, int64_t c, int64_t* done) {
   }
   return syntax_class_of(c);
 }
+int syntax_class_in(const Subject& s, int64_t i, int64_t c) {
+  BufferObj* b = s.prop_buf;
+  const int64_t pos = s.origin + i;
+  if (pos >= s.done) [[unlikely]] {
+    Ctx ctx(b);
+    ctx.propertize(pos);
+    s.done = ctx.done;
+    s.run_hi = 0;   // (what it just wrote is to be read)
+  }
+  if (!b->props.empty()) {
+    const int64_t off = pos - 1;
+    if (off < s.run_lo || off >= s.run_hi) [[unlikely]] {
+      const int64_t k = b->props.index_at(off);
+      if (k < 0) {
+        s.run_lo = off, s.run_hi = off + 1, s.run_prop = Qnil;
+      } else {
+        const PropRun r = b->props.runs.peek(size_t(k));
+        s.run_lo = r.start, s.run_hi = r.end;
+        s.run_prop = textget(r.plist, Q<"syntax-table">);
+      }
+    }
+    Value p = s.run_prop;
+    if (!nilp(p)) [[unlikely]] {
+      if (pvecp(p, PVec::CharTable)) p = funcall_lisp(Q<"aref">, {p, make_fixnum(c)});
+      if (consp(p) && fixnump(XCAR(p))) return int(xfixnum(XCAR(p)) & 0xFFFF);
+    }
+  }
+  return syntax_class_of(c);
+}
 void subject_lookup_props(Subject& s, BufferObj* b, int64_t origin) {
   Value v = find_symbol_value(Q<"parse-sexp-lookup-properties">);
   if (nilp(v) || v == Qunbound) return;
@@ -1197,6 +1226,10 @@ EL_INIT(init_syntax) {
     Ctx c(current_buffer());
     return c.scan_lists(position_arg(from), count.get(), 0, true);
   });
+  // (their frames are numbers and a Ctx of numbers: an unbalanced paren caught by
+  // condition-case, which every show-paren and every indent asks, may jump; runtime.hpp)
+  xsubr(xsymbol(Q<"scan-lists">)->function)->barrier = 0;
+  xsubr(xsymbol(Q<"scan-sexps">)->function)->barrier = 0;
   // syntax.c Fforward_comment.
   DEFUN("forward-comment", (Value count) -> Value {
     BufferObj* b = current_buffer();

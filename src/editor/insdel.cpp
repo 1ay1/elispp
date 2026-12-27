@@ -82,7 +82,7 @@ static void check_text_read_only(BufferObj* b, int64_t start, int64_t end) {
   bool buffer_ro = !nilp(find_symbol_value(Q<"buffer-read-only">)) && nilp(inh);
   int64_t p = start - 1;
   const auto& rs = b->props.runs;
-  auto ri = std::upper_bound(rs.begin(), rs.end(), start - 1, [](int64_t q, const PropRun& r) { return q < r.end; });
+  auto ri = rs.begin() + ptrdiff_t(rs.first_end_after(start - 1));
   for (; ri != rs.end() && ri->start < end - 1; ++ri) {
     const PropRun& r = *ri;
     if (r.end <= start - 1) continue;
@@ -102,6 +102,7 @@ static void check_text_read_only(BufferObj* b, int64_t start, int64_t end) {
 static Value undo_list() { return find_symbol_value(Q<"buffer-undo-list">); }
 static void set_undo_list(Value v) { set_internal(Q<"buffer-undo-list">, v); }
 static bool undo_enabled() { return !(undo_list() == Qt); }
+bool undo_recording() { return undo_enabled(); }
 static bool at_boundary() {
   Value l = undo_list();
   return !consp(l) || nilp(XCAR(l));
@@ -208,13 +209,15 @@ static void call_ov_hooks(Value list, std::initializer_list<Value> args) {
 static void overlay_hooks_before(BufferObj* b, int64_t start, int64_t end) {
   pending_ov_hooks = Qnil;
   pending_ov_buf = nullptr;
-  if (b->overlays.empty()) return;
+  if (b->overlays.empty() || !b->overlay_hooks) return;
   bool insertion = start == end;
   Value out = Qnil;
   auto add = [&](Value prop, Value ov) {
     for (Value l = prop; consp(l); l = XCDR(l)) out = cons(cons(XCAR(l), ov), out);
   };
-  std::vector<Value> ovs = b->overlays;
+  // (those the change is in or beside, found by where they are: a buffer of ten
+  // thousand overlays had a copy of the whole list made for every key)
+  std::vector<Value> ovs = overlays_touching(b, start, end, insertion);
   for (Value v : ovs) {
     OverlayObj* o = native_of<OverlayObj>(v);
     int64_t ob = o->start, oe = o->end;

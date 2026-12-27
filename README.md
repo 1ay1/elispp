@@ -11,6 +11,9 @@ cmake -S . -B build -G Ninja && ninja -C build
 ./build/elispp --bootstrap -l file.el     # with Emacs's preloaded Lisp
 tests/run.sh                              # differential tests vs GNU Emacs
 bench/run.sh                              # benchmarks vs GNU Emacs
+bench/suite.sh                            # ... of what packages do, 23 of them
+bench/sweep.sh                            # ... of single primitives on big data: what is slower, worst first
+bench/exits.sh                            # ... of one signal or throw caught, by how it is raised
 ```
 
 ## Performance
@@ -43,14 +46,116 @@ Where the speed comes from:
 * **Self-specializing nodes.** `(< i n)` rewrites itself on first execution
   into a template instance that reads two slots and compares fixnums.
   `(setq i (1+ i))` fuses into an in-place increment.
-* **Inlined core ops** with fixnum fast paths (`+ - < car cdr eq aref …`),
-  guarded so that redefining the function falls back to a normal call.
+* **Inlined core ops** with fixnum fast paths (`+ - < car cdr eq aref …`,
+  `% / mod logand ash max min abs`, `zerop cadr vectorp keywordp type-of`,
+  `gethash puthash plist-get elt substring symbol-value`, and the
+  buffer's own `point char-after eobp bolp goto-char …`), guarded so that
+  redefining the function falls back to a normal call.
+* **Byte-code instructions are fused when a function is decoded**
+  (`compiler/bytecode.cpp` `Fused`). Half of what byte-code does is fetch an
+  operand and then use it, or compare and then branch on the answer: two
+  trips through the dispatch, and a `t` or `nil` made only to be tested. The
+  first of such a group (two to four instructions: `(< i n)` and its branch,
+  `(setq i (1+ i))`, `(setq l (cdr l))`, `(eq (car x) 'k)`, an argument and
+  its `call`) does all of it at once for the common operands and leaves
+  anything else (a float, a bignum, a marker) to the instructions as written,
+  which stay in place for jumps into them. The loop benchmark, byte-compiled:
+  0.21 s to 0.10 (Emacs's VM 0.25, Emacs native 0.39). `ELISPP_NO_FUSE=1`
+  turns it off; a build with `-DELISPP_OPSTAT` prints which pairs follow each
+  other most, which is how the set was chosen.
+* **The plain stretches of byte-code become machine code**
+  (`compiler/jit.inc`, x86-64). A loop over numbers, a list, a vector or a
+  string spends its time in the dispatch and in moving operands through the
+  Lisp stack, not in the adding. So where a function loops (or starts with a
+  long run of them) over stack moves, constants, small-integer arithmetic
+  and comparisons, `eq` and the type tests, `car`/`cdr`, `aref`/`aset`,
+  plain variables and calls of primitives (`gethash`, `char-after`, `memq`,
+  `cons` ...), that stretch is compiled once it has come round 500 times.
+  The Lisp stack stays the stack, so the interpreter and the machine code
+  hand over to each other at any jump target; a push that the next
+  instruction consumes is never made; a float, a bignum, an overflow, a
+  wrong type or C-g writes the pending slots and returns to the interpreter
+  at that instruction, which does it as ever. A primitive is called with
+  every slot in memory, as the collector wants, and a C++ exception from it
+  is kept and thrown again by the interpreter (nothing could unwind it
+  through this code). A closure runs the code of the function it was made
+  from, reading the variables it closed over from its own constants. A
+  function that keeps meeting floats or bignums is compiled a second time
+  with every kind of number in mind (arithmetic then calls the
+  interpreter's own routine instead of leaving), and one that still keeps
+  leaving goes back to the interpreter for good. Byte-compiled, in
+  instructions: the loop benchmark 113 a turn to 28 (0.10 s to 0.03; Emacs's
+  VM 0.25, Emacs native 0.39), a sieve over a vector 3.9 times fewer, a
+  `puthash`/`gethash` loop a third fewer. Calls of Lisp functions are still
+  the interpreter's, so code that mostly calls those gains nothing; float
+  arithmetic costs what it did (the boxing is the cost); and the
+  evaluator of source is untouched. `ELISPP_NO_JIT=1` turns it off,
+  `ELISPP_JIT_HOT=1 ELISPP_JIT_MIN=1` compiles everything at once (how the
+  test suites are run against it), `ELISPP_JIT_DUMP=DIR` writes each
+  function's code for `objdump -D -b binary -mi386:x86-64`.
 * **Lazy compilation.** Top-level `defun` bodies compile on first call.
   Functions that are never called are never compiled.
 * **Allocator.** 64 KiB bitmap blocks with an inline `cons` fast path. The GC
   is non-moving mark/sweep with conservative stack scanning, like Emacs.
-* **Non-local exits** are zero-cost C++ exceptions. `catch`, `condition-case`
+* **Non-local exits** are C++ exceptions where C++ has something to unwind,
+  and a jump where it has not. `catch`, `condition-case`
   and `handler-bind` share one Emacs-style handler stack.
+* **A signal or throw raised by Lisp jumps to its handler.** A C++ throw
+  costs three microseconds and more (the unwinder looks every frame up,
+  twice); GNU Emacs's `longjmp` a tenth of one. So `signal`, `error`,
+  `throw`, a `car` of a non-list and a `scan-error` go to a `condition-case`
+  or `catch` of the evaluator's (source or byte-code) by `__builtin_longjmp`
+  whenever nothing between the two needs C++ unwinding: the evaluator keeps
+  what a handler must put back on the specpdl and the handler list, and
+  every other C++ frame (a primitive not marked as holding nothing, a C++
+  call back into Lisp, the compiler) counts
+  as a barrier a jump does not cross (`runtime/runtime.hpp`, *jumps*). `funcall`,
+  `apply`, `mapc` and `mapcar` over a list hold nothing, so `seq-some`,
+  `cl-some` and a `catch` around a `mapc` jump too. Per exit caught, byte-code,
+  beside Emacs 31.1's byte-code: `(condition-case nil (signal ...))` 0.04 µs
+  (Emacs 0.13), `(ignore-errors (error ...))` 0.21 (1.83), a `scan-error`
+  0.14 (0.74), `(car 1)` 0.05 (0.28), a throw out of a `mapc` 0.05 (0.06),
+  `seq-some` 0.27 (0.56); each was 3 to 9 µs (`bench/exits.sh`). A source-level
+  `unwind-protect` is a stop on the way: the jump lands in it, its forms run
+  in their own frame, and it sends the exit on. A sanitizer build, and
+  `-DELISPP_NO_JUMPS`, throw as before.
+* **A throw in sight of its catch is a return.** A C++ throw costs about ten
+  microseconds through this many frames. When the compiler sees a `throw`
+  whose `catch` (a written-out tag, or a `cl-block`'s) is around it in the
+  same function with only sequencing, loops, branches and bindings between
+  them (`cl-return` from a `dolist`, `(throw 'found x)` in a `while`), it
+  emits a local exit: a flag those forms pass on (`compiler/nodes.hpp`
+  `local_exit`). 100 000 such exits: 1.0 s before, 0.009 s now.
+* **Text properties are a gap vector of runs** (`editor/textprop.hpp`
+  `RunVec`): font-lock puts its faces run after run, and each new boundary is
+  an insertion beside the last. Text typed or deleted moves every run after
+  it; that is not written into them at once but kept as one pending shift,
+  corrected where they are looked at. In a file of 300 000 runs, refontifying
+  a line went from 20 ms to 0.4 ms, a deleted character from 2.9 ms to under
+  a microsecond, a typed one from 1.4 ms to the same. `text-property-any`
+  and `-not-all` (jit-lock's question at every redisplay) go a run at a time,
+  not a character.
+* **Overlays are found by where they are** (`editor/overlay.cpp`, an index in
+  order of start and of end kept beside the list). With 10 000 overlays in a
+  buffer, `overlays-at` and `get-char-property` are 50 times faster and
+  `next-overlay-change` 140 times; all three are asked at every redisplay.
+* **A string searched for as written** (`search-forward`) is found by
+  skipping (Horspool), not tried as a regexp wherever its first character is.
+
+`bench/suite.sh` times the rest of the language as packages use it (23
+benchmarks: strings, regexps, buffers, lists and tables, text properties,
+non-local exits, cl-lib, structs and generics, JSON, the byte-compiled
+library) beside GNU Emacs byte-compiled and native-compiled.
+`bench/sweep.sh` times 84 single primitives on big data (a buffer of
+100 000 lines, 10 000 overlays and markers, a megabyte of string) and lists
+what is slower than Emacs, the worst first: it is how the three items above
+were found. Where elispp is still behind: an error signalled from inside a
+primitive that keeps C++ state (a file not found, a failed search) and caught
+by `condition-case` is still a C++ exception (about 3 µs; Emacs's `longjmp`
+is under 1 µs); moving the gap across a large buffer moves four bytes a character
+(Emacs moves UTF-8); and against *native-compiled* Emacs, struct accessors
+and plain function calls (Emacs inlines the first and calls machine code
+for the second).
 
 ### Startup
 

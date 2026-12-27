@@ -7,6 +7,7 @@
 // Emacs's empty-loop rule (one empty iteration is allowed, then exit).
 #include "editor/regex.hpp"
 #include <algorithm>
+#include <bit>
 #include <unordered_map>
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
@@ -551,7 +552,7 @@ std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
 // ------------------------------------------------------------ matcher
 static inline int syn_at(const Subject& s, int64_t i) {
   int64_t c = s.text[size_t(i)];
-  if (s.prop_buf) [[unlikely]] return syntax_class_at(s.prop_buf, s.origin + i, c, &s.done);
+  if (s.prop_buf) [[unlikely]] return syntax_class_in(s, i, c);
   return syntax_class_of(c);
 }
 static bool word_at(const Subject& s, int64_t i) {
@@ -726,6 +727,13 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
 // Conservative: anything syntax- or category-dependent, a back reference,
 // or a possible empty match turns the map off (every position is tried).
 void Regex::compute_fastmap() {
+  // the second of two literal characters a match begins with, when it does
+  lit2_ = -1;
+  {
+    size_t i = 0;
+    while (i < prog_.size() && prog_[i].op == SAVE) ++i;
+    if (i + 1 < prog_.size() && prog_[i].op == CHAR && prog_[i + 1].op == CHAR) lit2_ = prog_[i + 1].a;
+  }
   fast_all_ = false;
   fast_high_ = false;
   for (auto& w : fast_lo_) w = 0;
@@ -789,6 +797,17 @@ int64_t Regex::match_any(const Subject& s, int64_t start, int64_t last_start, in
 int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64_t limit,
                       std::vector<int64_t>& groups) const {
   const auto& text = s.text;
+  if (start <= last_start) {
+    // \` or \= first: one place can match, whatever else is true of the
+    // pattern (regex-emacs.c re_search_2's begbuf case). Without this a folded
+    // pattern with a non-ASCII first character was tried at every position:
+    // auto-coding-regexp-alist's seven, over all of a 23 MB file at each save.
+    if (anchored_start_) return start == 0 && match_at(s, 0, limit, groups) ? 0 : -1;
+    if (anchored_point_) {
+      if (s.point < start || s.point > last_start) return -1;
+      return match_at(s, s.point, limit, groups) ? s.point : -1;
+    }
+  }
   if (!fast_all_ && fold_ && high_char_) return match_any(s, start, last_start, limit, groups);
   if (!fast_all_ && fold_) {
     // Folded: a char may start a match if its canonical form does. The
@@ -821,20 +840,73 @@ int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64
     return c < 256 ? ((lo[c >> 6] >> (c & 63)) & 1) != 0 : high;
   };
   if (start <= last_start) {
-    if (anchored_start_) return start == 0 && match_at(s, 0, limit, groups) ? 0 : -1;
-    // \= first: a match can only start at point
-    if (anchored_point_) {
-      if (s.point < start || s.point > last_start) return -1;
-      return match_at(s, s.point, limit, groups) ? s.point : -1;
-    }
     if (fast_all_) return match_any(s, start, last_start, limit, groups);
+    // A pattern that begins with two literal characters (every plain search
+    // does): a place whose next character cannot be the second is passed
+    // without starting the matcher. "</head>" in C++ met every `<'.
+    uint64_t sec[4] = {};
+    const bool use2 = lit2_ >= 0;
+    if (use2 && !fold_) {
+      if (lit2_ < 256) sec[lit2_ >> 6] |= uint64_t(1) << (lit2_ & 63);
+    } else if (use2) {
+      extern int64_t canon_char(int64_t);
+      extern const void* canon_table_id();
+      if (second_table_ != canon_table_id()) {
+        second_table_ = canon_table_id();
+        const int64_t want = canon_char(lit2_);
+        for (int c = 0; c < 256; ++c) {
+          if (c == lit2_ || canon_char(c) == want) second_lo_[c >> 6] |= uint64_t(1) << (c & 63);
+          else second_lo_[c >> 6] &= ~(uint64_t(1) << (c & 63));
+        }
+      }
+      for (int w = 0; w < 4; ++w) sec[w] = second_lo_[w];
+    }
     // Skip positions no match can start at with a tight scan over the map.
     const int64_t end = std::min(last_start, limit - 1);
-    const char32_t* t = text.data();
-    for (int64_t p = start; p <= end; ++p) {
-      const uint64_t c = uint64_t(t[p]);
-      if (c < 256 ? !((lo[c >> 6] >> (c & 63)) & 1) : !high) continue;
-      if (match_at(s, p, limit, groups)) return p;
+    // Four or fewer characters can start a match (a literal, folded or not;
+    // most keywords): blocks with none of them are passed over 32 at a step,
+    // compared in the processor's wide registers, not looked up one by one.
+    char32_t few[4] = {};
+    int nfew = 0;
+    if (!high) {
+      int k = 0;
+      for (int w = 0; w < 4 && k <= 4; ++w)
+        for (uint64_t m = lo[w]; m != 0 && k <= 4; m &= m - 1, ++k)
+          if (k < 4) few[k] = char32_t(w * 64 + std::countr_zero(m));
+      if (k >= 1 && k <= 4) {
+        nfew = k;
+        for (int j = k; j < 4; ++j) few[j] = few[0];
+      }
+    }
+    for (int64_t p = start; p <= end;) {
+      size_t from, to;
+      const char32_t* t = text.stretch(size_t(p), &from, &to);
+      const int64_t stop = std::min<int64_t>(end, int64_t(to) - 1);
+      while (p <= stop) {
+        int64_t upto = stop;
+        if (nfew > 0) {
+          while (stop - p >= 31) {
+            uint32_t hit = 0;
+            for (int k = 0; k < 32; ++k) {
+              const char32_t c = t[p + k];
+              hit |= uint32_t(c == few[0]) | uint32_t(c == few[1]) | uint32_t(c == few[2]) | uint32_t(c == few[3]);
+            }
+            if (hit != 0) break;
+            p += 32;
+          }
+          upto = std::min<int64_t>(stop, p + 31);
+        }
+        for (; p <= upto; ++p) {
+          uint64_t c = uint64_t(t[p]);
+          if (text.raw != 0 && c - 0x80 < 0x80) c += text.raw;
+          if (c < 256 ? !((lo[c >> 6] >> (c & 63)) & 1) : !high) continue;
+          if (use2 && p + 1 < limit) {
+            const uint64_t c2 = uint64_t(text[size_t(p + 1)]);
+            if (c2 < 256 && !((sec[c2 >> 6] >> (c2 & 63)) & 1)) continue;
+          }
+          if (match_at(s, p, limit, groups)) return p;
+        }
+      }
     }
   } else {
     for (int64_t p = start; p >= last_start; --p)

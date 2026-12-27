@@ -1,6 +1,8 @@
 // compiler.cpp — scope resolution, closure conversion, node generation.
 #include "compiler/nodes.hpp"
+#include "editor/buffer.hpp"
 #include "prims/defun.hpp"
+#include "prims/strings.hpp"
 #include <algorithm>
 #include <deque>
 #include <optional>
@@ -102,6 +104,13 @@ struct Compiler {
   // expansion order (macros whose expansion has side effects, such as
   // `eval-and-compile', depend on it).
   int expand_now = 0;
+  // Local exits (nodes.hpp local_exit): the catches with a written-out tag
+  // around the form being compiled, those from exit_base on in reach of it;
+  // and whether a local throw may be right here (compile_form's PATH).
+  struct ExitTag { Value tag; int32_t id; int32_t hits; VarRoot* root = nullptr; };
+  std::vector<ExitTag> exit_tags;
+  size_t exit_base = 0;
+  bool exit_ok = false;
   // Real calls compiled so far: a special form whose subtree adds one gets
   // a backtrace frame (NSpecialFrame).
   uint64_t ncalls = 0;
@@ -220,6 +229,7 @@ struct Compiler {
   Node* body(Ctx* c, Value forms, bool scoped = false) {
     std::vector<Node*> xs;
     size_t mark = c->binds.size();
+    const bool path = exit_ok;   // (each form of it may be where a local throw is, or passes)
     for (Value l = forms; consp(l); l = XCDR(l)) {
       if (c->ahead) note_redefinition(XCAR(l));
       xs.push_back(compile(c, XCAR(l)));
@@ -231,12 +241,18 @@ struct Compiler {
     if (xs.size() == 1) return xs[0];
     Node** arr = A(c).array<Node*>(xs.size());
     std::copy(xs.begin(), xs.end(), arr);
-    return A(c).make<NProgn>(NProgn{{NProgn::run}, int32_t(xs.size()), arr});
+    return A(c).make<NProgn>(NProgn{{path ? NProgn::run_exit : NProgn::run}, int32_t(xs.size()), arr});
   }
 
-  Node** nodes(Ctx* c, Value forms, int32_t* count) {
+  /// LAST_EXITS: the last of FORMS is where a local throw may be (`and', `or':
+  /// the value of the others is looked at).
+  Node** nodes(Ctx* c, Value forms, int32_t* count, bool last_exits = false) {
     std::vector<Node*> xs;
-    for (Value l = forms; consp(l); l = XCDR(l)) xs.push_back(compile(c, XCAR(l)));
+    for (Value l = forms; consp(l); l = XCDR(l)) {
+      exit_ok = last_exits && !consp(XCDR(l));
+      xs.push_back(compile(c, XCAR(l)));
+    }
+    exit_ok = false;
     Node** arr = A(c).array<Node*>(xs.size());
     std::copy(xs.begin(), xs.end(), arr);
     *count = int32_t(xs.size());
@@ -244,7 +260,7 @@ struct Compiler {
   }
 
   // ------------------------------------------------------------ special forms
-  Node* c_let(Ctx* c, Value args, bool seq) {
+  Node* c_let(Ctx* c, Value args, bool seq, bool path) {
     Value bindings = car(args);
     Value bodyf = cdr(args);
     std::vector<Value> syms;
@@ -270,7 +286,7 @@ struct Compiler {
       } else wrong_type(Qsymbolp, b);
     }
     int32_t n = int32_t(syms.size());
-    if (n == 0) return body(c, bodyf);
+    if (n == 0) { exit_ok = path; return body(c, bodyf); }
     int32_t base = c->alloc(n);
     size_t mark = c->binds.size();
     auto* node = A(c).make<NLet>();
@@ -302,7 +318,9 @@ struct Compiler {
     }
     if (!seq)
       for (int32_t i = 0; i < n; ++i) bind_one(i);
+    exit_ok = path;
     node->body = body(c, bodyf);
+    exit_ok = false;
     for (int32_t i = 0; i < n; ++i)
       if (rs[i]) {
         node->mode[i] = rs[i]->boxed() ? PMode::Box : PMode::Raw;
@@ -315,7 +333,7 @@ struct Compiler {
     return node;
   }
 
-  Node* c_cond(Ctx* c, Value clauses) {
+  Node* c_cond(Ctx* c, Value clauses, bool path) {
     int32_t n = 0;
     for (Value l = clauses; consp(l); l = XCDR(l)) ++n;
     auto* node = A(c).make<NCond>(NCond{{NCond::run}, n, A(c).array<Node*>(n), A(c).array<Node*>(n)});
@@ -327,19 +345,26 @@ struct Compiler {
         wrong_type(Qlistp, cl);
       }
       node->tests[i] = compile(c, XCAR(cl));
+      exit_ok = path;
       node->bodies[i] = consp(XCDR(cl)) ? body(c, XCDR(cl)) : nullptr;
+      exit_ok = false;
     }
     return node;
   }
 
-  Node* c_condition_case(Ctx* c, Value args) {
+  Node* c_condition_case(Ctx* c, Value args, bool path) {
     Value var = car(args);
     check_symbol(var);
     Value bodyform = car(cdr(args));
     Value hs = cdr(cdr(args));
     auto* node = A(c).make<NCondCase>();
     node->ev = NCondCase::run;
+    // (a :success handler runs after the body: a local exit must not pass it)
+    bool success = false;
+    for (Value l = hs; consp(l); l = XCDR(l)) if (consp(XCAR(l)) && XCAR(XCAR(l)) == Qksuccess) success = true;
+    exit_ok = path && !success;
     node->body = compile(c, bodyform);
+    exit_ok = false;
     node->slot = -1;
     node->var = K(c, var);
     VarRoot* root = nullptr;
@@ -364,7 +389,9 @@ struct Compiler {
       if (cond == Qksuccess) { node->success = body(c, cdr(h)); continue; }
       conds.push_back(cond);
       specs = cons(cond, specs);
+      exit_ok = path;
       bodies.push_back(body(c, cdr(h)));
+      exit_ok = false;
     }
     node->specs = K(c, specs);
     node->nh = int32_t(conds.size());
@@ -651,8 +678,12 @@ struct Compiler {
     for (Value l = args; consp(l); l = XCDR(l)) ++n;
     if (symbolp(head)) {
       auto& in = inlines();
-      auto it = in.find(head.bits);
-      if (it != in.end() && xsymbol(head)->function == it->second.fn &&
+      // (`not' is an alias of `null' once subr.el is loaded: inlined as what it names.
+      // Any other alias may be pointed elsewhere later, and is looked up when it is called.)
+      Value named = head;
+      if (head == Q<"not"> && xsymbol(head)->function == Q<"null">) named = Q<"null">;
+      auto it = in.find(named.bits);
+      if (it != in.end() && xsymbol(named)->function == it->second.fn &&
           (it->second.arity < 0 || it->second.arity == n)) {
         if (Node* r = it->second.make(*this, c, args, n)) return r;
       }
@@ -724,6 +755,9 @@ struct Compiler {
   // backtrace; elispp does it for those that contain a call (anything else
   // cannot observe the frame).
   Node* compile(Ctx* c, Value form) {
+    // what FORM's own compilation makes of exit_ok is its own: the next form
+    // beside it starts from what the form around them set
+    struct Keep { bool& at; bool was; ~Keep() { at = was; } } keep{exit_ok, exit_ok};
     if (consp(form) && symbolp(XCAR(form)) && !(XCAR(form) == Qquote) && !(XCAR(form) == Qfunction)) {
       Value fn = xsymbol(XCAR(form))->function;
       if (subrp(fn) && xsubr(fn)->max_args == UNEVALLED) [[unlikely]] {
@@ -738,6 +772,10 @@ struct Compiler {
   Node* compile_form(Ctx* c, Value form) {
     const bool top = expand_now > 0;
     expand_now = 0;
+    // PATH: a local throw may be this form, or be in the parts of it that
+    // pass one on (nodes.hpp local_exit).  Nothing else of it may.
+    const bool path = exit_ok;
+    exit_ok = false;
     for (;;) {
       if (symbolp(form)) return var_ref(c, form);
       if (!consp(form)) return konst(c, form);
@@ -751,11 +789,12 @@ struct Compiler {
           return konst(c, XCAR(args));
         }
         if (head == Qfunction) return c_function(c, args);
-        if (head == S.progn || head == S.inline_) return body(c, args, false);
+        if (head == S.progn || head == S.inline_) { exit_ok = path; return body(c, args, false); }
         if (head == S.if_) {
           int64_t n = list_length(args);
           if (n < 2) xsignal2(Qwrong_number_of_arguments, S.if_, make_fixnum(n));
           Node* cn = compile(c, XCAR(args));
+          exit_ok = path;
           Node* tn = compile(c, XCAR(XCDR(args)));
           Node* en = body(c, XCDR(XCDR(args)));
           return A(c).make<NIf>(NIf{{NIf::run}, cn, tn, en});
@@ -781,51 +820,106 @@ struct Compiler {
               if (!(k & 1) && (slow = XCDR(slow)) == XCDR(b)) bad = true;
             if (bad) return deferred(c, form);
           }
-          return c_let(c, args, head == S.letstar);
+          return c_let(c, args, head == S.letstar, path);
         }
-        if (head == S.cond) return c_cond(c, args);
+        if (head == S.cond) return c_cond(c, args, path);
         if (head == S.and_) {
           if (nilp(args)) return konst(c, Qt);
           auto* n = A(c).make<NAnd>();
           n->ev = NAnd::run;
-          n->xs = nodes(c, args, &n->n);
+          n->xs = nodes(c, args, &n->n, path);
           return n;
         }
         if (head == S.or_) {
           if (nilp(args)) return konst(c, Qnil);
           auto* n = A(c).make<NOr>();
           n->ev = NOr::run;
-          n->xs = nodes(c, args, &n->n);
+          n->xs = nodes(c, args, &n->n, path);
           return n;
         }
         if (head == S.while_) {
           if (!consp(args)) xsignal2(Qwrong_number_of_arguments, S.while_, make_fixnum(0));
           Node* cn = compile(c, XCAR(args));
+          exit_ok = path;
           Node* bn = body(c, XCDR(args));
-          return A(c).make<NWhile>(NWhile{{NWhile::run}, cn, bn});
+          return A(c).make<NWhile>(NWhile{{path ? NWhile::run_exit : NWhile::run}, cn, bn});
         }
         if (head == S.prog1) {
           if (!consp(args)) xsignal2(Qwrong_number_of_arguments, S.prog1, make_fixnum(0));
           Node* a = compile(c, XCAR(args));
+          exit_ok = path;
           Node* b = body(c, XCDR(args));
           return A(c).make<NProg1>(NProg1{{NProg1::run}, a, b});
         }
         if (head == S.catch_) {
           Node* t = compile(c, car(args));
-          Node* b = body(c, cdr(args));
-          return A(c).make<NCatch>(NCatch{{NCatch::run}, t, b});
+          // a tag that is written out: throws to it from its own body can be local exits.
+          // So can those of a `cl-block' as eager macroexpansion leaves it: its tag is a
+          // fresh cons in a variable nothing else names, (let ((--cl-block-NAME-- (cons ...))) (catch --cl-block-NAME-- ...))
+          Value tagf = car(args);
+          VarRoot* tagvar = nullptr;
+          if (symbolp(tagf) && !nilp(tagf) && symbol_name(tagf).starts_with("--cl-block-"))
+            if (auto b = resolve(c, tagf)) tagvar = b->root;
+          const bool known = tagvar || (consp(tagf) && XCAR(tagf) == Qquote && consp(XCDR(tagf)) && symbolp(XCAR(XCDR(tagf))));
+          if (!known) return A(c).make<NCatch>(NCatch{{NCatch::run}, t, body(c, cdr(args))});
+          static int32_t ids = 0;
+          const size_t base = exit_base;
+          if (!path) exit_base = exit_tags.size();   // (the catches further out are not reached from in here)
+          exit_tags.push_back({tagvar ? tagf : XCAR(XCDR(tagf)), ++ids, 0, tagvar});
+          exit_ok = true;
+          Node* b;
+          try {
+            b = body(c, cdr(args));
+          } catch (...) {
+            exit_tags.pop_back();
+            exit_base = base;
+            throw;
+          }
+          const ExitTag mine = exit_tags.back();
+          exit_tags.pop_back();
+          exit_base = base;
+          auto* node = A(c).make<NCatch>(NCatch{{NCatch::run}, t, b});
+          node->id = mine.hits ? mine.id : 0;
+          return node;
         }
         if (head == S.unwind_protect) {
           Node* b = compile(c, car(args));
           Node* u = body(c, cdr(args));
           return A(c).make<NUnwind>(NUnwind{{NUnwind::run}, b, u});
         }
-        if (head == S.condition_case) return c_condition_case(c, args);
+        if (head == S.condition_case) return c_condition_case(c, args, path);
         if (head == S.defvar) return c_defvar(c, args, false);
         if (head == S.defconst) return c_defvar(c, args, true);
         if (head == Qinteractive) return konst(c, Qnil);
-        if (head == S.save_excursion || head == S.save_restriction || head == S.save_current_buffer)
+        if (head == S.save_excursion || head == S.save_restriction || head == S.save_current_buffer) {
+          exit_ok = path;
           return c_save(c, head, args);
+        }
+        // (throw 'TAG VALUE) to a catch of that tag which is in sight
+        if (path && (head == Q<"throw"> || head == Q<"cl--block-throw">) && consp(args) && consp(XCDR(args)) &&
+            nilp(XCDR(XCDR(args)))) {
+          const Value tagf = XCAR(args);
+          VarRoot* tagvar = nullptr;
+          Value tag = Qnil;
+          bool known = false;
+          if (consp(tagf) && XCAR(tagf) == Qquote && consp(XCDR(tagf)) && symbolp(XCAR(XCDR(tagf)))) {
+            tag = XCAR(XCDR(tagf));
+            known = true;
+          } else if (symbolp(tagf) && !nilp(tagf)) {
+            if (auto b = resolve(c, tagf)) { tagvar = b->root; known = tagvar != nullptr; }
+          }
+          for (size_t i = exit_tags.size(); known && i > exit_base; --i) {
+            ExitTag& e = exit_tags[i - 1];
+            if (tagvar ? e.root == tagvar : (!e.root && e.tag == tag)) {
+              ++e.hits;
+              auto* node = A(c).make<NLocalThrow>();
+              node->ev = NLocalThrow::run;
+              node->id = e.id;
+              node->val = compile(c, XCAR(XCDR(args)));
+              return node;
+            }
+          }
+        }
         // Macro?
         Value fn = xsymbol(head)->function;
         int guard = 0;
@@ -975,16 +1069,14 @@ struct NSave : Node {
   Node* body;
   uint8_t which;
   NODE_EV(NSave)
-    Value st = save_state(n->which);
-    GcRoot keep(st);
-    Value v;
-    try {
-      v = EV(n->body, f);
-    } catch (...) {
-      restore_state(n->which, st);
-      throw;
-    }
-    restore_state(n->which, st);
+    // on the specpdl, as byte-code's is: whoever catches an exit from the body
+    // puts it back (unbind_to), and nothing here needs a C++ unwind
+    const size_t depth = specpdl.size();
+    record_unwind(n->which == 0 ? SpecBinding::UnwindExcursion
+                  : n->which == 1 ? SpecBinding::UnwindRestriction : SpecBinding::UnwindBuffer,
+                  save_state(n->which));
+    Value v = EV(n->body, f);
+    unbind_to(depth);
     return v;
   END_EV
 };
@@ -1050,7 +1142,179 @@ done:
   return head;
 }
 
+// ---------------------------------------------------------------- more inlined primitives
+// The common case of each, done here (small integers, a position that is a
+// number); anything else (floats, bignums, markers, a wrong type to complain
+// about) is the primitive's own business, called as it always was.
+Value type_of(Value v);                               // prims/data.cpp
+Value plist_get(Value plist, Value prop, Value pred);   // prims/lists.cpp
+Value hash_get(Value k, Value table, Value dflt);       // prims/hash.cpp
+Value hash_put(Value k, Value v, Value table);
+namespace inl {
+inline Value slow1(Value sym, Value a) { return funcall(sym, &a, 1); }
+inline Value slow2(Value sym, Value a, Value b) {
+  Value v[2] = {a, b};
+  return funcall(sym, v, 2);
+}
+inline Value rem(Value a, Value b) {
+  if (fixnump(a) && fixnump(b) && xfixnum(b) != 0) [[likely]] return make_fixnum(xfixnum(a) % xfixnum(b));
+  return slow2(Q<"%">, a, b);
+}
+inline Value mod_(Value a, Value b) {
+  if (fixnump(a) && fixnump(b) && xfixnum(b) != 0) [[likely]] {
+    int64_t y = xfixnum(b), r = xfixnum(a) % y;
+    return make_fixnum(r != 0 && (r < 0) != (y < 0) ? r + y : r);
+  }
+  return slow2(Q<"mod">, a, b);
+}
+inline Value quo(Value a, Value b) {
+  if (fixnump(a) && fixnump(b) && xfixnum(b) != 0) [[likely]] return make_integer(xfixnum(a) / xfixnum(b));
+  return slow2(Q<"/">, a, b);
+}
+inline Value logand_(Value a, Value b) {
+  if (fixnump(a) && fixnump(b)) [[likely]] return make_fixnum(xfixnum(a) & xfixnum(b));
+  return slow2(Q<"logand">, a, b);
+}
+inline Value logior_(Value a, Value b) {
+  if (fixnump(a) && fixnump(b)) [[likely]] return make_fixnum(xfixnum(a) | xfixnum(b));
+  return slow2(Q<"logior">, a, b);
+}
+inline Value logxor_(Value a, Value b) {
+  if (fixnump(a) && fixnump(b)) [[likely]] return make_fixnum(xfixnum(a) ^ xfixnum(b));
+  return slow2(Q<"logxor">, a, b);
+}
+inline Value ash_(Value a, Value c) {
+  if (fixnump(a) && fixnump(c)) [[likely]] {
+    int64_t x = xfixnum(a), s = xfixnum(c);
+    if (s <= 0) return make_fixnum(s <= -63 ? (x < 0 ? -1 : 0) : x >> -s);
+    if (s < 30 && x > -(int64_t(1) << 30) && x < (int64_t(1) << 30)) return make_fixnum(x * (int64_t(1) << s));
+  }
+  return slow2(Q<"ash">, a, c);
+}
+inline Value max2(Value a, Value b) {
+  if (fixnump(a) && fixnump(b)) [[likely]] return xfixnum(a) >= xfixnum(b) ? a : b;
+  return slow2(Q<"max">, a, b);
+}
+inline Value min2(Value a, Value b) {
+  if (fixnump(a) && fixnump(b)) [[likely]] return xfixnum(a) <= xfixnum(b) ? a : b;
+  return slow2(Q<"min">, a, b);
+}
+inline Value abs_(Value a) {
+  if (fixnump(a)) [[likely]] return make_integer(xfixnum(a) < 0 ? -xfixnum(a) : xfixnum(a));
+  return slow1(Q<"abs">, a);
+}
+inline Value zerop_(Value a) {
+  if (fixnump(a)) [[likely]] return boolv(xfixnum(a) == 0);
+  return slow1(Q<"zerop">, a);
+}
+inline Value natnump_(Value a) {
+  if (fixnump(a)) [[likely]] return boolv(xfixnum(a) >= 0);
+  return slow1(Q<"natnump">, a);
+}
+inline Value type_of_(Value a) { return el::type_of(a); }
+inline Value recordp_(Value a) { return boolv(recordp(a)); }
+inline Value plist_get2(Value pl, Value prop) { return el::plist_get(pl, prop, Qnil); }
+inline Value gethash2(Value k, Value h) { return el::hash_get(k, h, Qnil); }
+inline Value gethash3(Value k, Value h, Value d) { return el::hash_get(k, h, d); }
+inline Value puthash_(Value k, Value v, Value h) { return el::hash_put(k, v, h); }
+inline Value symbol_value_(Value s) { return symbolp(s) ? el::symbol_value(s) : slow1(Q<"symbol-value">, s); }
+inline Value symbol_function_(Value s) { return symbolp(s) ? xsymbol(s)->function : slow1(Q<"symbol-function">, s); }
+inline Value symbol_name_(Value s) { return symbolp(s) ? xsymbol(s)->name : slow1(Q<"symbol-name">, s); }
+inline Value fboundp_(Value s) { return symbolp(s) ? boolv(!nilp(xsymbol(s)->function)) : slow1(Q<"fboundp">, s); }
+inline Value boundp_(Value s) { return symbolp(s) ? boolv(!(find_symbol_value(s) == Qunbound)) : slow1(Q<"boundp">, s); }
+inline Value elt_(Value s, Value n) {
+  if (fixnump(n)) [[likely]] return listp(s) ? el::car(nthcdr_value(n, s)) : aref_value(s, n);
+  return slow2(Q<"elt">, s, n);
+}
+inline Value substring2(Value s, Value from) { return Fsubstring(s, from, Qnil); }
+inline Value cadr_(Value x) { return el::car(el::cdr(x)); }
+inline Value cddr_(Value x) { return el::cdr(el::cdr(x)); }
+inline Value caar_(Value x) { return el::car(el::car(x)); }
+inline Value cdar_(Value x) { return el::cdr(el::car(x)); }
+inline Value vectorp_(Value a) { return boolv(vectorp(a)); }
+inline Value floatp_(Value a) { return boolv(floatp(a)); }
+inline Value keywordp_(Value a) {
+  return boolv(symbolp(a) && !nilp(a) && xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':'));
+}
+
+// The buffer's own: where point is and what is there.
+inline Value point_() { return make_fixnum(current_buffer()->pt); }
+inline Value point_min_() { return make_fixnum(current_buffer()->begv); }
+inline Value point_max_() { return make_fixnum(current_buffer()->zv); }
+inline Value eobp_() { BufferObj* b = current_buffer(); return boolv(b->pt == b->zv); }
+inline Value bobp_() { BufferObj* b = current_buffer(); return boolv(b->pt == b->begv); }
+inline Value bolp_() { BufferObj* b = current_buffer(); return boolv(b->pt == b->begv || b->text[size_t(b->pt - 2)] == U'\n'); }
+inline Value eolp_() { BufferObj* b = current_buffer(); return boolv(b->pt == b->zv || b->text[size_t(b->pt - 1)] == U'\n'); }
+inline Value following_char_() {
+  BufferObj* b = current_buffer();
+  return make_fixnum(b->pt < b->zv ? int64_t(b->text[size_t(b->pt - 1)]) : 0);
+}
+inline Value preceding_char_() {
+  BufferObj* b = current_buffer();
+  return make_fixnum(b->pt > b->begv ? int64_t(b->text[size_t(b->pt - 2)]) : 0);
+}
+inline Value char_after0() {
+  BufferObj* b = current_buffer();
+  return b->pt < b->zv ? make_fixnum(int64_t(b->text[size_t(b->pt - 1)])) : Qnil;
+}
+inline Value char_after1(Value p) {
+  if (fixnump(p)) [[likely]] {
+    BufferObj* b = current_buffer();
+    int64_t pos = xfixnum(p);
+    return pos < b->begv || pos >= b->zv ? Qnil : make_fixnum(int64_t(b->text[size_t(pos - 1)]));
+  }
+  return slow1(Q<"char-after">, p);
+}
+inline Value char_before0() {
+  BufferObj* b = current_buffer();
+  return b->pt > b->begv ? make_fixnum(int64_t(b->text[size_t(b->pt - 2)])) : Qnil;
+}
+inline Value char_before1(Value p) {
+  if (fixnump(p)) [[likely]] {
+    BufferObj* b = current_buffer();
+    int64_t pos = xfixnum(p);
+    return pos <= b->begv || pos > b->zv ? Qnil : make_fixnum(int64_t(b->text[size_t(pos - 2)]));
+  }
+  return slow1(Q<"char-before">, p);
+}
+inline Value goto_char_(Value p) {
+  if (fixnump(p)) [[likely]] {
+    BufferObj* b = current_buffer();
+    b->pt = std::clamp(xfixnum(p), b->begv, b->zv);
+    return p;
+  }
+  return slow1(Q<"goto-char">, p);
+}
+}   // namespace inl
+
+template <Value (*F)()>
+struct NP0 : Node {
+  static Value run(Node*, Frame*) { return F(); }
+};
+template <Value (*F)()>
+Node* mk0(Compiler& C, Ctx* c, Value, int32_t) {
+  return C.A(c).make<NP0<F>>(NP0<F>{{NP0<F>::run}});
+}
+/// (gethash K H) and (gethash K H DEFAULT); (substring S FROM) and (substring S FROM TO).
+template <Value (*F2)(Value, Value), Value (*F3)(Value, Value, Value)>
+Node* mk23(Compiler& C, Ctx* c, Value args, int32_t n) {
+  if (n == 2) return mk2<F2>(C, c, args, n);
+  if (n == 3) return mk3<F3>(C, c, args, n);
+  return nullptr;
+}
+/// (char-after) and (char-after POS): one inline each.
+template <Value (*F0)(), Value (*F1)(Value)>
+Node* mk01(Compiler& C, Ctx* c, Value args, int32_t n) {
+  if (n == 0) return mk0<F0>(C, c, args, n);
+  if (n == 1) return mk1<F1>(C, c, args, n);
+  return nullptr;
+}
+
+int32_t local_exit = 0;
+Value local_exit_value = Qnil;
+
 EL_INIT_PRIO(init_compiler, 900) {
+  staticpro(&local_exit_value);
   Compiler::S = {intern("progn"), intern("inline"), intern("if"), intern("setq"), intern("let"),
                  intern("let*"), intern("cond"), intern("and"), intern("or"), intern("while"),
                  intern("prog1"), intern("catch"), intern("unwind-protect"), intern("condition-case"),
@@ -1100,6 +1364,49 @@ EL_INIT_PRIO(init_compiler, 900) {
   reg("length", 1, mk1<inl::length>);
   reg("identity", 1, mk1<identity>);
   reg("get", 2, mk2<get_>);
+  reg("%", 2, mk2<rem>);
+  reg("mod", 2, mk2<mod_>);
+  reg("/", 2, mk2<quo>);
+  reg("logand", 2, mk2<logand_>);
+  reg("logior", 2, mk2<logior_>);
+  reg("logxor", 2, mk2<logxor_>);
+  reg("ash", 2, mk2<ash_>);
+  reg("max", 2, mk2<max2>);
+  reg("min", 2, mk2<min2>);
+  reg("abs", 1, mk1<abs_>);
+  reg("zerop", 1, mk1<zerop_>);
+  reg("natnump", 1, mk1<natnump_>);
+  reg("cadr", 1, mk1<cadr_>);
+  reg("cddr", 1, mk1<cddr_>);
+  reg("caar", 1, mk1<caar_>);
+  reg("cdar", 1, mk1<cdar_>);
+  reg("vectorp", 1, mk1<vectorp_>);
+  reg("floatp", 1, mk1<floatp_>);
+  reg("keywordp", 1, mk1<keywordp_>);
+  reg("type-of", 1, mk1<type_of_>);
+  reg("recordp", 1, mk1<recordp_>);
+  reg("plist-get", 2, mk2<plist_get2>);
+  reg("gethash", -1, mk23<gethash2, gethash3>);
+  reg("puthash", 3, mk3<puthash_>);
+  reg("symbol-value", 1, mk1<symbol_value_>);
+  reg("symbol-function", 1, mk1<symbol_function_>);
+  reg("symbol-name", 1, mk1<symbol_name_>);
+  reg("fboundp", 1, mk1<fboundp_>);
+  reg("boundp", 1, mk1<boundp_>);
+  reg("elt", 2, mk2<elt_>);
+  reg("substring", -1, mk23<substring2, Fsubstring>);
+  reg("point", 0, mk0<point_>);
+  reg("point-min", 0, mk0<point_min_>);
+  reg("point-max", 0, mk0<point_max_>);
+  reg("eobp", 0, mk0<eobp_>);
+  reg("bobp", 0, mk0<bobp_>);
+  reg("bolp", 0, mk0<bolp_>);
+  reg("eolp", 0, mk0<eolp_>);
+  reg("following-char", 0, mk0<following_char_>);
+  reg("preceding-char", 0, mk0<preceding_char_>);
+  reg("char-after", -1, mk01<char_after0, char_after1>);
+  reg("char-before", -1, mk01<char_before0, char_before1>);
+  reg("goto-char", 1, mk1<goto_char_>);
 }
 
 bool is_toplevel_special(Value sym) {
@@ -1187,6 +1494,7 @@ Code* ensure_compiled(Value fn) {
   Value* s = c->slots();
   if (c->size < 3) xsignal1(Qinvalid_function, fn);
   if (stringp(s[CLOSURE_CODE])) return compile_bytecode(fn);
+  Barrier compiling_now;   // (macros run in here, and what they signal is caught in here)
   Value env = s[CLOSURE_CONSTANTS];
   // Re-entered while compiling this very function (a macro used in its own
   // implementation, e.g. backquote): run a version that expands macros only
@@ -1230,9 +1538,13 @@ Value call_closure(Value fn, Value* args, int64_t n, bool in_place) {
     size_t mark = temp_codes.size();
     Code* code = ensure_compiled(fn);
     // Keep a re-entrant temporary alive for the duration of this call.
-    Value r = invoke_code(code, c->ncaps() ? c->caps() : code->own_caps.data(), args, n, fn, in_place);
-    if (temp_codes.size() > mark) temp_codes.resize(mark);
-    return r;
+    if (temp_codes.size() > mark) {
+      Barrier kept;   // (it is let go of below)
+      Value r = invoke_code(code, c->ncaps() ? c->caps() : code->own_caps.data(), args, n, fn, in_place);
+      temp_codes.resize(mark);
+      return r;
+    }
+    return invoke_code(code, c->ncaps() ? c->caps() : code->own_caps.data(), args, n, fn, in_place);
   }
   Code* code = xcode(c->code);
   return invoke_code(code, c->ncaps() ? c->caps() : code->own_caps.data(), args, n, fn, in_place);
@@ -1312,6 +1624,7 @@ bool eval_in_recorded_call(Value exp, Value base, Value* out) {
 }
 
 Value eval_lazy_call(NCallSym* n, Frame* f, Value fn) {
+  Barrier slow_path;   // autoloads, macros expanded at the call: C++ with things of its own
   Value sym = n->sym;
   for (int guard = 0;; ++guard) {
     if (guard > 100) xsignal1(Qcyclic_function_indirection, sym);
@@ -1375,6 +1688,7 @@ Value eval_lazy_call(NCallSym* n, Frame* f, Value fn) {
 
 // ---------------------------------------------------------------- top level
 Value compile_deferred(NDeferred* n) {
+  Barrier compiling_now;
   Code* code = new Code;
   Value cv = make_native(PVec::Other, code);
   GcRoot keep(cv);
@@ -1464,6 +1778,7 @@ Value compile_and_eval(Value form, Value lexical) {
   Value cv = make_native(PVec::Other, code);
   GcRoot keep(cv);
   {
+    Barrier compiling_now;
     Compiler C;
     C.expand_now = 1;
     Ctx ctx{nullptr, code, !nilp(lexical), {}, {}, {}};

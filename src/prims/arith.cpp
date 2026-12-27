@@ -138,6 +138,25 @@ int arith_cmp(Value a, Value b) {
 
 static Value arith_many(Op op, Rest args) {
   if (args.n == 0) return make_fixnum(op == MUL ? 1 : 0);
+  // (+ a b c ...) of small integers, as nearly all are: the tagged words add
+  // and subtract as they are; the first that is no fixnum, or an overflow,
+  // goes on below from where this stopped.
+  if (args.n >= 2 && fixnump(args[0]) && (op == ADD || op == SUB)) {
+    int64_t acc = int64_t(args[0].bits);
+    int64_t i = 1;
+    for (; i < args.n; ++i) {
+      const Value v = args[i];
+      int64_t r;
+      if (!fixnump(v) || (op == ADD ? __builtin_add_overflow(acc, int64_t(v.bits), &r)
+                                    : __builtin_sub_overflow(acc, int64_t(v.bits), &r)))
+        break;
+      acc = r;
+    }
+    if (i == args.n) return Value{uint64_t(acc)};
+    Value rest = Value{uint64_t(acc)};
+    for (; i < args.n; ++i) rest = arith2(op, rest, args[i]);
+    return rest;
+  }
   Value acc = check_number(args[0]);
   if (args.n == 1) {
     if (op == SUB) return arith_neg(acc);

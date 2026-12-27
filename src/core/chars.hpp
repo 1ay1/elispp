@@ -46,6 +46,42 @@ inline void append_char(std::string& s, int64_t c) {
   s.append(reinterpret_cast<char*>(buf), n);
 }
 
+// N characters at T in the internal encoding: how many bytes, and the bytes
+// themselves written at O (returns where they end). ASCII, which is most of
+// any file, goes sixteen characters at a step.
+inline size_t chars_bytes(const char32_t* t, size_t n) {
+  size_t bytes = n, i = 0;
+  while (i < n) {
+    while (i + 16 <= n) {
+      char32_t any = 0;
+      for (size_t k = 0; k < 16; ++k) any |= t[i + k];
+      if (any >= 0x80) break;
+      i += 16;
+    }
+    for (const size_t end = i + 16 < n ? i + 16 : n; i < end; ++i)
+      if (t[i] >= 0x80) bytes += size_t(char_bytes(int64_t(t[i]))) - 1;
+  }
+  return bytes;
+}
+inline uint8_t* chars_encode(const char32_t* t, size_t n, uint8_t* o) {
+  size_t i = 0;
+  while (i < n) {
+    while (i + 16 <= n) {
+      char32_t any = 0;
+      for (size_t k = 0; k < 16; ++k) any |= t[i + k];
+      if (any >= 0x80) break;
+      for (size_t k = 0; k < 16; ++k) o[k] = uint8_t(t[i + k]);
+      o += 16;
+      i += 16;
+    }
+    for (const size_t end = i + 16 < n ? i + 16 : n; i < end; ++i) {
+      if (t[i] < 0x80) *o++ = uint8_t(t[i]);
+      else o += char_string(int64_t(t[i]), o);
+    }
+  }
+  return o;
+}
+
 // Decode one char from a multibyte string; advances *len.
 inline int64_t string_char(const uint8_t* p, int* len) {
   uint8_t c = p[0];

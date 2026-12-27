@@ -106,7 +106,7 @@ struct Subr : VecLike {
   SubrFn fn;
   const char* name;
   int16_t min_args, max_args;
-  uint32_t pad;
+  uint32_t barrier;   // 1: its C++ frames must be unwound, not jumped over (runtime.hpp, jumps); 0 for the few that hold nothing
   Value sym;
 };
 
@@ -169,6 +169,10 @@ void* gc_alloc(size_t bytes);   // 16-byte aligned, zeroed
 Value cons(Value a, Value d);
 Value make_float(double d);
 Value make_string(std::string_view bytes, bool multibyte);
+// A then B as one string of NCHARS characters: copied once, not counted again.
+Value make_string_joined(std::string_view a, std::string_view b, int64_t nchars, bool multibyte);
+// NBYTES bytes (NCHARS characters) the caller writes at *DATA before anything else runs.
+Value make_string_raw(size_t nbytes, int64_t nchars, bool multibyte, uint8_t** data);
 Value make_unibyte_string(std::string_view bytes);
 Value make_string_auto(std::string_view utf8);      // multibyte iff non-ASCII
 Value make_vector(int64_t n, Value init);

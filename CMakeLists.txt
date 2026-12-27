@@ -65,6 +65,13 @@ endif()
 if(ELISPP_NATIVE)
   list(APPEND ELISPP_OPT -march=native)
 endif()
+# The distributions' compilers put a stack canary in every function with an
+# array (the evaluator's argument buffers, the readers): about 2 % of the
+# engine's instructions. Off for whoever wants them back.
+option(ELISPP_NO_STACK_PROTECTOR "Compile the engine without stack canaries (-fno-stack-protector)" OFF)
+if(ELISPP_NO_STACK_PROTECTOR AND NOT MSVC)
+  list(APPEND ELISPP_OPT -fno-stack-protector)
+endif()
 
 # ------------------------------------------------------------ the engine
 file(GLOB_RECURSE ELISPP_SRC CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/*.cpp)

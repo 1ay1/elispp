@@ -637,6 +637,8 @@ EL_INIT(init_data) {
   DEFUN("cons", (Value a, Value b) -> Value { return cons(a, b); });
   DEFUN("nthcdr", (Value n, Value l) -> Value { return nthcdr_value(n, l); });
   DEFUN("nth", (Value n, Value l) -> Value { return nth_value(n, l); });
+  // (nothing in their frames: a type error caught by condition-case may jump; runtime.hpp)
+  for (const char* plain : {"car", "cdr", "car-safe", "cdr-safe", "nth", "nthcdr"}) xsubr(xsymbol(intern(plain))->function)->barrier = 0;
   DEFUN("memq", (Value x, Value l) -> Value { return memq_value(x, l); });
   DEFUN("assq", (Value x, Value l) -> Value { return assq_value(x, l); });
 

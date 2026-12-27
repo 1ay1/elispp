@@ -13,6 +13,14 @@
 // entries on the shared handler stack, resumed after a C++ exception
 // unwinds back into this frame.
 #include <memory>
+#include <exception>
+#include <utility>
+#if !defined(ELISPP_NO_JIT) && defined(__x86_64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__))
+#  define ELISPP_JIT 1
+#  include <sys/mman.h>
+#else
+#  define ELISPP_JIT 0
+#endif
 #include "compiler/nodes.hpp"
 #include "compiler/vm_host.hpp"
 #include "editor/buffer.hpp"
@@ -63,10 +71,40 @@ struct Insn {
 };
 static_assert(sizeof(Insn) == 16);
 
+// Fused instructions. Half of what byte-code does is fetch an operand and
+// then use it, or compare and then branch on the answer: two trips through
+// the dispatch, and for a comparison a t or nil made only to be tested. So
+// decode() marks the first of such a pair (Insn::prim, on an op that is no
+// Bprim) and the loop does both at once and goes on two further. The second
+// stays what it was: a jump into it finds it, and whatever the fast case
+// does not cover (a float, a bignum, a symbol with position) is left to the
+// two as written.
+enum Fused : uint16_t {
+  F_NONE = 0,
+  F_SS, F_SC, F_CS,                         // stack-ref stack-ref | stack-ref constant | constant stack-ref
+  F_S_GIN, F_S_GINN,                        // stack-ref, goto-if-nil | goto-if-not-nil
+  F_S_CAR, F_S_CDR, F_S_ADD1, F_S_SUB1,     // stack-ref, car | cdr | 1+ | 1-
+  F_C_PLUS, F_C_DIFF,                       // constant, + | -
+  F_LSS_GIN, F_LSS_GINN, F_GTR_GIN, F_GTR_GINN, F_LEQ_GIN, F_LEQ_GINN, F_GEQ_GIN, F_GEQ_GINN,
+  F_NUMEQ_GIN, F_NUMEQ_GINN, F_EQ_GIN, F_EQ_GINN,
+  F_CONSP_GIN, F_CONSP_GINN, F_STRINGP_GIN, F_STRINGP_GINN, F_SYMBOLP_GIN, F_SYMBOLP_GINN,
+  F_LISTP_GIN, F_LISTP_GINN,
+  // three and four at once: (setq i (1+ i)), (setq l (cdr l)), (+ a b), (< i n) and its branch
+  F_S_GINEP, F_S_GINNEP, F_C_MULT, F_S_ADD1_SET, F_S_SUB1_SET, F_S_CDR_SET, F_SS_PLUS, F_SS_DIFF, F_SC_PLUS, F_SC_DIFF, F_SS_LSS_GIN, F_SS_LSS_GINN, F_SS_GTR_GIN, F_SS_GTR_GINN, F_SS_LEQ_GIN, F_SS_LEQ_GINN, F_SS_GEQ_GIN, F_SS_GEQ_GINN, F_SS_NUMEQ_GIN, F_SS_NUMEQ_GINN, F_SS_EQ_GIN, F_SS_EQ_GINN, F_SC_LSS_GIN, F_SC_LSS_GINN, F_SC_GTR_GIN, F_SC_GTR_GINN, F_SC_LEQ_GIN, F_SC_LEQ_GINN, F_SC_GEQ_GIN, F_SC_GEQ_GINN, F_SC_NUMEQ_GIN, F_SC_NUMEQ_GINN, F_SC_EQ_GIN, F_SC_EQ_GINN,
+  // ... and what the byte compiler's own run, font-lock and indentation do most after those
+  F_CC, F_S_CALL, F_C_CALL, F_S_CARSAFE, F_DUP_GIN, F_DUP_GINN, F_SET_GOTO, F_DUP_SET, F_DISCARD_C, F_CAR_C, F_C_EQ_GIN, F_C_EQ_GINN, F_S_CONSP_GIN, F_S_CONSP_GINN,
+  F_COUNT
+};
+
 struct BcProgram {
   std::vector<Insn> insns;
   std::vector<uint32_t> byte_to_insn;   // for `switch' jump tables (byte offsets)
   bool linked = false;
+  uint32_t nclosed = 0;                 // its first constants are each closure's own (make-closure): how many
+  std::vector<void*> native;            // per instruction: its machine code, where the interpreter may enter it (jit.inc)
+  uint32_t heat = 0;                    // runs and loop turns so far, until it is compiled
+  uint32_t misses = 0;                  // times its machine code met what it leaves to the interpreter
+  bool jit_generic = false;             // compiled for numbers of any kind (it met floats): arithmetic never leaves
 };
 
 // ------------------------------------------------------------ primitive ops
@@ -114,7 +152,10 @@ static Subr* subr_insert = nullptr;
   Known& k = known[(sym.bits >> 4) & 7];
   if (k.sym == sym.bits && k.subr) {
     SubrFrame bt(sym, args, n);
-    return k.subr->fn(args, n);
+    c_barrier += k.subr->barrier;
+    Value r = k.subr->fn(args, n);
+    c_barrier -= k.subr->barrier;
+    return r;
   }
   static std::unordered_map<uint64_t, Subr*> prims;
   Subr*& s = prims[sym.bits];
@@ -126,7 +167,10 @@ static Subr* subr_insert = nullptr;
     s = xsubr(o);
   }
   SubrFrame bt(sym, args, n);
-  return s->fn(args, n);
+  c_barrier += s->barrier;
+  Value r = s->fn(args, n);
+  c_barrier -= s->barrier;
+  return r;
 }
 
 static void init_prim_table() {
@@ -143,6 +187,60 @@ static void init_prim_table() {
 
 // ------------------------------------------------------------ decoding
 [[noreturn]] static void bad_bytecode(const char* why) { error("Invalid byte code: %s", why); }
+
+static void fuse(BcProgram& prog) {
+  static const bool off = std::getenv("ELISPP_NO_FUSE") != nullptr;
+  if (off) return;
+  auto& v = prog.insns;
+  for (size_t i = 0; i + 1 < v.size(); ++i) {
+    const uint8_t a = v[i].op, b = v[i + 1].op;
+    const bool gin = b == Bgotoifnil, ginn = b == Bgotoifnonnil;
+    uint16_t f = F_NONE;
+    int len = 2;
+    if (a == Bstack_ref && i + 2 < v.size()) {
+      const uint8_t c = v[i + 2].op;
+      const uint8_t d = i + 3 < v.size() ? v[i + 3].op : 0;
+      const bool operand2 = b == Bstack_ref || b == Bconstant;
+      if (operand2 && (d == Bgotoifnil || d == Bgotoifnonnil)) {
+        const uint16_t k = c == Blss ? F_SS_LSS_GIN : c == Bgtr ? F_SS_GTR_GIN : c == Bleq ? F_SS_LEQ_GIN : c == Bgeq ? F_SS_GEQ_GIN
+                           : c == Beqlsign ? F_SS_NUMEQ_GIN : c == Beq ? F_SS_EQ_GIN : F_NONE;
+        if (k) f = uint16_t(k + (b == Bconstant ? F_SC_LSS_GIN - F_SS_LSS_GIN : 0) + (d == Bgotoifnonnil ? 1 : 0)), len = 4;
+      }
+      if (!f && operand2 && (c == Bplus || c == Bdiff))
+        f = b == Bstack_ref ? (c == Bplus ? F_SS_PLUS : F_SS_DIFF) : (c == Bplus ? F_SC_PLUS : F_SC_DIFF), len = 3;
+      if (!f && c == Bstack_set && (b == Badd1 || b == Bsub1 || b == Bcdr))
+        f = b == Badd1 ? F_S_ADD1_SET : b == Bsub1 ? F_S_SUB1_SET : F_S_CDR_SET, len = 3;
+      if (!f && b == Bconsp && (c == Bgotoifnil || c == Bgotoifnonnil)) f = c == Bgotoifnil ? F_S_CONSP_GIN : F_S_CONSP_GINN, len = 3;
+    }
+    if (!f && a == Bconstant && b == Beq && i + 2 < v.size() && (v[i + 2].op == Bgotoifnil || v[i + 2].op == Bgotoifnonnil))
+      f = v[i + 2].op == Bgotoifnil ? F_C_EQ_GIN : F_C_EQ_GINN, len = 3;
+    if (f) {
+    } else if (a == Bstack_ref) {
+      f = b == Bstack_ref ? F_SS : b == Bconstant ? F_SC : gin ? F_S_GIN : ginn ? F_S_GINN
+          : b == Bgotoifnilelsepop ? F_S_GINEP : b == Bgotoifnonnilelsepop ? F_S_GINNEP
+          : b == Bcar ? F_S_CAR : b == Bcdr ? F_S_CDR : b == Badd1 ? F_S_ADD1 : b == Bsub1 ? F_S_SUB1
+          : b == Bcall ? F_S_CALL : b == Bcar_safe ? F_S_CARSAFE : F_NONE;
+    } else if (a == Bconstant) {
+      f = b == Bstack_ref ? F_CS : b == Bplus ? F_C_PLUS : b == Bdiff ? F_C_DIFF : b == Bmult ? F_C_MULT : b == Bconstant ? F_CC : b == Bcall ? F_C_CALL : F_NONE;
+    } else if (a == Bdup && (gin || ginn || b == Bstack_set)) {
+      f = gin ? F_DUP_GIN : ginn ? F_DUP_GINN : F_DUP_SET;
+    } else if (a == Bstack_set && b == Bgoto) {
+      f = F_SET_GOTO;
+    } else if (a == Bdiscard && b == Bconstant) {
+      f = F_DISCARD_C;
+    } else if (a == Bcar && b == Bconstant) {
+      f = F_CAR_C;
+    } else if (gin || ginn) {
+      const uint16_t k = a == Blss ? F_LSS_GIN : a == Bgtr ? F_GTR_GIN : a == Bleq ? F_LEQ_GIN : a == Bgeq ? F_GEQ_GIN
+                         : a == Beqlsign ? F_NUMEQ_GIN : a == Beq ? F_EQ_GIN : a == Bconsp ? F_CONSP_GIN
+                         : a == Bstringp ? F_STRINGP_GIN : a == Bsymbolp ? F_SYMBOLP_GIN : a == Blistp ? F_LISTP_GIN : F_NONE;
+      if (k) f = uint16_t(k + (ginn ? 1 : 0));
+    }
+    if (!f) continue;
+    v[i].prim = f;
+    i += size_t(len - 1);   // (the rest are part of this one: none starts a group of its own)
+  }
+}
 
 static std::shared_ptr<BcProgram> decode(Value code_string) {
   String* s = xstring(code_string);
@@ -210,6 +308,7 @@ static std::shared_ptr<BcProgram> decode(Value code_string) {
     if (target > n || prog->byte_to_insn[target] == UINT32_MAX) bad_bytecode("bad jump target");
     prog->insns[i].arg = prog->byte_to_insn[target];
   }
+  fuse(*prog);
   return prog;
 }
 
@@ -226,6 +325,7 @@ struct BcHandler {
   Code* code;
   Value* frame_top;
   size_t nframes;
+  uint32_t barrier;     // c_barrier when it was pushed
 };
 
 // A bytecode->bytecode call that stays inside the interpreter loop.
@@ -236,6 +336,9 @@ struct InlineFrame {
   Value* frame_top;     // caller's vm_sp
 };
 
+// The runs live now, innermost first. A jump over a run (runtime.hpp) skips
+// its destructor: vm_release_runs gives the vectors' memory back first.
+void* vm_run_top = nullptr;
 struct VmState {
   Code* code;
   uint32_t pc;
@@ -243,7 +346,20 @@ struct VmState {
   Value* frame_top;
   std::vector<InlineFrame> frames;
   std::vector<BcHandler> hs;
+  JumpPoint* jp = nullptr;   // where a jump to one of `hs' lands: in NBytecode::run
+  void* prev;
+  VmState() : prev(vm_run_top) { vm_run_top = this; }
+  ~VmState() { vm_run_top = prev; }
+  VmState(const VmState&) = delete;
 };
+void vm_release_runs(void* mark) {
+  while (vm_run_top && vm_run_top != mark) {
+    VmState* s = static_cast<VmState*>(vm_run_top);
+    vm_run_top = s->prev;
+    std::vector<InlineFrame>().swap(s->frames);
+    std::vector<BcHandler>().swap(s->hs);
+  }
+}
 
 struct NBytecode : Node {
   Code* code;
@@ -277,6 +393,7 @@ static void resume_at(VmState& st, size_t i, Value v) {
   handlers.resize(h.ghand);
   bt_top = h.bt;
   lisp_eval_depth = h.depth;
+  c_barrier = h.barrier;
   vm_sp = h.frame_top;
   st.code = h.code;
   st.frame_top = h.frame_top;
@@ -286,10 +403,34 @@ static void resume_at(VmState& st, size_t i, Value v) {
 }
 
 static void* dispatch[256];
+static void* fused_dispatch[F_COUNT];
 static Value vm_throw_subr = Qnil;   // `throw', for the VM's in-run catch path
+#include "compiler/jit.inc"
+static inline void* plain_label(const Insn& in) { return in.prim && in.op != Bprim ? fused_dispatch[in.prim] : dispatch[in.op]; }
 static void link(BcProgram& P) {
-  for (Insn& in : P.insns) in.label = dispatch[in.op];
+  for (Insn& in : P.insns) in.label = plain_label(in);
   P.linked = true;
+#if ELISPP_JIT
+  // Where its loops come round, and where it starts if it starts with a long
+  // plain stretch, the interpreter counts (op_warm): a function that gets
+  // there often enough is compiled. (Counting costs a dispatch each time:
+  // not at the start of every function.)
+  if (jit::usable() && P.insns.size() >= size_t(jit::min_run)) {
+    size_t run = 0;
+    while (run < P.insns.size() && run < 12 && jit::Compiler::plain_op(P.insns[run].op) && !jit::Compiler::is_jump(P.insns[run].op)) ++run;
+    if (run >= 12 || jit::hot <= 2) P.insns[0].label = jit::warm_label;
+    for (size_t i = 0; i < P.insns.size(); ++i) {
+      const Insn& in = P.insns[i];
+      if (jit::Compiler::is_jump(in.op) && in.arg <= i) P.insns[in.arg].label = jit::warm_label;
+    }
+  }
+#endif
+}
+
+// Back to the interpreter alone.
+[[maybe_unused]] static void unjit(BcProgram& P) {
+  for (size_t i = 0; i < P.native.size(); ++i) if (P.native[i]) P.insns[i].label = plain_label(P.insns[i]);
+  P.native.clear();
 }
 
 static Value exec(VmState& st) {
@@ -311,12 +452,31 @@ static Value exec(VmState& st) {
 #define TOP (*sp)
 #define PUSH(v) (*++sp = (v))
 #define POP (*sp--)
+#ifdef ELISPP_OPSTAT   // which pairs of instructions follow each other most: what to fuse next
+  static uint64_t opstat[256][256];
+  static uint8_t opprev = 0;
+  static struct OpstatDump { ~OpstatDump() {
+    std::vector<std::pair<uint64_t, int>> all; uint64_t total = 0;
+    for (int a = 0; a < 256; ++a) for (int b = 0; b < 256; ++b) if (opstat[a][b]) { all.push_back({opstat[a][b], a * 256 + b}); total += opstat[a][b]; }
+    std::sort(all.rbegin(), all.rend());
+    fprintf(stderr, "opstat: %llu dispatches\n", (unsigned long long)total);
+    for (size_t i = 0; i < all.size() && i < 45; ++i) fprintf(stderr, "  %5.2f%%  %3d -> %3d\n", 100.0 * double(all[i].first) / double(total), all[i].second / 256, all[i].second % 256);
+  } } opstat_dump;
+#define OPCOUNT (++opstat[opprev][ip->op], opprev = ip->op)
+#define NEXT { ++ip; OPCOUNT; goto* ip->label; }
+#define DISPATCH { OPCOUNT; goto* ip->label; }
+#else
 #define NEXT goto*(++ip)->label
 #define DISPATCH goto* ip->label
+#endif
 
   static bool init = false;
   if (!init) [[unlikely]] {
     vm_throw_subr = xsymbol(Q<"throw">)->function;
+#if ELISPP_JIT
+    jit::entry_label = &&op_jit;
+    jit::warm_label = &&op_warm;
+#endif
     for (auto& d : dispatch) d = &&op_bad;
     dispatch[Bstack_ref] = &&op_stack_ref;
     dispatch[Bvarref] = &&op_varref;
@@ -409,12 +569,195 @@ static Value exec(VmState& st) {
     dispatch[Jop2 + VmHost::GetEl] = &&op_host_get_el;
     dispatch[Jop1 + VmHost::Inc] = &&op_host_inc;
     dispatch[Jop1 + VmHost::Dec] = &&op_host_dec;
+#define FUSED(name) fused_dispatch[F_##name] = &&f_##name
+    FUSED(SS); FUSED(SC); FUSED(CS); FUSED(S_GIN); FUSED(S_GINN); FUSED(S_CAR); FUSED(S_CDR); FUSED(S_ADD1); FUSED(S_SUB1);
+    FUSED(C_PLUS); FUSED(C_DIFF);
+    FUSED(LSS_GIN); FUSED(LSS_GINN); FUSED(GTR_GIN); FUSED(GTR_GINN); FUSED(LEQ_GIN); FUSED(LEQ_GINN); FUSED(GEQ_GIN); FUSED(GEQ_GINN);
+    FUSED(NUMEQ_GIN); FUSED(NUMEQ_GINN); FUSED(EQ_GIN); FUSED(EQ_GINN);
+    FUSED(CONSP_GIN); FUSED(CONSP_GINN); FUSED(STRINGP_GIN); FUSED(STRINGP_GINN); FUSED(SYMBOLP_GIN); FUSED(SYMBOLP_GINN);
+    FUSED(LISTP_GIN); FUSED(LISTP_GINN);
+    FUSED(CC); FUSED(S_CALL); FUSED(C_CALL); FUSED(S_CARSAFE); FUSED(DUP_GIN); FUSED(DUP_GINN); FUSED(SET_GOTO); FUSED(DUP_SET); FUSED(DISCARD_C); FUSED(CAR_C); FUSED(C_EQ_GIN); FUSED(C_EQ_GINN); FUSED(S_CONSP_GIN); FUSED(S_CONSP_GINN);
+    FUSED(S_GINEP); FUSED(S_GINNEP); FUSED(C_MULT); FUSED(S_ADD1_SET); FUSED(S_SUB1_SET); FUSED(S_CDR_SET); FUSED(SS_PLUS); FUSED(SS_DIFF); FUSED(SC_PLUS); FUSED(SC_DIFF); FUSED(SS_LSS_GIN); FUSED(SS_LSS_GINN); FUSED(SS_GTR_GIN); FUSED(SS_GTR_GINN); FUSED(SS_LEQ_GIN); FUSED(SS_LEQ_GINN); FUSED(SS_GEQ_GIN); FUSED(SS_GEQ_GINN); FUSED(SS_NUMEQ_GIN); FUSED(SS_NUMEQ_GINN); FUSED(SS_EQ_GIN); FUSED(SS_EQ_GINN); FUSED(SC_LSS_GIN); FUSED(SC_LSS_GINN); FUSED(SC_GTR_GIN); FUSED(SC_GTR_GINN); FUSED(SC_LEQ_GIN); FUSED(SC_LEQ_GINN); FUSED(SC_GEQ_GIN); FUSED(SC_GEQ_GINN); FUSED(SC_NUMEQ_GIN); FUSED(SC_NUMEQ_GINN); FUSED(SC_EQ_GIN); FUSED(SC_EQ_GINN);
+#undef FUSED
     init = true;
   }
   load_code(code);
   ip = insns + st.pc;
   DISPATCH;
 
+// ---- fused pairs (see Fused): the second instruction is ip[1]
+#define NEXT2 goto*(ip += 2)->label
+// the branch of ip[1], taken (its operand already off the stack)
+#define TAKE_JUMP { const Insn* j = ip + 1; \
+    if (insns + j->arg <= j && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] { ip = j; maybe_quit(); } \
+    ip = insns + j->arg; DISPATCH; }
+f_SS: { Value v = sp[-int64_t(ip->arg)]; PUSH(v); Value w = sp[-int64_t(ip[1].arg)]; PUSH(w); NEXT2; }
+f_SC: { Value v = sp[-int64_t(ip->arg)]; PUSH(v); PUSH(K[ip[1].arg]); NEXT2; }
+f_CS: { PUSH(K[ip->arg]); Value w = sp[-int64_t(ip[1].arg)]; PUSH(w); NEXT2; }
+f_S_GIN: { if (nilp(sp[-int64_t(ip->arg)])) TAKE_JUMP; NEXT2; }
+f_S_GINN: { if (!nilp(sp[-int64_t(ip->arg)])) TAKE_JUMP; NEXT2; }
+f_S_CAR: { Value v = sp[-int64_t(ip->arg)]; if (consp(v)) [[likely]] { PUSH(XCAR(v)); NEXT2; } goto op_stack_ref; }
+f_S_CDR: { Value v = sp[-int64_t(ip->arg)]; if (consp(v)) [[likely]] { PUSH(XCDR(v)); NEXT2; } goto op_stack_ref; }
+f_S_ADD1: {
+  Value v = sp[-int64_t(ip->arg)];
+  if (fixnump(v) && v.bits != make_fixnum(MOST_POSITIVE_FIXNUM).bits) [[likely]] { PUSH(Value{v.bits + 4}); NEXT2; }
+  goto op_stack_ref;
+}
+f_S_SUB1: {
+  Value v = sp[-int64_t(ip->arg)];
+  if (fixnump(v) && v.bits != make_fixnum(MOST_NEGATIVE_FIXNUM).bits) [[likely]] { PUSH(Value{v.bits - 4}); NEXT2; }
+  goto op_stack_ref;
+}
+f_C_PLUS: {
+  Value b = K[ip->arg], a = TOP;
+  int64_t r;
+  if (fixnump(a) && fixnump(b) && !__builtin_add_overflow(int64_t(a.bits), int64_t(b.bits), &r)) [[likely]] { TOP = Value{uint64_t(r)}; NEXT2; }
+  goto op_constant;
+}
+f_C_DIFF: {
+  Value b = K[ip->arg], a = TOP;
+  int64_t r;
+  if (fixnump(a) && fixnump(b) && !__builtin_sub_overflow(int64_t(a.bits), int64_t(b.bits), &r)) [[likely]] { TOP = Value{uint64_t(r)}; NEXT2; }
+  goto op_constant;
+}
+// a comparison of two small integers and the branch on it; anything else: the comparison as written
+#define F_COMPARE(NAME, CMP, SLOW) \
+  f_##NAME##_GIN: { Value b = sp[0], a = sp[-1]; \
+    if (fixnump(a) && fixnump(b)) [[likely]] { sp -= 2; if (int64_t(a.bits) CMP int64_t(b.bits)) NEXT2; TAKE_JUMP; } \
+    goto SLOW; } \
+  f_##NAME##_GINN: { Value b = sp[0], a = sp[-1]; \
+    if (fixnump(a) && fixnump(b)) [[likely]] { sp -= 2; if (int64_t(a.bits) CMP int64_t(b.bits)) TAKE_JUMP; NEXT2; } \
+    goto SLOW; }
+F_COMPARE(LSS, <, op_lss)
+F_COMPARE(GTR, >, op_gtr)
+F_COMPARE(LEQ, <=, op_leq)
+F_COMPARE(GEQ, >=, op_geq)
+F_COMPARE(NUMEQ, ==, op_eqlsign)
+#undef F_COMPARE
+f_EQ_GIN: {
+  Value b = sp[0], a = sp[-1];
+  if (a == b) { sp -= 2; NEXT2; }
+  if (symbols_with_pos_enabled_flag) [[unlikely]] goto op_eq;
+  sp -= 2;
+  TAKE_JUMP;
+}
+f_EQ_GINN: {
+  Value b = sp[0], a = sp[-1];
+  if (a == b) { sp -= 2; TAKE_JUMP; }
+  if (symbols_with_pos_enabled_flag) [[unlikely]] goto op_eq;
+  sp -= 2;
+  NEXT2;
+}
+#define F_PREDICATE(NAME, TEST) \
+  f_##NAME##_GIN: { Value v = POP; if (TEST) NEXT2; TAKE_JUMP; } \
+  f_##NAME##_GINN: { Value v = POP; if (TEST) TAKE_JUMP; NEXT2; }
+F_PREDICATE(CONSP, consp(v))
+F_PREDICATE(STRINGP, stringp(v))
+F_PREDICATE(SYMBOLP, lisp_symbolp(v))
+F_PREDICATE(LISTP, listp(v))
+#undef F_PREDICATE
+f_CC: { PUSH(K[ip->arg]); PUSH(K[ip[1].arg]); NEXT2; }
+f_S_CALL: { Value v = sp[-int64_t(ip->arg)]; PUSH(v); ++ip; goto op_call; }
+f_C_CALL: { PUSH(K[ip->arg]); ++ip; goto op_call; }
+f_S_CARSAFE: { Value v = sp[-int64_t(ip->arg)]; PUSH(consp(v) ? XCAR(v) : Qnil); NEXT2; }
+f_DUP_GIN: { if (nilp(TOP)) TAKE_JUMP; NEXT2; }
+f_DUP_GINN: { if (!nilp(TOP)) TAKE_JUMP; NEXT2; }
+f_DUP_SET: { sp[1 - int64_t(ip[1].arg)] = TOP; NEXT2; }
+f_DISCARD_C: { TOP = K[ip[1].arg]; NEXT2; }
+f_CAR_C: { Value v = TOP; if (consp(v)) [[likely]] { TOP = XCAR(v); PUSH(K[ip[1].arg]); NEXT2; } goto op_car; }
+f_SET_GOTO: { Value* p = sp - int64_t(ip->arg); *p = POP; TAKE_JUMP; }
+f_C_EQ_GIN: {
+  Value a = TOP, b = K[ip->arg];
+  if (!(a == b) && symbols_with_pos_enabled_flag) [[unlikely]] goto op_constant;
+  --sp;
+  if (a == b) goto*(ip += 3)->label;
+  { const Insn* j = ip + 2; if (insns + j->arg <= j && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] { ip = j; maybe_quit(); } ip = insns + j->arg; DISPATCH; }
+}
+f_C_EQ_GINN: {
+  Value a = TOP, b = K[ip->arg];
+  if (!(a == b) && symbols_with_pos_enabled_flag) [[unlikely]] goto op_constant;
+  --sp;
+  if (!(a == b)) goto*(ip += 3)->label;
+  { const Insn* j = ip + 2; if (insns + j->arg <= j && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] { ip = j; maybe_quit(); } ip = insns + j->arg; DISPATCH; }
+}
+f_S_CONSP_GIN: {
+  if (consp(sp[-int64_t(ip->arg)])) goto*(ip += 3)->label;
+  { const Insn* j = ip + 2; if (insns + j->arg <= j && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] { ip = j; maybe_quit(); } ip = insns + j->arg; DISPATCH; }
+}
+f_S_CONSP_GINN: {
+  if (!consp(sp[-int64_t(ip->arg)])) goto*(ip += 3)->label;
+  { const Insn* j = ip + 2; if (insns + j->arg <= j && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] { ip = j; maybe_quit(); } ip = insns + j->arg; DISPATCH; }
+}
+f_S_GINEP: { Value v = sp[-int64_t(ip->arg)]; if (nilp(v)) { PUSH(v); TAKE_JUMP; } NEXT2; }
+f_S_GINNEP: { Value v = sp[-int64_t(ip->arg)]; if (!nilp(v)) { PUSH(v); TAKE_JUMP; } NEXT2; }
+f_C_MULT: {
+  Value b = K[ip->arg], a = TOP;
+  int64_t r;
+  if (fixnump(a) && fixnump(b) && !__builtin_mul_overflow(xfixnum(a), xfixnum(b), &r) && fixnum_in_range(r)) [[likely]] { TOP = make_fixnum(r); NEXT2; }
+  goto op_constant;
+}
+// three: the slot the third stores into is counted from the stack as it is after the first's push
+#define NEXT3 goto*(ip += 3)->label
+f_S_ADD1_SET: {
+  Value v = sp[-int64_t(ip->arg)];
+  if (fixnump(v) && v.bits != make_fixnum(MOST_POSITIVE_FIXNUM).bits) [[likely]] { sp[1 - int64_t(ip[2].arg)] = Value{v.bits + 4}; NEXT3; }
+  goto op_stack_ref;
+}
+f_S_SUB1_SET: {
+  Value v = sp[-int64_t(ip->arg)];
+  if (fixnump(v) && v.bits != make_fixnum(MOST_NEGATIVE_FIXNUM).bits) [[likely]] { sp[1 - int64_t(ip[2].arg)] = Value{v.bits - 4}; NEXT3; }
+  goto op_stack_ref;
+}
+f_S_CDR_SET: {
+  Value v = sp[-int64_t(ip->arg)];
+  if (consp(v)) [[likely]] { sp[1 - int64_t(ip[2].arg)] = XCDR(v); NEXT3; }
+  goto op_stack_ref;
+}
+#define F_ARITH3(NAME, SECOND, OVERFLOW) \
+  f_##NAME: { Value a = sp[-int64_t(ip->arg)], b = SECOND; int64_t r; \
+    if (fixnump(a) && fixnump(b) && !OVERFLOW(int64_t(a.bits), int64_t(b.bits), &r)) [[likely]] { PUSH(Value{uint64_t(r)}); NEXT3; } \
+    goto op_stack_ref; }
+F_ARITH3(SS_PLUS, sp[1 - int64_t(ip[1].arg)], __builtin_add_overflow)
+F_ARITH3(SS_DIFF, sp[1 - int64_t(ip[1].arg)], __builtin_sub_overflow)
+F_ARITH3(SC_PLUS, K[ip[1].arg], __builtin_add_overflow)
+F_ARITH3(SC_DIFF, K[ip[1].arg], __builtin_sub_overflow)
+#undef F_ARITH3
+#undef NEXT3
+// four: two operands, a comparison and the branch on it, with nothing pushed at all
+#define NEXT4 goto*(ip += 4)->label
+#define TAKE_JUMP4 { const Insn* j = ip + 3; \
+    if (insns + j->arg <= j && quit_pending.load(std::memory_order_relaxed)) [[unlikely]] { ip = j; maybe_quit(); } \
+    ip = insns + j->arg; DISPATCH; }
+#define F_COMPARE4(NAME, SECOND, CMP) \
+  f_##NAME##_GIN: { Value a = sp[-int64_t(ip->arg)], b = SECOND; \
+    if (fixnump(a) && fixnump(b)) [[likely]] { if (int64_t(a.bits) CMP int64_t(b.bits)) NEXT4; TAKE_JUMP4; } \
+    goto op_stack_ref; } \
+  f_##NAME##_GINN: { Value a = sp[-int64_t(ip->arg)], b = SECOND; \
+    if (fixnump(a) && fixnump(b)) [[likely]] { if (int64_t(a.bits) CMP int64_t(b.bits)) TAKE_JUMP4; NEXT4; } \
+    goto op_stack_ref; }
+#define F_EQ4(NAME, SECOND) \
+  f_##NAME##_GIN: { Value a = sp[-int64_t(ip->arg)], b = SECOND; \
+    if (a == b) NEXT4; if (symbols_with_pos_enabled_flag) [[unlikely]] goto op_stack_ref; TAKE_JUMP4; } \
+  f_##NAME##_GINN: { Value a = sp[-int64_t(ip->arg)], b = SECOND; \
+    if (a == b) TAKE_JUMP4; if (symbols_with_pos_enabled_flag) [[unlikely]] goto op_stack_ref; NEXT4; }
+F_COMPARE4(SS_LSS, sp[1 - int64_t(ip[1].arg)], <)
+F_COMPARE4(SS_GTR, sp[1 - int64_t(ip[1].arg)], >)
+F_COMPARE4(SS_LEQ, sp[1 - int64_t(ip[1].arg)], <=)
+F_COMPARE4(SS_GEQ, sp[1 - int64_t(ip[1].arg)], >=)
+F_COMPARE4(SS_NUMEQ, sp[1 - int64_t(ip[1].arg)], ==)
+F_EQ4(SS_EQ, sp[1 - int64_t(ip[1].arg)])
+F_COMPARE4(SC_LSS, K[ip[1].arg], <)
+F_COMPARE4(SC_GTR, K[ip[1].arg], >)
+F_COMPARE4(SC_LEQ, K[ip[1].arg], <=)
+F_COMPARE4(SC_GEQ, K[ip[1].arg], >=)
+F_COMPARE4(SC_NUMEQ, K[ip[1].arg], ==)
+F_EQ4(SC_EQ, K[ip[1].arg])
+#undef F_COMPARE4
+#undef F_EQ4
+#undef TAKE_JUMP4
+#undef NEXT4
+#undef TAKE_JUMP
+#undef NEXT2
 op_stack_ref: { Value v = sp[-int64_t(ip->arg)]; PUSH(v); NEXT; }
 op_varref: {
   Value sym = K[ip->arg];
@@ -473,7 +816,9 @@ op_call: {
       vm_sp = fnp + 1 + n;
       {
         SubrFrame bt(fn, fnp + 1, n);
+        c_barrier += s->barrier;
         r = s->fn(fnp + 1, n);
+        c_barrier -= s->barrier;
       }
       vm_sp = frame_top;
     } else {
@@ -514,7 +859,7 @@ op_call: {
     vm_sp = frame_top;
   } else {
     vm_sp = fnp + 1 + n;
-    r = funcall(*fnp, fnp + 1, n);
+    r = funcall_raw(*fnp, fnp + 1, n);
     vm_sp = frame_top;
   }
   sp = fnp;
@@ -532,8 +877,8 @@ op_pushcatch: {
   bool is_catch = ip->op == Bpushcatch;
   Value tag = POP;
   hs.push_back({is_catch, tag, ip->arg, sp, specpdl.size(), handlers.size(), bt_top, lisp_eval_depth, code,
-                frame_top, st.frames.size()});
-  handlers.push_back({is_catch ? Handler::Catch : Handler::CondCase, tag, Qnil});
+                frame_top, st.frames.size(), c_barrier});
+  handlers.push_back({is_catch ? Handler::Catch : Handler::CondCase, tag, Qnil, st.jp});
   NEXT;
 }
 op_nth: {
@@ -862,6 +1207,40 @@ op_host_dec: {
 }
 #undef HOST_SMALL
 #undef HOST_INT32
+#if ELISPP_JIT
+// Machine code from here on (jit.inc), until it meets what it leaves to this loop.
+op_jit: {
+  BcProgram& P = *code->bc;
+  if (!symbols_with_pos_enabled_flag) [[likely]] {
+    jit::Ret r = jit::enter(P.native[size_t(ip - insns)], sp, K);
+    sp = r.sp;
+    ip = insns + (r.pc & jit::PC);
+    if (r.pc & (jit::QUIT | jit::GUARD | jit::THROWN)) [[unlikely]] {
+      if (r.pc & jit::THROWN) std::rethrow_exception(std::exchange(jit::pending, nullptr));   // (a primitive's, from call_primitive)
+      if (r.pc & jit::QUIT) maybe_quit();
+      else if (++P.misses >= (P.jit_generic ? jit::MISSES : jit::REGEN)) {
+        // (floats all along, say: once more with them in mind; then, if it still keeps leaving, the interpreter's)
+        unjit(P);
+        if (!P.jit_generic) {
+          P.jit_generic = true;
+          P.misses = 0;
+          jit::compile(P, K);
+        }
+      }
+    }
+  }
+  goto* plain_label(*ip);
+}
+op_warm: {
+  BcProgram& P = *code->bc;
+  if (++P.heat >= jit::hot) [[unlikely]] {
+    for (Insn& in : P.insns) if (in.label == &&op_warm) in.label = plain_label(in);
+    jit::compile(P, K);
+    DISPATCH;
+  }
+  goto* plain_label(*ip);
+}
+#endif
 op_bad:
   error("Invalid byte opcode: op=%d, ptr=%td", int(ip->op), ip - insns);
 
@@ -881,6 +1260,8 @@ Value NBytecode::run(Node* n_, Frame* f) {
   // arguments were specbound by invoke_code and the stack starts empty.
   st.sp = f->slots + code->nparams - 1;
   st.frame_top = vm_sp;
+  JumpPoint jp;   // (after ST: the runs live when it is set include this one)
+  st.jp = &jp;
   // Index of the handler in ST that catches the exception, or -1.
   auto find_throw = [&](LispThrow& t) {
     size_t i = st.hs.size();
@@ -895,17 +1276,33 @@ Value NBytecode::run(Node* n_, Frame* f) {
       if (!st.hs[i].is_catch && st.hs[i].ghand == e.target && error_matches(conditions, st.hs[i].tag)) break;
     return i;
   };
+  // A signal or throw that jumped to one of this run's handlers (runtime.hpp)
+  // lands here, each time: JUMPED is what this setjmp said last.
+  bool jumped = EL_SETJMP(jp) != 0;
   for (;;) {
     size_t i;
     Value v = Qnil;
-    try {
-      return exec(st);
-    } catch (LispThrow& t) {
-      if ((i = find_throw(t)) == size_t(-1)) { unwind_inline(st, 0); throw; }
-      v = t.value;
-    } catch (LispSignal& e) {
-      if ((i = find_signal(e)) == size_t(-1)) { unwind_inline(st, 0); throw; }
-      v = e.err();
+    if (jumped) [[unlikely]] {
+      jumped = false;
+      i = st.hs.size();
+      while (i-- > 0)
+        if (st.hs[i].ghand == jump_target) break;
+      if (i == size_t(-1)) [[unlikely]] {   // (cannot be: the handler jumped to is one this run pushed)
+        fprintf(stderr, "elispp: a jump to a handler its run does not have\n");
+        abort();
+      }
+      v = st.hs[i].is_catch ? jump_b : nilp(jump_obj) ? cons(jump_a, jump_b) : jump_obj;
+      jump_a = jump_b = jump_obj = Qnil;
+    } else {
+      try {
+        return exec(st);
+      } catch (LispThrow& t) {
+        if ((i = find_throw(t)) == size_t(-1)) { unwind_inline(st, 0); throw; }
+        v = t.value;
+      } catch (LispSignal& e) {
+        if ((i = find_signal(e)) == size_t(-1)) { unwind_inline(st, 0); throw; }
+        v = e.err();
+      }
     }
     // Resume outside the catch clauses: unwind forms run by resume_at may
     // themselves signal or throw to a handler of this frame.
@@ -1018,6 +1415,11 @@ EL_INIT_PRIO(init_bytecode, 950) {
     s[CLOSURE_CONSTANTS] = nc;
     // Share the decoded program with the prototype: no re-decoding per closure.
     Code* pc = nilp(p->code) ? compile_bytecode(proto) : xcode(p->code);
+    // (machine code made when fewer of its constants were a closure's own has those built in)
+    if (uint64_t(vals.n) > pc->bc->nclosed) {
+      pc->bc->nclosed = uint32_t(vals.n);
+      unjit(*pc->bc);
+    }
     Code* code = new_bc_code(s[CLOSURE_ARGLIST], pc->bc, nc, xfixnum(s[CLOSURE_STACK_DEPTH]));
     xclosure(c)->code = make_native(PVec::Other, code);
     return c;

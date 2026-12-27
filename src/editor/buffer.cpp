@@ -74,24 +74,29 @@ static int64_t check_pos(int64_t p, Value orig) {
 }
 
 static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool props = false) {
-  std::vector<int64_t> cs;
-  cs.reserve(size_t(to - from));
-  for (int64_t i = from; i < to; ++i) cs.push_back(int64_t(b->text[size_t(i - 1)]));
+  const size_t n = to > from ? size_t(to - from) : 0, at = size_t(from - 1);
   Value s;
+  uint8_t* o = nullptr;
   if (!b->multibyte) {
-    std::string bytes;
-    bytes.reserve(cs.size());
-    for (int64_t c : cs) bytes.push_back(char(c < 0x100 ? c : char_byte8_p(c) ? char_to_byte8(c) : c & 0xFF));
-    s = make_string(bytes, false);
+    s = make_string_raw(n, int64_t(n), false, &o);
+    b->text.each(at, n, [&](const char32_t* t, size_t k) {
+      for (size_t i = 0; i < k; ++i) {
+        const int64_t c = int64_t(t[i]);
+        *o++ = uint8_t(c < 0x100 ? c : char_byte8_p(c) ? char_to_byte8(c) : c & 0xFF);
+      }
+    });
   } else {
     // insdel.c make_buffer_string_both: the string follows the buffer's
     // multibyteness, even when the text is ASCII.
-    std::string bytes;
-    bytes.reserve(cs.size());
-    for (int64_t c : cs) append_char(bytes, c);
-    s = make_string(bytes, true);
+    size_t nbytes = 0;
+    b->text.each(at, n, [&](const char32_t* t, size_t k) { nbytes += chars_bytes(t, k); });
+    s = make_string_raw(nbytes, int64_t(n), true, &o);
+    b->text.each(at, n, [&](const char32_t* t, size_t k) { o = chars_encode(t, k, o); });
   }
-  if (props && !b->props.empty()) set_string_props(s, b->props.slice(from - 1, to - 1));
+  if (props && !b->props.empty()) {
+    GcRoot keep(s);
+    set_string_props(s, b->props.slice(from - 1, to - 1));
+  }
   return s;
 }
 
@@ -109,20 +114,19 @@ template <class F> static void for_each_sharer(BufferObj* b, F&& f) {
   for (BufferObj* o : root->indirects) if (o != b) f(o);
 }
 
-static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false,
-                         bool inherit = false, Value props_from = Qnil) {
+static void insert_text(BufferObj* b, std::u32string&& ins, bool before_markers = false,
+                        bool inherit = false, Value props_from = Qnil) {
   int64_t at = b->pt;
-  int64_t n = int64_t(cs.size());
+  int64_t n = int64_t(ins.size());
   if (n == 0) return;
   modify_begin(b, at, at);
   at = b->pt;   // hooks may move point
-  std::u32string ins;
-  ins.reserve(cs.size());
-  for (int64_t c : cs) ins.push_back(char32_t(c));
   TsEdit tse = treesit_pre_change(b, at, at);
-  // room to type after a file's text: growing 46 MB of it is a dropped frame or two
-  if (b->text.size() + ins.size() > b->text.capacity()) b->text.reserve(b->text.size() + ins.size() + ins.size() / 16 + 256);
-  b->text.insert(size_t(at - 1), ins);
+  if (b->text.empty() && ins.size() >= 65536) {
+    b->text = std::move(ins);   // a file into its buffer: the text is not copied again
+  } else {
+    b->text.insert(size_t(at - 1), ins);
+  }
   treesit_text_changed(b, at);
   for (MarkerObj* m : b->markers)
     if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
@@ -146,6 +150,14 @@ static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool befo
   modify_end(b, at, at + n, 0);
 }
 
+static void insert_chars(BufferObj* b, const std::vector<int64_t>& cs, bool before_markers = false,
+                         bool inherit = false, Value props_from = Qnil) {
+  std::u32string ins;
+  ins.reserve(cs.size());
+  for (int64_t c : cs) ins.push_back(char32_t(c));
+  insert_text(b, std::move(ins), before_markers, inherit, props_from);
+}
+
 // insdel.c copy_text: inserting a unibyte string into a multibyte buffer
 // turns bytes >= 0x80 into raw-byte chars; a multibyte string into a
 // unibyte buffer keeps only the low byte of each char.
@@ -159,9 +171,35 @@ std::vector<int64_t> chars_for_buffer(BufferObj* b, Value s) {
   return cs;
 }
 
+// The same, as the buffer stores them: decoded once, with room to type after
+// a long text.
+static std::u32string text_for_buffer(BufferObj* b, Value s) {
+  const String* st = xstring(s);
+  const size_t n = size_t(st->size);
+  const bool smb = st->multibyte(), bmb = b->multibyte;
+  std::u32string out;
+  out.resize_and_overwrite(n + (n >= 65536 ? n / 16 + 256 : 0), [&](char32_t* o, size_t) {
+    const uint8_t* d = st->data;
+    if (!smb) {
+      for (size_t i = 0; i < n; ++i) o[i] = d[i] >= 0x80 && bmb ? char32_t(d[i]) + 0x3FFF00 : char32_t(d[i]);
+      return n;
+    }
+    size_t k = 0;
+    for (int64_t i = 0, e = st->size_byte; i < e && k < n;) {
+      if (d[i] < 0x80) { o[k++] = d[i++]; continue; }
+      int len;
+      const int64_t c = string_char(d + i, &len);
+      o[k++] = char32_t(bmb ? c : c >= 0x3FFF80 ? c - 0x3FFF00 : c & 0xff);
+      i += len;
+    }
+    return k;
+  });
+  return out;
+}
+
 // Insert a Lisp string (with its text properties) at point.
 static void insert_string(BufferObj* b, Value s, bool before_markers, bool inherit) {
-  insert_chars(b, chars_for_buffer(b, s), before_markers, inherit, s);
+  insert_text(b, text_for_buffer(b, s), before_markers, inherit, s);
 }
 
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {
@@ -173,9 +211,11 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   from = std::clamp(from, b->begv, b->zv);
   to = std::clamp(to, b->begv, b->zv);
   if (from >= to) return;
-  Value text = text_to_string(b, from, to, true);
-  GcRoot keep(text);
-  record_delete(b, from, text);
+  if (undo_recording()) {   // the text is kept only where undo can bring it back
+    Value text = text_to_string(b, from, to, true);
+    GcRoot keep(text);
+    record_delete(b, from, text);
+  }
   TsEdit tse = treesit_pre_change(b, from, to);
   b->text.erase(size_t(from - 1), size_t(to - from));
   treesit_text_changed(b, from);
@@ -355,14 +395,14 @@ void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
     savept = b->pt;
     b->pt = m->pos;
     Value s = make_string(text, multibyte);
-    insert_chars(b, chars_for_buffer(b, s));
+    insert_text(b, text_for_buffer(b, s));
     m->pos = b->pt;
     b->pt = savept;
     return;
   }
   b = native_of<BufferObj>(dest);
   Value s = make_string(text, multibyte);
-  insert_chars(b, chars_for_buffer(b, s));
+  insert_text(b, text_for_buffer(b, s));
   current_buffer_v = saved;
 }
 
@@ -383,7 +423,19 @@ void mark_blv_roots(Tracer& t) {
 // up: an index (symbol -> cell) replaces the alist walk. It is rebuilt when
 // `locals' has a new head (a push, a rebuild) or locals_gen moved (an
 // in-place splice). Lisp can't mutate the alist itself: it is internal.
+// A variable that is local somewhere is read through here every time it is
+// read (major-mode, buffer-file-name, case-fold-search, every change hook at
+// every edit): the last answers are kept by buffer and symbol, good while the
+// buffer's locals are the same list at the same generation and nothing was
+// collected since (a freed buffer's or cons's address may come back).
+namespace {
+struct BlvHit { BufferObj* b; Symbol* s; uint64_t gen, head, gc; Value cell; };
+BlvHit blv_hits[512];
+}
 static Value local_cell(BufferObj* b, Symbol* s) {
+  BlvHit& hit = blv_hits[((reinterpret_cast<uintptr_t>(b) >> 6) ^ (reinterpret_cast<uintptr_t>(s) >> 4) ^ (reinterpret_cast<uintptr_t>(s) >> 13)) & 511];
+  if (hit.b == b && hit.s == s && hit.gen == b->locals_gen && hit.head == b->locals.bits && hit.gc == gc_count) [[likely]]
+    return hit.cell;
   if (!(b->locals_head == b->locals) || b->locals_index_gen != b->locals_gen) {
     b->locals_index.clear();
     for (Value l = b->locals; consp(l); l = XCDR(l))
@@ -393,7 +445,9 @@ static Value local_cell(BufferObj* b, Symbol* s) {
     b->locals_index_gen = b->locals_gen;
   }
   auto it = b->locals_index.find(s);
-  return it == b->locals_index.end() ? Qnil : it->second;
+  const Value cell = it == b->locals_index.end() ? Qnil : it->second;
+  hit = {b, s, b->locals_gen, b->locals.bits, gc_count, cell};
+  return cell;
 }
 
 Value blv_value(Symbol* s) {
@@ -936,6 +990,8 @@ EL_INIT_PRIO(init_buffers, 30) {
         n->front_advance = o->front_advance; n->rear_advance = o->rear_advance;
         b->overlays.push_back(make_native(PVec::Overlay, n));
       }
+      overlays_touched(b);
+      b->overlay_hooks = src->overlay_hooks;
       Value saved = current_buffer_v;
       current_buffer_v = v;
       funcall_lisp(Q<"run-hooks">, {Q<"clone-indirect-buffer-hook">});
@@ -959,6 +1015,9 @@ EL_INIT_PRIO(init_buffers, 30) {
     for (MarkerObj* m : a->markers) { m->buf = a; m->bufv = a->self; }
     for (MarkerObj* m : o->markers) { m->buf = o; m->bufv = o->self; }
     std::swap(a->overlays, o->overlays);
+    overlays_touched(a);
+    overlays_touched(o);
+    std::swap(a->overlay_hooks, o->overlay_hooks);
     for (Value v : a->overlays) { native_of<OverlayObj>(v)->buf = a; native_of<OverlayObj>(v)->bufv = a->self; }
     for (Value v : o->overlays) { native_of<OverlayObj>(v)->buf = o; native_of<OverlayObj>(v)->bufv = o->self; }
     // buffer-undo-list, mark etc. are swapped too in Emacs.
@@ -1103,7 +1162,7 @@ EL_INIT_PRIO(init_buffers, 30) {
     bool to = !nilp(flag);
     if (b->base) error("Cannot do `set-buffer-multibyte' on an indirect buffer");
     if (b->multibyte == to) return flag;
-    const std::u32string& old = b->text;
+    const std::u32string old = b->text.substr(0);
     std::vector<int64_t> map(old.size() + 1);
     std::u32string nt;
     if (!to) {
@@ -1151,8 +1210,9 @@ EL_INIT_PRIO(init_buffers, 30) {
       OverlayObj* o = native_of<OverlayObj>(v);
       o->start = m1(o->start); o->end = m1(o->end);
     }
+    overlays_touched(b);
     for (PropRun& r : b->props.runs) { r.start = map[size_t(r.start)]; r.end = map[size_t(r.end)]; }
-    std::erase_if(b->props.runs, [](const PropRun& r) { return r.start >= r.end; });
+    erase_if(b->props.runs, [](const PropRun& r) { return r.start >= r.end; });
     b->text = std::move(nt);
     treesit_text_changed(b);
     b->multibyte = to;
@@ -1361,14 +1421,23 @@ EL_INIT_PRIO(init_buffers, 30) {
     return marker_object(m);
   });
   DEFUN("set-marker", (Ref<MarkerObj> m, Value pos, Opt<Value> buf) -> Value {
-    if (m->buf) unlink_marker(m->buf->markers, m.ptr());
-    if (nilp(pos)) { m->buf = nullptr; m->bufv = Qnil; return m; }
+    if (nilp(pos)) {
+      if (m->buf) unlink_marker(m->buf->markers, m.ptr());
+      m->buf = nullptr; m->bufv = Qnil;
+      return m;
+    }
     Value bv = buffer_arg(buf.value_or(Qnil));
     BufferObj* b = native_of<BufferObj>(bv);
+    // (moved within its buffer, as markers mostly are: it keeps its place in
+    // the buffer's list; taking it out was a search through all of them)
+    const int64_t at = std::clamp<int64_t>(pos_arg(pos), 1, b->z());
+    if (m->buf != b) {
+      if (m->buf) unlink_marker(m->buf->markers, m.ptr());
+      b->markers.push_back(m.ptr());
+    }
     m->buf = b;
     m->bufv = bv;
-    m->pos = std::clamp<int64_t>(pos_arg(pos), 1, b->z());
-    b->markers.push_back(m.ptr());
+    m->pos = at;
     return m;
   });
   DEFALIAS("move-marker", "set-marker");

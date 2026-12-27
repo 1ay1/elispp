@@ -42,14 +42,81 @@ void maybe_quit();
 [[noreturn]] void error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 [[noreturn]] void lisp_throw(Value tag, Value value);
 
+// ------------------------------------------------------------ jumps
+// A C++ throw costs three microseconds and up: the unwinder looks every frame
+// up, twice. GNU Emacs's signal is a longjmp, a tenth of one. So a signal or a
+// throw raised by Lisp itself (`signal', `error', `throw') whose handler the
+// evaluator set up (condition-case, catch, in source or in byte-code) jumps
+// there, when nothing between the two has to be unwound as C++:
+//
+//   * the evaluator's own frames (nodes, the byte-code loop, invoke_*) keep
+//     what a handler must put back in the specpdl, the handler list and the
+//     few globals HandlerState saves, never in a destructor;
+//   * anything else counts in `c_barrier' while it runs: a primitive (every
+//     Subr but those marked `barrier = 0', whose frames hold nothing), a C++
+//     call back into Lisp (funcall), the compiler, unwind-protect. A handler
+//     notes the count when it is set up, and only a raise at the same count
+//     may jump to it. The rest is thrown, as before.
+//
+// Roots made since (GcRoot) are dropped if they lie in the frames jumped
+// over; a GcVec made since, or a root that lies elsewhere, means no jump.
+struct GcRoot;
+struct GcVec;
+extern uint32_t c_barrier;
+struct Barrier {
+  [[gnu::always_inline]] Barrier() { ++c_barrier; }
+  [[gnu::always_inline]] ~Barrier() { --c_barrier; }
+  Barrier(const Barrier&) = delete;
+};
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(ELISPP_NO_JUMPS)
+#  if defined(__has_feature)
+#    if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#      define ELISPP_JUMPS 0
+#    endif
+#  endif
+#  ifndef ELISPP_JUMPS
+#    define ELISPP_JUMPS 1
+#  endif
+#else
+#  define ELISPP_JUMPS 0
+#endif
+struct JumpPoint {
+  void* jb[5];        // __builtin_setjmp's
+  GcRoot* roots;      // the heads when it was set
+  GcVec* vecs;
+  void* runs;         // the byte-code runs live then (bytecode.cpp)
+  uint32_t barrier;
+  JumpPoint();
+};
+#if ELISPP_JUMPS
+#  define EL_SETJMP(jp) __builtin_setjmp((jp).jb)
+#else
+#  define EL_SETJMP(jp) 0
+#endif
+// What a jump carries: a signal's symbol, data and error object (or nil), or
+// a throw's tag and value; and the handler it went to.
+// A source-level unwind-protect is a stop on the way (Handler::Unwind): the
+// jump lands in it first, its forms run in their own frame, and it sends the
+// exit on (continue_exit) to the handler meant, JUMP_FINAL.
+extern Value jump_a, jump_b, jump_obj;
+extern size_t jump_target, jump_final;
+extern bool jump_is_throw;
+[[noreturn]] void continue_exit(bool is_throw, size_t target, Value a, Value b, Value obj);
+/// `signal' and `throw' as Lisp calls them: these may jump.
+[[noreturn]] void xsignal_lisp(Value sym, Value data);
+/// A wrong-type-argument that may jump: for the evaluator's own checks and `car'/`cdr'.
+[[noreturn]] void wrong_type_lisp(Value pred, Value x);
+[[noreturn]] void lisp_throw_lisp(Value tag, Value value);
+
 // ------------------------------------------------------------ handlers
 // Mirrors Emacs's handler stack. `throw` and `signal` consult it *before*
 // unwinding: throw signals `no-catch` at the throw site, and handler-bind
 // handlers run with the signalling context still intact.
 struct Handler {
-  enum Kind : uint8_t { Catch, CondCase, HandlerBind, Skip } kind;
+  enum Kind : uint8_t { Catch, CondCase, HandlerBind, Skip, Unwind } kind;
   Value tag;   // Catch: tag; CondCase: list of condition specs; HandlerBind: conditions
   Value fn;    // HandlerBind: handler function
+  JumpPoint* jp = nullptr;   // where a jump to it lands (null: it is reached by a C++ throw only)
 };
 extern std::vector<Handler> handlers;
 bool error_matches(Value conditions_of_error, Value spec);
@@ -117,8 +184,10 @@ struct HandlerState {
   BtFrame* bt;
   Value* sp;
   int64_t depth;
-  HandlerState() : spec(specpdl.size()), hand(handlers.size()), bt(bt_top), sp(vm_sp), depth(lisp_eval_depth) {}
+  uint32_t barrier;   // (a throw past `c_barrier += ...; call; c_barrier -= ...' leaves it raised)
+  HandlerState() : spec(specpdl.size()), hand(handlers.size()), bt(bt_top), sp(vm_sp), depth(lisp_eval_depth), barrier(c_barrier) {}
   void restore() const {
+    c_barrier = barrier;
     // eval.c unwind_to_catch: pop handlers down to (but not including) the
     // catching one, run the unwind forms, then pop it. A signal or throw
     // from an unwind form can thus still reach this handler; the caller's
@@ -152,6 +221,9 @@ void defvar_lisp(const char* name, Value init);
 // ------------------------------------------------------------ functions
 Value indirect_function(Value f);          // nil if void
 Value funcall(Value fn, Value* args, int64_t n);
+/// The same with no barrier of its own (runtime.hpp, jumps): for the evaluator and
+/// the few primitives whose frames hold nothing while FN runs (funcall, apply, mapc).
+Value funcall_raw(Value fn, Value* args, int64_t n);
 Value funcall_lisp(Value fn, std::initializer_list<Value> args);
 Value apply_lisp(Value fn, Value arglist);
 Value eval_form(Value form, Value lexical);  // `eval`
@@ -175,8 +247,8 @@ inline void check_symbol(Value& x) { if (!symbolp(x)) [[unlikely]] x = bare_symb
 inline void check_symbol(const Value& x) { if (!symbolp(x)) [[unlikely]] (void)bare_symbol_or_signal(x); }
 inline void check_string(Value x) { if (!stringp(x)) wrong_type(Qstringp, x); }
 inline void check_fixnum(Value x) { if (!fixnump(x)) wrong_type(Qfixnump, x); }
-inline Value car(Value x) { if (consp(x)) return XCAR(x); if (nilp(x)) return Qnil; wrong_type(Qlistp, x); }
-inline Value cdr(Value x) { if (consp(x)) return XCDR(x); if (nilp(x)) return Qnil; wrong_type(Qlistp, x); }
+inline Value car(Value x) { if (consp(x)) return XCAR(x); if (nilp(x)) return Qnil; wrong_type_lisp(Qlistp, x); }
+inline Value cdr(Value x) { if (consp(x)) return XCDR(x); if (nilp(x)) return Qnil; wrong_type_lisp(Qlistp, x); }
 int64_t list_length(Value l);   // signals on improper/circular lists
 Value nreverse_list(Value l);
 Value nth_value(Value n, Value list);

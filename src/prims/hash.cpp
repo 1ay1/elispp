@@ -375,6 +375,19 @@ Value make_bool_vector_from_bytes(int64_t n, std::string_view bits) {
 }
 
 // ------------------------------------------------------------ primitives
+// gethash and puthash for the compiler's inlined calls: the table, checked, and no call frame.
+Value hash_get(Value k, Value table, Value dflt) {
+  if (!hashtablep(table)) [[unlikely]] wrong_type(Q<"hash-table-p">, table);
+  HashTable* h = native_of<HashTable>(table);
+  int32_t i = h->lookup(k);
+  return i >= 0 ? h->vals[size_t(i)] : dflt;
+}
+Value hash_put(Value k, Value v, Value table) {
+  if (!hashtablep(table)) [[unlikely]] wrong_type(Q<"hash-table-p">, table);
+  native_of<HashTable>(table)->put(k, v);
+  return v;
+}
+
 EL_INIT(init_hash) {
   DEFUN("make-hash-table", (Rest r) -> Value {
     Value test = Qnil, weak = Qnil;
@@ -393,6 +406,7 @@ EL_INIT(init_hash) {
     }
     return new_hash_table(resolve_test(test), weak);
   });
+  // (hash_get / hash_put below: what the compiler inlines for these two)
   DEFUN("gethash", (Value k, HT h, Opt<Value> dflt) -> Value {
     int32_t i = h->lookup(k);
     return i >= 0 ? h->vals[size_t(i)] : dflt.value_or(Qnil);

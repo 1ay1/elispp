@@ -132,18 +132,32 @@ static Value copy_sequence(Value s) {
 }
 
 // ------------------------------------------------------------ mapping
+static Value mapcar_vec(Value fn, Value seq, bool collect);
+// Over a list nothing of C++'s is live while FN runs (no vector of results:
+// they are consed as they come), so a throw out of FN to a catch outside
+// may jump (runtime.hpp): `seq-some', `cl-some', a `catch' around a `mapc'.
 static Value mapcar(Value fn, Value seq, bool collect) {
+  if (!listp(seq)) return mapcar_vec(fn, seq, collect);
+  // fns.c: Flength first (signals on a dotted or circular list), then
+  // at most that many elements, tolerating FN modifying the list.
+  int64_t n = list_length(seq);
+  Value l = seq;
+  Value head = Qnil, tail = Qnil;
+  GcRoot keep(head);
+  for (int64_t k = 0; k < n && consp(l); ++k, l = XCDR(l)) {
+    Value arg = XCAR(l);
+    Value r = funcall_raw(fn, &arg, 1);
+    if (!collect) continue;
+    Value c = cons(r, Qnil);
+    if (nilp(head)) keep.v = head = c;
+    else xcons(tail)->cdr = c;
+    tail = c;
+  }
+  return head;
+}
+static Value mapcar_vec(Value fn, Value seq, bool collect) {
   GcVec out;
-  if (listp(seq)) {
-    // fns.c: Flength first (signals on a dotted or circular list), then
-    // at most that many elements, tolerating FN modifying the list.
-    int64_t n = list_length(seq);
-    Value l = seq;
-    for (int64_t k = 0; k < n && consp(l); ++k, l = XCDR(l)) {
-      Value r = funcall_lisp(fn, {XCAR(l)});
-      if (collect) out.push_back(r);
-    }
-  } else {
+  {
     GcVec elts;
     for_each_elt(seq, [&](Value x) { elts.push_back(x); });
     for (Value x : elts) {
@@ -296,7 +310,7 @@ static int64_t length_internal(Value s, int64_t len) {
 }
 
 // ------------------------------------------------------------ plists
-static Value plist_get(Value plist, Value prop, Value pred) {
+Value plist_get(Value plist, Value prop, Value pred) {   // (also the compiler's inline `plist-get')
   TailCheck tc(plist);
   for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
     bool hit = nilp(pred) ? pos_eq(XCAR(l), prop) : !nilp(funcall_lisp(pred, {XCAR(l), prop}));
@@ -489,7 +503,10 @@ EL_INIT(init_lists) {
   });
   DEFUN("member", (Value x, Value l) -> Value {
     TailCheck tc(l); Value t = l;
-    for (; consp(t); t = XCDR(t)) { if (equal(XCAR(t), x)) return t; tc.step(XCDR(t)); }
+    // (a number or a symbol is found by `eq' alone; anything else may equal what is not it)
+    extern bool symbols_with_pos_enabled_flag;
+    const bool plain = fixnump(x) || (symbolp(x) && !symbols_with_pos_enabled_flag);
+    for (; consp(t); t = XCDR(t)) { if (XCAR(t) == x || (!plain && equal(XCAR(t), x))) return t; tc.step(XCDR(t)); }
     tc.end(t); return Qnil;
   });
   DEFUN("memql", (Value x, Value l) -> Value {
@@ -615,6 +632,8 @@ EL_INIT(init_lists) {
   });
   DEFUN("mapcar", (Value fn, Value seq) -> Value { return mapcar(fn, seq, true); });
   DEFUN("mapc", (Value fn, Value seq) -> Value { mapcar(fn, seq, false); return seq; });
+  xsubr(xsymbol(Q<"mapcar">)->function)->barrier = 0;
+  xsubr(xsymbol(Q<"mapc">)->function)->barrier = 0;
   DEFUN("mapcan", (Value fn, Value seq) -> Value {
     Value results = mapcar(fn, seq, true);
     GcRoot keep(results);

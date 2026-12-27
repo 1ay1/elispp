@@ -227,8 +227,13 @@ static void resize_apply_total(WindowObj* w, bool horflag) {
   }
 }
 
-// Scale a subtree to new totals proportionally to normal sizes (frame resize).
+// Scale a subtree to new totals (frame resize): each child keeps the share
+// it has. (By the sizes there are, not the normal sizes: a divider moved with
+// adjust-window-trailing-edge leaves those behind, and the next resize of the
+// frame put it back.) Edges are rounded, not sizes, so there and back is the
+// same layout.
 static void scale_window(WindowObj* w, int64_t cols, int64_t lines) {
+  const int64_t was = w->horizontal ? w->total_cols : w->total_lines;
   w->total_cols = cols;
   w->total_lines = lines;
   if (!w->is_internal()) return;
@@ -236,11 +241,19 @@ static void scale_window(WindowObj* w, int64_t cols, int64_t lines) {
   for (Value c = w->contents; pvecp(c, PVec::Window); c = xwin(c)->next) kids.push_back(xwin(c));
   int64_t total = w->horizontal ? cols : lines, used = 0;
   int64_t edge = w->horizontal ? w->left_col : w->top_line;
+  int64_t had = 0, upto = 0;
+  for (WindowObj* k : kids) had += w->horizontal ? k->total_cols : k->total_lines;
+  const bool keep = had > 0 && had == was;   // (a combination just made has no sizes yet: its normal ones)
   for (size_t i = 0; i < kids.size(); ++i) {
     WindowObj* k = kids[i];
     Value nrm = w->horizontal ? k->normal_cols : k->normal_lines;
     double f = floatp(nrm) ? xfloat(nrm) : fixnump(nrm) ? double(xfixnum(nrm)) : 1.0 / double(kids.size());
-    int64_t sz = i + 1 == kids.size() ? total - used : std::max<int64_t>(1, int64_t(std::floor(f * double(total))));
+    upto += w->horizontal ? k->total_cols : k->total_lines;
+    const int64_t left = int64_t(kids.size() - i - 1);   // a cell each for the ones after
+    int64_t sz = i + 1 == kids.size() ? total - used
+                 : keep ? std::llround(double(upto) * double(total) / double(had)) - used
+                        : int64_t(std::floor(f * double(total)));
+    if (i + 1 < kids.size()) sz = std::max<int64_t>(1, std::min(sz, total - used - left));
     used += sz;
     if (w->horizontal) { k->left_col = edge; k->top_line = w->top_line; scale_window(k, sz, lines); }
     else { k->top_line = edge; k->left_col = w->left_col; scale_window(k, cols, sz); }

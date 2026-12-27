@@ -18,6 +18,8 @@ void signal_after_change(BufferObj* b, int64_t start, int64_t end, int64_t oldle
 void buffer_set_char(BufferObj* b, int64_t pos, int64_t c, bool record_undo);
 
 void record_insert(BufferObj* b, int64_t beg, int64_t len);
+/// Whether the current buffer keeps an undo list (record_delete needs the deleted text only then).
+bool undo_recording();
 void record_delete(BufferObj* b, int64_t beg, Value text);
 void record_property_change(BufferObj* b, int64_t beg, int64_t len, Value prop, Value oldval);
 

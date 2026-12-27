@@ -63,9 +63,9 @@ Value textget(Value plist, Value prop) {
 
 // ------------------------------------------------------------ PropList
 int64_t PropList::index_at(int64_t pos) const {
-  auto it = std::upper_bound(runs.begin(), runs.end(), pos, [](int64_t p, const PropRun& r) { return p < r.end; });
-  if (it == runs.end() || it->start > pos) return -1;
-  return int64_t(it - runs.begin());
+  const size_t i = runs.first_end_after(pos);
+  if (i == runs.size() || runs.peek(i).start > pos) return -1;
+  return int64_t(i);
 }
 
 Value PropList::plist_at(int64_t pos) const {
@@ -91,8 +91,8 @@ void PropList::split_at(int64_t pos) {
 // search), while runs start before B. Runs are sorted and contiguous, so
 // a modification touches O(log n + k) runs, not all n (a fontified file
 // has hundreds of thousands).
-static inline size_t first_overlap(const std::vector<PropRun>& runs, int64_t a) {
-  return size_t(std::upper_bound(runs.begin(), runs.end(), a, [](int64_t p, const PropRun& r) { return p < r.end; }) - runs.begin());
+static inline size_t first_overlap(const RunVec& runs, int64_t a) {
+  return runs.first_end_after(a);
 }
 
 bool PropList::modify(int64_t len, int64_t a, int64_t b, Value plist, int mode) {
@@ -321,12 +321,14 @@ void PropList::insert_gap(int64_t pos, int64_t n, bool inherit) {
   // the first of them is found by its end: appending to a buffer of a hundred
   // thousand runs (a terminal's scrollback, a line each) touches one, not all.
   const PropRun* grown = extend ? &runs[size_t(i)] : nullptr;
-  auto first = std::lower_bound(runs.begin(), runs.end(), pos, [](const PropRun& r, int64_t p) { return r.end < p; });
-  for (auto it = first; it != runs.end(); ++it) {
+  auto it = runs.begin() + ptrdiff_t(runs.first_end_from(pos));
+  // (the few at POS are looked at; every run after them just moves up)
+  for (; it != runs.end() && it->start <= pos; ++it) {
     PropRun& r = *it;
     if (r.start >= pos && &r != grown) r.start += n;
     if (r.end > pos || &r == grown) r.end += n;
   }
+  runs.shift_from(size_t(it - runs.begin()), n);
   if (extend) return;
   // Create a new run [pos, pos+n), splitting the run that contained pos.
   int64_t j = index_at(pos);
@@ -337,23 +339,25 @@ void PropList::insert_gap(int64_t pos, int64_t n, bool inherit) {
     r.end = pos;
     runs.insert(runs.begin() + j + 1, right);
   }
-  auto at = std::lower_bound(runs.begin(), runs.end(), pos, [](const PropRun& r, int64_t p) { return r.start < p; });
+  auto at = runs.begin() + ptrdiff_t(runs.first_start_from(pos));
   runs.insert(at, PropRun{pos, pos + n, copy_list_shallow(inherited)});
 }
 
 void PropList::delete_range(int64_t a, int64_t b) {
   if (runs.empty() || a >= b) return;
   int64_t n = b - a;
-  std::vector<PropRun> out;
-  out.reserve(runs.size());
-  for (PropRun r : runs) {
-    int64_t s = r.start, e = r.end;
+  // The runs that end at or before A stay as they are; those the deletion
+  // reaches shrink or go; the rest only move down.  In place: a fontified
+  // file has hundreds of thousands of runs, and Backspace made a new list
+  // of all of them.
+  size_t w = first_overlap(runs, a), r = w;
+  for (; r < runs.size() && runs[r].start < b; ++r) {
     auto map = [&](int64_t p) { return p <= a ? p : p >= b ? p - n : a; };
-    s = map(s);
-    e = map(e);
-    if (e > s) out.push_back({s, e, r.plist});
+    int64_t s = map(runs[r].start), e = map(runs[r].end);
+    if (e > s) runs[w++] = {s, e, runs[r].plist};
   }
-  runs.swap(out);
+  if (w != r) runs.erase(runs.begin() + ptrdiff_t(w), runs.begin() + ptrdiff_t(r));
+  runs.shift_from(w, -n);
 }
 
 PropList PropList::slice(int64_t a, int64_t b) const {
@@ -401,7 +405,7 @@ PropList PropList::from_flat(Value flat, int64_t len) {
 }
 
 void PropList::trace(Tracer& t) const {
-  for (const PropRun& r : runs) t.mark(r.plist);
+  runs.each_plist([&](Value plist) { t.mark(plist); });
 }
 
 PropList string_props(Value s) { return PropList::from_flat(xstring(s)->plist, xstring(s)->size); }
@@ -523,6 +527,28 @@ static Value modify_props(Value start, Value end, Value plist, Value object, int
 
 // Scan for the next position where SAME(plist_here, plist_there) fails.
 // Returns nil (or LIMIT) if nothing changes before the end of the object.
+// The first position of [X, Y) whose properties WANTED accepts, or nil: a
+// run at a time (jit-lock asks this of the whole window at every redisplay,
+// and each character of it was looked up on its own).
+template <class Wanted>
+static Value first_stretch(PropObj& o, int64_t x, int64_t y, Wanted wanted) {
+  PropList& pl = o.props();
+  const size_t n = pl.runs.size();
+  size_t i = pl.runs.first_end_after(x - o.base);
+  for (int64_t p = x; p < y;) {
+    Value plist = Qnil;
+    int64_t end = y;
+    if (i < n) {
+      const PropRun r = pl.runs.peek(i);
+      if (r.start + o.base <= p) { plist = r.plist; end = std::min(y, r.end + o.base); ++i; }
+      else end = std::min(y, r.start + o.base);
+    }
+    if (wanted(plist)) return make_fixnum(p);
+    p = end;
+  }
+  return Qnil;
+}
+
 template <class Same>
 static Value scan_change(Value pos, Value object, Value limit, bool forward, Same same) {
   PropObj o = PropObj::of(object);
@@ -551,11 +577,16 @@ static Value scan_change(Value pos, Value object, Value limit, bool forward, Sam
     Value here = at(p);
     int64_t q = p;
     const bool bounded = !nilp(limit);
+    // (run after run by its index: looking each one up again was two searches a run)
+    size_t i = pl.runs.first_end_after(p - o.base);
+    const size_t n = pl.runs.size();
     for (;;) {
-      q = run_end(q);
+      if (i < n && pl.runs.peek(i).start + o.base <= q) q = std::min(pl.runs.peek(i++).end + o.base, o.hi);
+      else q = o.hi;
       if (bounded && q >= lim) return limit;   // textprop.c: stop at LIMIT, don't walk past it
       if (q >= o.hi) return limit;
-      if (!same(here, at(q))) break;
+      const Value there = i < n && pl.runs.peek(i).start + o.base <= q ? pl.runs.peek(i).plist : Qnil;
+      if (!same(here, there)) break;
     }
     return bounded && lim < q ? limit : make_fixnum(q);
   }
@@ -748,16 +779,14 @@ EL_INIT(init_textprop) {
   DEFUN("text-property-any", (Value a, Value b, Value prop, Value val, Opt<Value> object) -> Value {
     PropObj o = PropObj::of(object.value_or(Qnil));
     int64_t x = o.pos(a), y = o.pos(b);
-    for (int64_t p = x; p < y; ++p)
-      if (textget(o.props().plist_at(p - o.base), prop) == val) return make_fixnum(p);
-    return Qnil;
+    if (x > y) std::swap(x, y);   // (textprop.c validate_interval_range)
+    return first_stretch(o, x, y, [&](Value plist) { return textget(plist, prop) == val; });
   });
   DEFUN("text-property-not-all", (Value a, Value b, Value prop, Value val, Opt<Value> object) -> Value {
     PropObj o = PropObj::of(object.value_or(Qnil));
     int64_t x = o.pos(a), y = o.pos(b);
-    for (int64_t p = x; p < y; ++p)
-      if (!(textget(o.props().plist_at(p - o.base), prop) == val)) return make_fixnum(p);
-    return Qnil;
+    if (x > y) std::swap(x, y);   // (textprop.c validate_interval_range)
+    return first_stretch(o, x, y, [&](Value plist) { return !(textget(plist, prop) == val); });
   });
   DEFUN("text-property-search-forward-placeholder", () -> Value { return Qnil; });
   DEFUN("object-intervals", (Value object) -> Value {

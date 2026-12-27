@@ -58,6 +58,20 @@ Value make_string_joined(std::string_view a, std::string_view b, int64_t nchars,
   return make_string_value(s);
 }
 
+// A string of NBYTES bytes and NCHARS characters for the caller to write:
+// *DATA is where (a buffer's text encoded straight into its string).
+Value make_string_raw(size_t nbytes, int64_t nchars, bool multibyte, uint8_t** data) {
+  String* s = static_cast<String*>(gc_alloc_pool(P_STRING, sizeof(String)));
+  s->data = static_cast<uint8_t*>(std::malloc(nbytes + 1));
+  s->data[nbytes] = 0;
+  s->plist = Qnil;
+  s->size_byte = multibyte ? int64_t(nbytes) : -1;
+  s->size = nchars;
+  gc_bytes_since += nbytes;
+  *data = s->data;
+  return make_string_value(s);
+}
+
 Value make_unibyte_string(std::string_view bytes) { return make_string(bytes, false); }
 
 Value make_string_auto(std::string_view b) {

@@ -303,6 +303,17 @@ void run_sentinel_msg(ProcObj* p, Value msg) {
 }
 
 // Read available output from P. Returns bytes read (0 at EOF, -1 if none).
+// A megabyte of pipe where megabytes go through it (a file told to a language
+// server, its answers): in tens of turns instead of hundreds. Asked for when
+// that is seen, not for every process: a user's pipes share one allowance
+// (pipe-user-pages-soft), and past it every new pipe anywhere is a page or two.
+static void grow_pipe(int fd, bool* done) {
+  if (*done || fd < 0) return;
+  *done = true;
+#ifdef F_SETPIPE_SZ
+  (void)fcntl(fd, F_SETPIPE_SZ, 1 << 20);
+#endif
+}
 static ssize_t read_process(ProcObj* p) {
   if (p->out_fd < 0) return 0;
   char buf[65536];
@@ -335,7 +346,21 @@ static ssize_t read_process(ProcObj* p) {
   }
   n = ::read(p->out_fd, buf, sizeof buf);
   if (n > 0) {
-    Value text = decode_output(p, {buf, size_t(n)});
+    // More waiting behind a full read (a language server's megabytes): up to
+    // 1 MiB goes to the filter at once, not 64 KiB at a turn of the loop.
+    std::string more;
+    if (size_t(n) == sizeof buf) {
+      grow_pipe(p->out_fd, &p->big_out);
+      more.assign(buf, size_t(n));
+      while (more.size() < (1u << 20)) {
+        const ssize_t k = ::read(p->out_fd, buf, sizeof buf);
+        if (k <= 0) break;   // nothing more now; an end or an error is seen by the next read
+        more.append(buf, size_t(k));
+        if (size_t(k) < sizeof buf) break;
+      }
+      n = ssize_t(more.size());
+    }
+    Value text = decode_output(p, more.empty() ? std::string_view{buf, size_t(n)} : std::string_view{more});
     run_filter(p, text);
     return n;
   }
@@ -491,6 +516,25 @@ static double run_timers() {
 // Wait up to TIMEOUT seconds (negative: forever) for process output or a
 // timer. WAIT_PROC: return as soon as that process produced output.
 // Returns true if any process output was handled.
+// What P's pipe takes now of the text queued for it. False when it is closed.
+static bool write_unsent(ProcObj* x) {
+  while (x->in_fd >= 0 && x->unsent_off < x->unsent.size()) {
+    const ssize_t w = ::write(x->in_fd, x->unsent.data() + x->unsent_off, x->unsent.size() - x->unsent_off);
+    if (w > 0) { x->unsent_off += size_t(w); continue; }
+    if (w < 0 && errno == EINTR) continue;
+    if (w < 0 && errno == EAGAIN) return true;
+    std::string().swap(x->unsent);
+    x->unsent_off = 0;
+    return false;
+  }
+  if (x->unsent_off >= x->unsent.size()) {
+    std::string().swap(x->unsent);
+    x->unsent_off = 0;
+  }
+  return true;
+}
+static bool has_unsent(const ProcObj* x) { return x->in_fd >= 0 && x->unsent_off < x->unsent.size(); }
+
 static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, bool stop_on_input = false) {
   // process.c wait_reading_process_output: once some output was handled the
   // select timeout drops to READ_OUTPUT_DELAY_INCREMENT (10ms), and the loop
@@ -529,6 +573,11 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, 
     std::vector<int> watch_ids;
     if (!just_this_one)
       for (auto& w : fd_watches) { fds.push_back({w.fd, w.events, 0}); watch_ids.push_back(w.id); }
+    // Text still queued for a process goes on as its pipe has room.
+    const size_t writer_slot = fds.size();
+    std::vector<ProcObj*> writers;
+    for (Value v : processes)
+      if (ProcObj* p = native_of<ProcObj>(v); has_unsent(p)) { fds.push_back({p->in_fd, POLLOUT, 0}); writers.push_back(p); }
     // The host's input, when the caller waits FOR input (read_char, sit-for):
     // pending input ends the wait at once (keyboard.c's READABLE_EVENTS), so a
     // key typed while a timer is pending isn't held for the poll interval.
@@ -572,7 +621,9 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, 
     }
     if (input_ready && r <= 0 && !tls_buffered) return true;
     if (r > 0 || tls_buffered) {
-      for (size_t i = nproc_fds; i < fds.size(); ++i) {
+      for (size_t i = 0; i < writers.size(); ++i)
+        if (fds[writer_slot + i].revents) (void)write_unsent(writers[i]);
+      for (size_t i = nproc_fds; i < writer_slot; ++i) {
         if (!fds[i].revents) continue;
         int id = watch_ids[i - nproc_fds];
         auto it = std::find_if(fd_watches.begin(), fd_watches.end(), [&](const FdWatch& w) { return w.id == id; });
@@ -1290,13 +1341,9 @@ EL_INIT_PRIO(init_process, 150) {
   // Waiting for room runs timers and filters, and one of them may send to the
   // same process: what it sends goes after what was here first, never into it.
   static const auto flush_unsent = [](ProcObj* x) {
-    while (!x->unsent.empty()) {
-      const ssize_t w = ::write(x->in_fd, x->unsent.data(), x->unsent.size());
-      if (w > 0) { x->unsent.erase(0, size_t(w)); continue; }
-      if (w < 0 && errno == EINTR) continue;
-      if (w < 0 && errno == EAGAIN) { wait_events(0.01, nullptr, false); continue; }
-      x->unsent.clear();
-      error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+    while (has_unsent(x)) {
+      if (!write_unsent(x)) error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+      if (has_unsent(x)) wait_events(0.01, nullptr, false);   // ends as soon as there is room
     }
   };
   DEFUN("process-send-string", (Value p, Str s) -> Value {
@@ -1322,6 +1369,9 @@ EL_INIT_PRIO(init_process, 150) {
     } else if (!utf8) {
       Value enc = funcall_lisp(Q<"encode-coding-string">, {s.value(), ec, Qt});
       data.assign(xstring(enc)->sv());
+    } else if (std::string_view sv = xstring(s.value())->sv();
+               sv.find('\xC0') == std::string_view::npos && sv.find('\xC1') == std::string_view::npos) {
+      data.assign(sv);   // no raw bytes in it: its own bytes are its UTF-8
     } else {
       for (int64_t c : string_to_chars(s)) {
         if (char_byte8_p(c)) data.push_back(char(char_to_byte8(c)));
@@ -1344,7 +1394,13 @@ EL_INIT_PRIO(init_process, 150) {
       }
       return Qnil;
     }
-    x->unsent += data;
+    if (data.size() > (1u << 16)) grow_pipe(x->in_fd, &x->big_in);
+    if (has_unsent(x)) x->unsent += data;
+    else { x->unsent = std::move(data); x->unsent_off = 0; }
+    if (!write_unsent(x)) error("Process %s no longer connected to pipe; closed it", str(x->name).c_str());
+    // A long text (a whole file, told to a language server) goes on from the
+    // event loop as the pipe takes it: the keys don't wait for the reader.
+    if (x->unsent.size() - x->unsent_off > (1u << 18)) return Qnil;
     flush_unsent(x);
     return Qnil;
   });
@@ -1481,8 +1537,11 @@ EL_INIT_PRIO(init_process, 150) {
         x->status = ProcObj::St::Signal;
         x->code = SIGKILL;
       }
-    } else {
+    } else if (x->kind != ProcObj::Kind::Real || (x->status != ProcObj::St::Exit && x->status != ProcObj::St::Signal)) {
       // process.c: deleting a connection makes it (exit 0), shown as closed.
+      // (Not a program that has exited and whose sentinel has not run yet: it
+      // is told how the program ended, as process.c's update_status has it.
+      // Told `closed', vc's sentinel signalled "Unexpected process state".)
       x->status = ProcObj::St::Closed;
     }
     std::erase(processes, x->self);

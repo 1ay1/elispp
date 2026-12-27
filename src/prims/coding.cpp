@@ -323,16 +323,42 @@ static std::string bytes_of(Value s) {
   return out;
 }
 
-static bool valid_utf8(std::string_view s) {
-  bool na;
-  std::string m = bytes_to_multibyte(s, &na);
-  for (size_t i = 0; i < m.size();) {
-    int len;
-    int64_t c = string_char(reinterpret_cast<const uint8_t*>(m.data()) + i, &len);
-    if (char_byte8_p(c) || c > MAX_UNICODE_CHAR) return false;
+// One pass over S with no copy. Returns whether bytes_to_multibyte would hand
+// S back unchanged (every non-ASCII sequence well formed); *UNICODE says
+// whether every character is also one of Unicode's.
+static bool multibyte_as_is(std::string_view s, bool* unicode) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
+  const size_t n = s.size();
+  bool uni = true;
+  for (size_t i = 0; i < n;) {
+    if (p[i] < 0x80) {
+      ++i;
+      while (i + 8 <= n) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        if (w & 0x8080808080808080ull) break;
+        i += 8;
+      }
+      while (i < n && p[i] < 0x80) ++i;
+      continue;
+    }
+    const uint8_t c = p[i];
+    const int len = head_len(c);
+    bool ok = c >= 0xC2 && i + size_t(len) <= n && c <= 0xF8;
+    for (int k = 1; ok && k < len; ++k) if ((p[i + size_t(k)] & 0xC0) != 0x80) ok = false;
+    if (!ok) { if (unicode) *unicode = false; return false; }
+    int l;
+    const int64_t ch = string_char(p + i, &l);
+    if (char_byte8_p(ch) || ch > MAX_UNICODE_CHAR) uni = false;
     i += size_t(len);
   }
+  if (unicode) *unicode = uni;
   return true;
+}
+
+static bool valid_utf8(std::string_view s) {
+  bool uni;
+  return multibyte_as_is(s, &uni) && uni;
 }
 
 static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used);
@@ -486,8 +512,19 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   CodingType t = c->type;
   if (t == CodingType::Undecided) t = valid_utf8(raw) ? CodingType::Utf8 : CodingType::RawText;
   int8_t eol_used;
-  std::string in = decode_eol(raw, c->eol, &eol_used);
+  std::string in_store;
+  std::string_view in = raw;
+  if (raw.empty() || std::memchr(raw.data(), '\r', raw.size()) == nullptr) {
+    // no CR, nothing to convert: decode_eol would hand back a copy of a whole file
+    eol_used = c->eol != EOL_DETECT ? c->eol
+               : !raw.empty() && std::memchr(raw.data(), '\n', raw.size()) ? EOL_UNIX : EOL_DETECT;
+  } else {
+    in_store = decode_eol(raw, c->eol, &eol_used);
+    in = in_store;
+  }
   std::string out;
+  std::string_view as_is;   // the decoded text when it is IN's own bytes
+  bool have_as_is = false;
   bool latin_props = false;
   Value latin_charset = Qnil;
   std::vector<CharsetRun> runs;
@@ -497,7 +534,8 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
       std::string_view v = in;
       if (v.starts_with("\xEF\xBB\xBF") && (c->bom || cs.type == CodingType::Undecided)) v.remove_prefix(3);
       bool na;
-      out = bytes_to_multibyte(v, &na);
+      if (multibyte_as_is(v, nullptr)) { as_is = v; have_as_is = true; }
+      else out = bytes_to_multibyte(v, &na);
       break;
     }
     case CodingType::Utf16: {
@@ -573,7 +611,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   *used = bc && vectorp(bc->subsidiaries) && (cs.eol == EOL_DETECT || changed) && eol_idx >= 0 && eol_idx <= 2
               ? xvector(bc->subsidiaries)->items()[eol_idx]
               : (changed ? base : c->name);
-  Value r = make_string(out, true);
+  Value r = make_string(have_as_is ? as_is : std::string_view(out), true);
   if (mb_props) {
     // coding.c produce_charset: each run carries (charset NAME).
     int64_t len = xstring(r)->size;
@@ -680,15 +718,27 @@ static bool ascii_identity(Value s, Coding& c, bool encodep) {
 
 // Decoding for insert-file-contents: always detects EOL and records the
 // precise coding used (decode_coding_object, never the string fast path).
-Value decode_coding_for_file(Value s, Value coding) {
+static Value decode_file_bytes(std::string_view raw, Value coding) {
   Coding& c = check_coding(coding);
   Value used;
-  Value r = decode_bytes(bytes_of(s), c, &used);
+  Value r = decode_bytes(raw, c, &used);
   set_internal(Q<"last-coding-system-used">, used);
   return r;
 }
+Value decode_coding_for_file(Value s, Value coding) { return decode_file_bytes(bytes_of(s), coding); }
+// The same for a file's bytes as read: no Lisp string made of them first.
+Value decode_coding_for_file(std::string_view raw, Value coding) { return decode_file_bytes(raw, coding); }
 
 static Value encode_chars_raw(Value s, Coding& c, Value* used);
+// Whether CODING writes characters as their internal bytes, line ends as they
+// are (UTF-8 without a signature, Unix line ends, nothing to run first): a
+// buffer saved so needs no copy made of it (write-region).
+bool coding_writes_as_is(Value coding) {
+  Coding* c = symbolp(coding) && !nilp(coding) ? find_coding(coding) : nullptr;
+  if (!c || (c->type != CodingType::Utf8 && c->type != CodingType::Undecided)) return false;
+  if (c->bom || consp(c->bom_auto) || !(c->eol == EOL_UNIX || c->eol == EOL_DETECT)) return false;
+  return nilp(coding_prop(*c, Q<":pre-write-conversion">));
+}
 // coding.c encode_coding_object: a :pre-write-conversion function is called
 // with BEG and END of a work buffer holding the text; whatever buffer is
 // current afterwards holds the text to encode.
@@ -1412,18 +1462,54 @@ EL_INIT_PRIO(init_coding, 40) {
   // coding-system-list order, followed by raw-text and no-conversion.
   DEFUN("find-coding-systems-region-internal", (Value a, Value b, Opt<Value> exclude) -> Value {
     std::vector<int64_t> chars;
+    bool collected = false;
     if (stringp(a)) {
       if (!xstring(a)->multibyte() || xstring(a)->size == xstring(a)->size_byte) return Qt;
       chars = string_to_chars(a);
     } else {
       if (nilp(find_symbol_value(Q<"enable-multibyte-characters">))) return Qt;
-      Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
-      if (xstring(s)->size == xstring(s)->size_byte) return Qt;
-      chars = string_to_chars(s);
+      BufferObj* buf = native_of<BufferObj>(current_buffer_value());
+      int64_t from = position_arg(a), to = position_arg(b);
+      if (from > to) std::swap(from, to);
+      if (from >= buf->begv && to <= buf->zv) {
+        // The text itself, each different character once: a save looked at a
+        // copy of the whole file, as 8 bytes a character, sorted.
+        std::vector<uint64_t> bmp(1024, 0);
+        std::vector<int64_t> rest;
+        buf->text.each(size_t(from - 1), size_t(to - from), [&](const char32_t* t, size_t n) {
+          for (size_t i = 0; i < n;) {
+            while (i + 16 <= n) {   // ASCII, sixteen at a step
+              char32_t any = 0;
+              for (size_t k = 0; k < 16; ++k) any |= t[i + k];
+              if (any >= 0x80) break;
+              i += 16;
+            }
+            for (const size_t end = std::min(i + 16, n); i < end; ++i) {
+              const char32_t c = t[i];
+              if (c < 0x80) continue;
+              if (c < 0x10000) bmp[c >> 6] |= uint64_t(1) << (c & 63);
+              else if (rest.empty() || rest.back() != int64_t(c)) rest.push_back(int64_t(c));
+            }
+          }
+        });
+        for (int64_t c = 0x80; c < 0x10000; ++c)
+          if ((bmp[size_t(c) >> 6] >> (c & 63)) & 1) chars.push_back(c);
+        std::sort(rest.begin(), rest.end());
+        rest.erase(std::unique(rest.begin(), rest.end()), rest.end());
+        chars.insert(chars.end(), rest.begin(), rest.end());
+        if (chars.empty()) return Qt;
+        collected = true;
+      } else {
+        Value s = funcall_lisp(Q<"buffer-substring-no-properties">, {a, b});
+        if (xstring(s)->size == xstring(s)->size_byte) return Qt;
+        chars = string_to_chars(s);
+      }
     }
-    std::sort(chars.begin(), chars.end());
-    chars.erase(std::unique(chars.begin(), chars.end()), chars.end());
-    std::erase_if(chars, [](int64_t c) { return c < 0x80; });
+    if (!collected) {
+      std::sort(chars.begin(), chars.end());
+      chars.erase(std::unique(chars.begin(), chars.end()), chars.end());
+      std::erase_if(chars, [](int64_t c) { return c < 0x80; });
+    }
     Value ex = exclude.value_or(Qnil);
     std::vector<Value> safe;
     for (Value l = default_value(Q<"coding-system-list">); consp(l); l = XCDR(l)) {
@@ -1632,7 +1718,8 @@ EL_INIT_PRIO(init_coding, 40) {
       append_char(tmp, int64_t(c));
       return int64_t(tmp.size());
     };
-    for (char32_t c : b->text) {
+    for (size_t i = 0, n = b->text.size(); i < n; ++i) {
+      const char32_t c = b->text[i];
       if (c == U'\n') { ++lines; longest = std::max(longest, cur); total += cur; cur = 0; }
       else cur += c < 0x80 ? 1 : nbytes(c);
     }

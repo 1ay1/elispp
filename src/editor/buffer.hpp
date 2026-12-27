@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 #include "core/types.hpp"
+#include "editor/gap_text.hpp"
 #include "editor/textprop.hpp"
 #include "gc/heap.hpp"
 
@@ -20,9 +21,9 @@ struct BufferObj final : NativeObj {
   explicit BufferObj(BufferObj* base_)
       : text(base_->text), props(base_->props), base(base_), basev(base_->self) {}
   Value name = Qnil;
-  std::u32string own_text;
+  GapText own_text;
   PropList own_props;
-  std::u32string& text;
+  GapText& text;
   PropList& props;                 // text properties, 0-based
   BufferObj* base = nullptr;       // base buffer if indirect
   Value basev = Qnil;
@@ -54,6 +55,19 @@ struct BufferObj final : NativeObj {
   int64_t visited_modtime_sec = 0, visited_modtime_nsec = -2, visited_modtime_size = -1;
   std::vector<MarkerObj*> markers;
   std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
+  // The same overlays by where they are (overlay.cpp).  What covers a
+  // position, and where the next one begins, is asked at every redisplay;
+  // each question looked at every overlay of the buffer.
+  struct OverlayIndex {
+    uint8_t state = 0;   // 0: to be made; 1: text came or went (the places moved); 2: as the overlays are; 3: in order, max_end to be made
+    std::vector<Value> by_start, by_end;
+    std::vector<int64_t> max_end;   // the furthest end among by_start[0..i]
+  } ovx;
+  uint64_t overlay_seq = 0;        // the last overlay's place in OVERLAYS
+  // An overlay here has (or had) functions to call when the text under it
+  // changes (modification-hooks and the two insert- ones).  Few buffers have
+  // any: where none has, a change of the text asks no overlay.
+  bool overlay_hooks = false;
   // Tree-sitter (libs/treesit.cpp): parsers of this (base) buffer, and the
   // linecol caches of buffer.h (bytepos 0 = not tracking line/column).
   Value ts_parser_list = Qnil;
@@ -92,6 +106,7 @@ struct OverlayObj final : NativeObj {
   BufferObj* buf = nullptr;
   Value bufv = Qnil;
   int64_t start = 0, end = 0;      // 1-based
+  uint64_t seq = 0;                // its place among the buffer's overlays, oldest first
   Value plist = Qnil;
   bool front_advance = false, rear_advance = false;
   void trace(Tracer& t) override {
@@ -145,6 +160,10 @@ template <> struct TypeTraits<OverlayObj> {
 void overlays_adjust_insert(BufferObj* b, int64_t pos, int64_t n, bool before_markers);
 void overlays_adjust_delete(BufferObj* b, int64_t from, int64_t to);
 void overlays_detach_all(BufferObj* b);
+/// B's overlays were changed from outside overlay.cpp (cloned, swapped, moved one by one): its index is made again.
+inline void overlays_touched(BufferObj* b) { b->ovx.state = 0; }
+/// The overlays a change of [START, END) concerns (those it is in or beside), oldest first.
+std::vector<Value> overlays_touching(BufferObj* b, int64_t start, int64_t end, bool insertion);
 // Inserting a string, with properties: used by every insertion primitive.
 void insert_string_props(BufferObj* b, Value s, int64_t at1, bool inherit = false);
 
@@ -157,27 +176,47 @@ int64_t position_arg(Value v);
 
 // The first newline at a position in [P, LIMIT), or LIMIT; the last one in
 // [LIMIT, P), or LIMIT - 1. In blocks: a line may be a megabyte.
-inline int64_t next_newline(const BufferObj* b, int64_t p, int64_t limit) {
-  const char32_t* t = b->text.data() - 1;   // t[p]: the character at P
-  if (p >= limit) return limit;
+// [FROM, TO) as indexes into T (wchar_t is char32_t here: the C library's scan).
+inline const char32_t* find_newline_in(const char32_t* t, int64_t from, int64_t to) {
   if constexpr (sizeof(wchar_t) == sizeof(char32_t)) {
-    const void* at = std::wmemchr(reinterpret_cast<const wchar_t*>(t + p), L'\n', size_t(limit - p));
-    return at ? static_cast<const char32_t*>(at) - t : limit;
+    const void* at = std::wmemchr(reinterpret_cast<const wchar_t*>(t + from), L'\n', size_t(to - from));
+    return at ? static_cast<const char32_t*>(at) : t + to;
   } else {
-    return std::find(t + p, t + limit, U'\n') - t;
+    return std::find(t + from, t + to, U'\n');
   }
 }
-inline int64_t prev_newline(const BufferObj* b, int64_t p, int64_t limit) {
-  const char32_t* t = b->text.data() - 1;
-  constexpr int64_t kBlock = 64;
-  while (p - limit >= kBlock) {
-    uint32_t hit = 0;
-    for (int64_t i = p - kBlock; i < p; ++i) hit |= uint32_t(t[i] == U'\n');
-    if (hit) break;
-    p -= kBlock;
+inline int64_t next_newline(const BufferObj* b, int64_t p, int64_t limit) {
+  if (p >= limit) return limit;
+  // (indexes from 0 below: position P is index P - 1)
+  const TextView v = b->text.view();
+  for (int64_t i = p - 1, end = limit - 1; i < end;) {
+    size_t from, to;
+    const char32_t* t = v.stretch(size_t(i), &from, &to);
+    const int64_t stop = std::min<int64_t>(end, int64_t(to));
+    const char32_t* at = find_newline_in(t, i, stop);
+    if (at != t + stop) return (at - t) + 1;
+    i = stop;
   }
-  while (p > limit && t[p - 1] != U'\n') --p;
-  return p - 1;
+  return limit;
+}
+inline int64_t prev_newline(const BufferObj* b, int64_t p, int64_t limit) {
+  const TextView v = b->text.view();
+  // the stretch before the gap, then (for a place after it) the one after
+  for (int64_t i = p - 1; i > limit - 1;) {   // the character at index i - 1 is looked at next
+    size_t from, to;
+    const char32_t* t = v.stretch(size_t(i - 1), &from, &to);
+    const int64_t low = std::max<int64_t>(limit - 1, int64_t(from));
+    constexpr int64_t kBlock = 64;
+    while (i - low >= kBlock) {
+      uint32_t hit = 0;
+      for (int64_t k = i - kBlock; k < i; ++k) hit |= uint32_t(t[k] == U'\n');
+      if (hit) break;
+      i -= kBlock;
+    }
+    while (i > low && t[i - 1] != U'\n') --i;
+    if (i > low) return i;   // t[i - 1] is the newline: position i
+  }
+  return limit - 1;
 }
 
 }  // namespace el

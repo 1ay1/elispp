@@ -46,6 +46,8 @@ struct ProcObj final : NativeObj {
   bool server = false, datagram = false, inherit_coding = false;
   std::string pending;          // undecoded bytes (partial UTF-8 sequences)
   std::string unsent;           // what is still to be written to it, oldest first (process.c write_queue)
+  size_t unsent_off = 0;        // how much of `unsent' is written already
+  bool big_in = false, big_out = false;   // its pipes were asked to be a megabyte (grow_pipe)
   std::string tty_in, tty_out, tty_err;   // pty slave names per stream (process-tty-name)
   std::string fail_msg;         // status message for Failed / network close
   int listen_watch = -1, connect_watch = -1;   // fd registrations (netproc.cpp)

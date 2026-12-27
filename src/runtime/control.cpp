@@ -46,6 +46,7 @@ Value register_subr(const char* name, SubrFn fn, int16_t min_args, int16_t max_a
   s->name = name;
   s->min_args = min_args;
   s->max_args = max_args;
+  s->barrier = 1;
   Value sym = intern(name);
   s->sym = sym;
   Value v = make_vec_value(s);
@@ -469,11 +470,14 @@ EL_INIT_PRIO(init_control, 20) {
 
   // Emacs 31: (signal ERROR-OBJECT) re-signals an error object (DATA optional).
   DEFUN("signal", (Value sym, Opt<Value> data) -> Value {
-    if (!data && consp(sym)) xsignal(Qnil, sym);
-    xsignal(sym, data.value_or(Qnil));
+    if (!data && consp(sym)) xsignal_lisp(Qnil, sym);
+    xsignal_lisp(sym, data.value_or(Qnil));
   });
-  DEFUN("throw", (Value tag, Value v) -> Value { lisp_throw(tag, v); });
-  DEFUN("funcall", (Value fn, Rest r) -> Value { return funcall(fn, r.p, r.n); });
+  DEFUN("throw", (Value tag, Value v) -> Value { lisp_throw_lisp(tag, v); });
+  // (nothing in these two's frames: a jump may pass them; runtime.hpp, jumps)
+  xsubr(xsymbol(Q<"signal">)->function)->barrier = 0;
+  xsubr(xsymbol(Q<"throw">)->function)->barrier = 0;
+  DEFUN("funcall", (Value fn, Rest r) -> Value { return funcall_raw(fn, r.p, r.n); });
   DEFUN("apply", (Value fn, Rest r) -> Value {
     if (r.n == 0) {
       // (apply '(f . args))
@@ -488,10 +492,12 @@ EL_INIT_PRIO(init_control, 20) {
     int64_t k = r.n - 1;
     for (Value l = last; consp(l); l = XCDR(l)) base[k++] = XCAR(l);
     vm_sp = base + total;
-    Value res = funcall(fn, base, total);
+    Value res = funcall_raw(fn, base, total);
     vm_sp = base;
     return res;
   });
+  xsubr(xsymbol(Q<"funcall">)->function)->barrier = 0;
+  xsubr(xsymbol(Q<"apply">)->function)->barrier = 0;
   // eval.c Feval binds Vinternal_interpreter_environment: (defvar X) forms
   // evaluated inside stay local to this `eval'.
   DEFUN("eval", (Value form, Opt<Value> lex) -> Value {

@@ -618,8 +618,9 @@ EL_INIT(init_fileio) {
     }
     if (nilp(find_symbol_value(Q<"enable-multibyte-characters">)))
       coding = funcall_lisp(Q<"coding-system-change-text-conversion">, {coding, Q<"raw-text">});
-    extern Value decode_coding_for_file(Value s, Value coding);
-    Value s = decode_coding_for_file(make_string(text, false), coding);
+    extern Value decode_coding_for_file(std::string_view raw, Value coding);
+    Value s = decode_coding_for_file(std::string_view(text), coding);
+    std::string().swap(text);   // a big file's bytes are not kept while its text is inserted
     GcRoot keep(s);
     Value used = find_symbol_value(Q<"last-coding-system-used">);
     bool replacing = replace && !nilp(*replace);
@@ -857,8 +858,24 @@ EL_INIT(init_fileio) {
     GcRoot keepc(coding);
     set_internal(Q<"last-coding-system-used">, coding);
 
-    // The text, with the annotations interspersed (a_write).
-    Value text = stringp(start) ? start
+    // The text, with the annotations interspersed (a_write). A buffer written
+    // as its own bytes (UTF-8, Unix line ends) is not made a string first, and
+    // that string another: it goes to the file a megabyte at a time below.
+    extern bool coding_writes_as_is(Value coding);
+    int64_t stream_from = 0, stream_to = 0;
+    bool stream = false;
+    if (!stringp(start) && !consp(annotations) && current_buffer()->multibyte && coding_writes_as_is(coding)) {
+      BufferObj* b = current_buffer();
+      stream_from = position_arg(start), stream_to = position_arg(end);
+      if (stream_from > stream_to) std::swap(stream_from, stream_to);
+      if (stream_from >= b->begv && stream_to <= b->zv) {
+        char32_t most = 0;   // a raw byte is written as itself, not as its two bytes: the long way
+        b->text.each(size_t(stream_from - 1), size_t(stream_to - stream_from),
+                     [&](const char32_t* t, size_t k) { for (size_t i = 0; i < k; ++i) most = std::max(most, t[i]); });
+        stream = most <= char32_t(MAX_5_BYTE_CHAR);
+      }
+    }
+    Value text = stream ? Qnil : stringp(start) ? start
                                 : funcall_lisp(Q<"buffer-substring-no-properties">, {start, end});
     GcRoot keept(text);
     if (!stringp(start) && consp(annotations)) {
@@ -875,7 +892,7 @@ EL_INIT(init_fileio) {
       if (stop > pos) pieces = cons(funcall_lisp(Q<"buffer-substring-no-properties">, {make_fixnum(pos), make_fixnum(stop)}), pieces);
       text = funcall_lisp(Q<"apply">, {Q<"concat">, nreverse_list(pieces)});
     }
-    Value enc = funcall_lisp(Q<"encode-coding-string">, {text, coding, Qt});
+    Value enc = stream ? Qnil : funcall_lisp(Q<"encode-coding-string">, {text, coding, Qt});
     GcRoot keepe(enc);
     set_internal(Q<"last-coding-system-used">, coding);
 
@@ -903,14 +920,31 @@ EL_INIT(init_fileio) {
         file_error("Setting file position", filename, err);
       }
     }
-    std::string_view out = xstring(enc)->sv();
     bool ok = true;
     int save_errno = 0;
-    for (size_t off = 0; off < out.size();) {
-      ssize_t w = write(fd, out.data() + off, out.size() - off);
-      if (w < 0 && errno == EINTR) continue;
-      if (w <= 0) { ok = false; save_errno = errno; break; }
-      off += size_t(w);
+    const auto put = [&](const char* data, size_t n) {
+      for (size_t off = 0; ok && off < n;) {
+        ssize_t w = write(fd, data + off, n - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { ok = false; save_errno = errno; break; }
+        off += size_t(w);
+      }
+    };
+    if (stream) {
+      BufferObj* b = current_buffer();
+      stream_to = std::min(stream_to, b->z());
+      stream_from = std::min(stream_from, stream_to);
+      constexpr size_t kChars = size_t(1) << 18;   // at most 5 bytes each
+      std::unique_ptr<uint8_t[]> bytes(new uint8_t[kChars * 5]);
+      b->text.each(size_t(stream_from - 1), size_t(stream_to - stream_from), [&](const char32_t* t, size_t k) {
+        for (size_t i = 0; ok && i < k; i += kChars) {
+          const uint8_t* e = chars_encode(t + i, std::min(kChars, k - i), bytes.get());
+          put(reinterpret_cast<const char*>(bytes.get()), size_t(e - bytes.get()));
+        }
+      });
+    } else {
+      std::string_view out = xstring(enc)->sv();
+      put(out.data(), out.size());
     }
     struct stat st{};
     bool have_mtime = false;

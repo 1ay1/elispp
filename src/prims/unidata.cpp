@@ -234,6 +234,28 @@ Value syntax_entry_of(int64_t c) {
 
 int syntax_class_of(int64_t c) {
   if (nilp(std_syntax)) return c < 128 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) ? 2 : 1;
+  // ASCII, which nearly all of a file is: its classes in this buffer's table,
+  // kept while no char-table is written (a regexp's \\s- asked the table, and
+  // its parent's, for every character it passed).
+  if (c >= 0 && c < 128) [[likely]] {
+    struct Kept {
+      int8_t ascii[128];
+      Value of = Qnil, of_std = Qnil;
+      uint64_t writes = ~uint64_t(0);
+      Kept() { staticpro(&of); staticpro(&of_std); }   // rooted: an address is never reused under us
+    };
+    static Kept k;
+    BufferObj* b = current_buffer();
+    const Value t = b && char_table_p(b->syntax_table) ? b->syntax_table : std_syntax;
+    if (!(k.of == t) || !(k.of_std == std_syntax) || k.writes != char_table_writes) [[unlikely]] {
+      for (int i = 0; i < 128; ++i) {
+        Value e = syntax_entry_of(i);
+        k.ascii[i] = int8_t(!consp(e) || !fixnump(XCAR(e)) ? 2 : int(xfixnum(XCAR(e)) & 0xFFFF) & 127);
+      }
+      k.of = t, k.of_std = std_syntax, k.writes = char_table_writes;
+    }
+    return k.ascii[c];
+  }
   Value e = syntax_entry_of(c);
   if (!consp(e) || !fixnump(XCAR(e))) return 2;
   return int(xfixnum(XCAR(e)) & 0xFFFF);
