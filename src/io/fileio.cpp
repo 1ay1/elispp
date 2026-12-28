@@ -698,6 +698,11 @@ EL_INIT(init_fileio) {
       if (!fixnump(v) || xfixnum(v) < 0 || xfixnum(v) > b->zv - b->pt) wrong_type(Q<"inserted-chars">, v);
       return xfixnum(v);
     };
+    // The deletions and insertions above ran change hooks, which may encode
+    // things of their own (Eglot counts columns in UTF-16): what this read was
+    // decoded with is still `used' (fileio.c sets it here), or a file reverted
+    // would be saved in the hooks' coding.
+    if (!nilp(used)) funcall_lisp(Q<"set">, {Q<"last-coding-system-used">, used});
     if (!nilp(funcall_lisp(Q<"fboundp">, {Q<"after-insert-file-set-coding">}))) {
       Value v = funcall_lisp(Q<"after-insert-file-set-coding">, {make_fixnum(inserted), visitv});
       if (!nilp(v)) inserted = check_inserted(v);

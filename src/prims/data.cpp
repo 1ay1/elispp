@@ -547,7 +547,7 @@ EL_INIT(init_data) {
   DEFUN("null", (Value a) -> bool { return nilp(a); });
   DEFUN("not", (Value a) -> bool { return nilp(a); });
   DEFUN("identity", (Value a) -> Value { return a; });
-  DEFUN("type-of", (Value a) -> Value { return type_of(a); });
+  DEFUN("type-of", (Value a) -> Value { return lisp_symbolp(a) ? Qsymbol : type_of(a); });
   DEFUN("cl-type-of", (Value a) -> Value {
     if (nilp(a)) return intern("null");
     if (a == Qt) return intern("boolean");

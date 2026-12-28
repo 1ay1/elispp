@@ -795,6 +795,10 @@ static Value call_process(Value program, Value infile, Value dest, Value display
   if (out_file >= 0) close(out_file);
   if (err_file >= 0) close(err_file);
   if (null_fd >= 0) close(null_fd);
+  // A filter (rg --passthru, a formatter) writes as it reads: with more than a
+  // pipe holds on each side, feeding all the input before reading any output
+  // is two programs waiting on each other for good.  So read while writing.
+  std::string early;
   if (feed_region) {
     std::string data;
     for (int64_t c : string_to_chars(region)) {
@@ -802,8 +806,23 @@ static Value call_process(Value program, Value infile, Value dest, Value display
       else append_char(data, c);
     }
     size_t off = 0;
+    const bool both = !async && s.out_fd >= 0;
+    bool out_open = both;
+    if (both) fcntl(s.in_fd, F_SETFL, fcntl(s.in_fd, F_GETFL) | O_NONBLOCK);
     while (off < data.size()) {
+      if (both) {
+        pollfd fds[2] = {{s.in_fd, POLLOUT, 0}, {out_open ? s.out_fd : -1, POLLIN, 0}};
+        if (::poll(fds, 2, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+          char buf[65536];
+          ssize_t n = ::read(s.out_fd, buf, sizeof buf);
+          if (n > 0) early.append(buf, size_t(n));
+          else if (!(n < 0 && errno == EINTR)) out_open = false;
+        }
+        if (!(fds[0].revents & (POLLOUT | POLLERR | POLLHUP))) continue;
+      }
       ssize_t w = ::write(s.in_fd, data.data() + off, data.size() - off);
+      if (w < 0 && (errno == EAGAIN || errno == EINTR)) continue;
       if (w <= 0) break;
       off += size_t(w);
     }
@@ -811,7 +830,7 @@ static Value call_process(Value program, Value infile, Value dest, Value display
   }
   if (async) return Qnil;
   if (s.out_fd >= 0) {
-    std::string pending;
+    std::string pending = std::move(early);
     char buf[65536];
     for (;;) {
       ssize_t n = ::read(s.out_fd, buf, sizeof buf);

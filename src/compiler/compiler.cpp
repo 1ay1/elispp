@@ -1211,7 +1211,7 @@ inline Value natnump_(Value a) {
   if (fixnump(a)) [[likely]] return boolv(xfixnum(a) >= 0);
   return slow1(Q<"natnump">, a);
 }
-inline Value type_of_(Value a) { return el::type_of(a); }
+inline Value type_of_(Value a) { return lisp_symbolp(a) ? Qsymbol : el::type_of(a); }
 inline Value recordp_(Value a) { return boolv(recordp(a)); }
 inline Value plist_get2(Value pl, Value prop) { return el::plist_get(pl, prop, Qnil); }
 inline Value gethash2(Value k, Value h) { return el::hash_get(k, h, Qnil); }
@@ -1234,7 +1234,9 @@ inline Value cdar_(Value x) { return el::cdr(el::car(x)); }
 inline Value vectorp_(Value a) { return boolv(vectorp(a)); }
 inline Value floatp_(Value a) { return boolv(floatp(a)); }
 inline Value keywordp_(Value a) {
-  return boolv(symbolp(a) && !nilp(a) && xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':'));
+  // (a symbol the compiler read with its position is one too: a macro looks for its keywords among those)
+  if (!symbolp(a)) return symbols_with_pos_enabled_flag ? slow1(Q<"keywordp">, a) : Qnil;
+  return boolv(!nilp(a) && xsymbol(a)->interned == 1 && symbol_name(a).starts_with(':'));
 }
 
 // The buffer's own: where point is and what is there.
