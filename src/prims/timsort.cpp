@@ -15,6 +15,7 @@
 namespace el {
 
 bool value_less(Value a, Value b);   // lists.cpp
+int compare_strings(Value a, Value b);   // strings.cpp
 
 namespace {
 
@@ -86,10 +87,12 @@ struct merge_state {
   GcVec temp;   // backs `a' (keys, then values when keyed)
   reloc rl;
   Value predicate;   // nil: value<
+  bool by_string = false;   // it is string-lessp itself
 };
 
 inline bool inorder(merge_state* ms, Value a, Value b) {
   if (nilp(ms->predicate)) return value_less(a, b);
+  if (ms->by_string && stringp(a) && stringp(b)) return compare_strings(a, b) < 0;
   return !nilp(funcall_lisp(ms->predicate, {a, b}));
 }
 
@@ -217,6 +220,7 @@ void merge_init(merge_state* ms, const ptrdiff_t list_size, sortslice* lo, Value
   ms->listlen = list_size;
   ms->basekeys = lo->keys;
   ms->predicate = predicate;
+  ms->by_string = pvecp(predicate, PVec::Subr) && std::strcmp(static_cast<Subr*>(xvec(predicate))->name, "string-lessp") == 0;
   ms->rl = {nullptr, nullptr, nullptr, 0};
 }
 

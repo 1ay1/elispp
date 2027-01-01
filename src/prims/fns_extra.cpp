@@ -442,9 +442,7 @@ EL_INIT(init_fns_extra) {
     int64_t p = position_arg(pos);
     if (p < 1 || p > b->z()) return Qnil;
     if (!b->multibyte) return make_fixnum(p);   // unibyte: a character is a byte
-    int64_t bytes = 1;
-    for (int64_t i = 1; i < p; ++i) bytes += char_bytes(int64_t(b->text[size_t(i - 1)]));
-    return make_fixnum(bytes);
+    return make_fixnum(buf_charpos_to_bytepos(b, p));
   });
   DEFUN("byte-to-position", (Int64 byte) -> Value {
     // editfns.c: nil outside [BEG_BYTE, Z_BYTE]; a byte inside a
@@ -453,15 +451,9 @@ EL_INIT(init_fns_extra) {
     int64_t target = byte.get();
     if (target < 1) return Qnil;
     if (!b->multibyte) return target > b->z() ? Qnil : make_fixnum(target);
-    int64_t bytes = 1, p = 1;
-    while (p < b->z()) {
-      int64_t nb = bytes + char_bytes(int64_t(b->text[size_t(p - 1)]));
-      if (nb > target) break;
-      bytes = nb;
-      ++p;
-    }
-    if (p == b->z() && bytes < target) return Qnil;
-    return make_fixnum(p);
+    if (target > buf_charpos_to_bytepos(b, b->z())) return Qnil;
+    const int64_t p = buf_bytepos_to_charpos(b, target);
+    return make_fixnum(buf_charpos_to_bytepos(b, p) > target ? p - 1 : p);
   });
   DEFUN("get-pos-property-placeholder", () -> Value { return Qnil; });
   DEFUN("ngettext", (Str a, Str b, Int64 n) -> Value { return n.get() == 1 ? a : b; });

@@ -138,6 +138,27 @@ static int64_t literal_find(const TextView& t, const std::u32string& pat, bool f
   for (int64_t& k : skip) k = m;
   if (forward) {
     for (int64_t i = 0; i + 1 < m; ++i) skip[p[size_t(i)] & 255] = m - 1 - i;
+    // A short string's length is a short step: 32 places at a time are passed
+    // over where none has both its first character and its last (or something
+    // beyond ASCII, which may fold to either), in the processor's wide registers.
+    char32_t first[2], final[2];
+    const auto spelled = [&](char32_t c, char32_t* out) {   // the ASCII that reads as C: one, or two cases
+      int n = 0;
+      out[0] = out[1] = c;
+      if (!fold) return true;
+      for (int a = 0; a < 128; ++a)
+        if (low[a] == c) {
+          if (n == 2) return false;
+          out[n++] = char32_t(a);
+          if (n == 1) out[1] = out[0];
+        }
+      return true;
+    };
+    bool wide = m <= 16;
+    const uint32_t other = fold ? 1 : 0;
+    // the places before this one have been looked at; not made ready for a find close by (`return' again and again)
+    int64_t looked = start + 200;
+    first[0] = ~char32_t(0);
     for (int64_t at = start; at + m <= lim;) {
       // Where the text lies in one piece (all of it but at the gap), by its own address.
       size_t from, to;
@@ -146,6 +167,19 @@ static int64_t literal_find(const TextView& t, const std::u32string& pat, bool f
       if (t.raw == 0 && at + m <= piece) {
         const char32_t want = p[size_t(m - 1)];
         while (at + m <= piece) {
+          if (wide && at >= looked) {
+            if (first[0] == ~char32_t(0) && !(spelled(p[0], first) && spelled(p[size_t(m - 1)], final))) { wide = false; continue; }
+            for (; at + 31 + m <= piece; at += 32) {
+              const char32_t *a = d + at, *z = a + (m - 1);
+              uint32_t hit = 0;
+              for (int k = 0; k < 32; ++k)
+                hit |= (uint32_t(a[k] == first[0]) | uint32_t(a[k] == first[1]) | (other & uint32_t(a[k] > 0x7f))) &
+                       (uint32_t(z[k] == final[0]) | uint32_t(z[k] == final[1]) | (other & uint32_t(z[k] > 0x7f)));
+              if (hit != 0) break;
+            }
+            looked = at + 32;
+          }
+          if (at + m > piece) break;
           const char32_t c = d[at + m - 1];
           const char32_t last = !fold ? c : c < 256 ? low[c] : char32_t(canon_char(c));
           if (last == want) {
@@ -216,17 +250,25 @@ static Value buffer_search(Value re, Value bound, Value noerror, Value count, bo
     return make_fixnum(b->pt);
   }
   if (!regexp && xstring(re)->size > 0) {
-    // (plain characters only: a raw byte, or a unibyte buffer's, is the regexp matcher's to read)
-    const std::u32string pat = to_u32(re);
-    bool plain = b->multibyte;
-    for (char32_t c : pat) if (c >= 0x80 && (!xstring(re)->multibyte() || c >= 0x3FFF00)) plain = false;
+    // (plain characters only: a raw byte in multibyte text is the regexp matcher's to read.
+    // A unibyte buffer's are the bytes themselves, and the string's the same, whichever kind it is.)
+    std::u32string pat = to_u32(re);
+    TextView plain_view = view;
+    if (!b->multibyte) plain_view.raw = 0;
+    bool plain = true;
+    for (char32_t& c : pat) {
+      if (c < 0x80) continue;
+      if (b->multibyte) plain = plain && xstring(re)->multibyte() && c < 0x3FFF00;
+      else if (c >= 0x3FFF80) c &= 0xFF;
+      else plain = plain && c < 0x100;
+    }
     if (plain) {
       const int64_t origin = b->begv, m = int64_t(pat.size());
       const bool fold = case_fold();
       int64_t pt = b->pt, found = -1;
       for (int64_t k = 0; k < n; ++k) {
         const int64_t last = found;
-        found = literal_find(view, pat, fold, pt - origin, lim - origin, forward);
+        found = literal_find(plain_view, pat, fold, pt - origin, lim - origin, forward);
         if (found < 0) {
           // (search.c records each match as it is made: of several asked for, the last one found stays)
           if (k > 0) set_match({last, last + m}, origin, current_buffer_value());

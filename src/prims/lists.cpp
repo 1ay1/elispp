@@ -172,6 +172,7 @@ static Value mapcar_vec(Value fn, Value seq, bool collect) {
 
 // ------------------------------------------------------------ sorting
 
+int compare_strings(Value a, Value b);   // strings.cpp
 static int value_cmp(Value a, Value b, int depth);
 bool value_less(Value a, Value b) { return value_cmp(a, b, 200) < 0; }
 
@@ -197,15 +198,9 @@ tail:
     int c = arith_cmp(a, b);
     return c == 2 ? 0 : c;  // NaN: unordered
   }
-  if (stringp(a) && stringp(b)) {
-    auto x = string_to_chars(a), y = string_to_chars(b);
-    return x < y ? -1 : x > y;
-  }
+  if (stringp(a) && stringp(b)) return compare_strings(a, b);
   if (symbolp(a)) {
-    if (symbolp(b)) {
-      auto x = string_to_chars(xsymbol(a)->name), y = string_to_chars(xsymbol(b)->name);
-      return x < y ? -1 : x > y;
-    }
+    if (symbolp(b)) return compare_strings(xsymbol(a)->name, xsymbol(b)->name);
     if (consp(b) && nilp(a)) return -1;
   }
   if (consp(a)) {

@@ -31,13 +31,18 @@
 #include "core/platform.hpp"
 #include "dump/dump.hpp"
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -47,6 +52,7 @@
 #include "gc/heap.hpp"
 #include "host/frame.hpp"
 #include "io/print.hpp"
+#include "libs/treesit.hpp"
 #include "host/window.hpp"
 #include "prims/chartab.hpp"
 #include "prims/defun.hpp"
@@ -81,14 +87,22 @@ Value marker_object(MarkerObj* m);
 std::vector<Value*>& gc_static_roots();   // gc/heap.cpp
 extern Value Vobarray;
 extern Value Vtoplevel_specials;
-bool read_file(const std::string& path, std::string* out);   // io/load.cpp
 
 namespace {
 
 enum ObjKind : uint8_t {
   OK_CONS = 1, OK_FLOAT, OK_STRING, OK_SYMBOL, OK_VECTOR, OK_RECORD, OK_CLOSURE, OK_BIGNUM,
-  OK_BOOLVEC, OK_HASH, OK_CHARTAB, OK_OBARRAY, OK_MARKER, OK_OVERLAY, OK_BUFFER
+  OK_BOOLVEC, OK_HASH, OK_CHARTAB, OK_OBARRAY, OK_MARKER, OK_OVERLAY, OK_BUFFER, OK_TSQUERY
 };
+
+// A compiled query is its language and its source: it is compiled again when it is first used.
+struct QueryParts { Value* language = nullptr; Value* source = nullptr; explicit operator bool() const { return language != nullptr; } };
+QueryParts query_parts([[maybe_unused]] Value v) {
+#if ELISPP_HAVE_TREESIT
+  if (TsQueryObj* q = xts_query(v)) return {&q->language, &q->source};
+#endif
+  return {};
+}
 
 // Value codes: 0 unbound, 4 nil, 8 t, 12 KEEP; (zigzag << 2) | 1 fixnum;
 // (i << 2) | 2 new object i; (j << 2) | 3 base object j.
@@ -195,6 +209,7 @@ template <class F> void each_child(Value v, F&& f) {
       for (Value* p : WINDOW_VALUE_FIELDS(w)) f(*p);
       return;
     }
+    case PVec::Lib: if (const QueryParts q = query_parts(v)) { f(*q.language); f(*q.source); } return;
     default: return;
   }
 }
@@ -304,7 +319,7 @@ uint64_t base_fingerprint() {
 }
 
 // ------------------------------------------------------------ file
-constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '2'};
+constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '3'};
 
 std::string self_exe() { return el::platform::executable_path(); }
 
@@ -383,23 +398,63 @@ bool disabled() {
 }
 bool verbose() { return std::getenv("ELISPP_SNAPSHOT_VERBOSE") != nullptr; }
 
-// 64-bit FNV-1a over the metadata and body (8 bytes at a time with a
-// final mix): catches truncation and bit rot before any heap is touched.
+// 64-bit FNV-1a over the metadata and body (four lanes of 8 bytes at a time
+// with a final mix): catches truncation and bit rot before any heap is touched.
 uint64_t checksum(std::string_view a, std::string_view b) {
+  constexpr uint64_t prime = 1099511628211ull;
   uint64_t h = 14695981039346656037ull;
   for (std::string_view s : {a, b}) {
     size_t i = 0;
-    for (; i + 8 <= s.size(); i += 8) {
-      uint64_t w;
-      std::memcpy(&w, s.data() + i, 8);
-      h = (h ^ w) * 1099511628211ull;
-      h ^= h >> 29;
+    uint64_t lane[4] = {h, h ^ 1, h ^ 2, h ^ 3};
+    for (; i + 32 <= s.size(); i += 32) {
+      uint64_t w[4];
+      std::memcpy(w, s.data() + i, 32);
+      for (int k = 0; k < 4; ++k) {
+        lane[k] = (lane[k] ^ w[k]) * prime;
+        lane[k] ^= lane[k] >> 29;
+      }
     }
-    for (; i < s.size(); ++i) h = (h ^ uint8_t(s[i])) * 1099511628211ull;
-    h = (h ^ s.size()) * 1099511628211ull;
+    for (uint64_t l : lane) { h = (h ^ l) * prime; h ^= h >> 29; }
+    for (; i < s.size(); ++i) h = (h ^ uint8_t(s[i])) * prime;
+    h = (h ^ s.size()) * prime;
   }
   return h;
 }
+
+// A file's bytes where the system has them (the snapshot is replaced by
+// renaming another over it, never written to).
+struct Mapped {
+  void* at = MAP_FAILED;
+  size_t size = 0;
+  explicit Mapped(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    int flags = MAP_PRIVATE;
+#ifdef MAP_POPULATE
+    flags |= MAP_POPULATE;
+#endif
+    if (::fstat(fd, &st) == 0 && st.st_size > 0) at = ::mmap(nullptr, size = size_t(st.st_size), PROT_READ, flags, fd, 0);
+    ::close(fd);
+  }
+  Mapped(const Mapped&) = delete;
+  ~Mapped() { if (at != MAP_FAILED) ::munmap(at, size); }
+  explicit operator bool() const { return at != MAP_FAILED; }
+  std::string_view bytes() const { return {static_cast<const char*>(at), size}; }
+};
+
+// The kinds whose contents are only values of their own: filling one in
+// touches nothing else. They come first in the file, the conses before the
+// rest, and are filled in by as many threads as there are, CHUNK at a time.
+int restore_order(Value v) {
+  switch (v.bits & TAG_MASK) {
+    case T_CONS: return 0;
+    case T_FLOAT: case T_STRING: return 1;
+    case T_SYMBOL: return 2;
+    default: return pvecp(v, PVec::Normal) || pvecp(v, PVec::Record) || pvecp(v, PVec::Closure) ? 1 : 2;
+  }
+}
+constexpr uint64_t CHUNK = 16384;
 
 // ------------------------------------------------------------ writer
 struct Writer {
@@ -454,13 +509,11 @@ struct Writer {
     switch (x->type) {
       case PVec::Normal: out.u8(OK_VECTOR); out.u64(x->size); return;
       case PVec::Record: out.u8(OK_RECORD); out.u64(x->size); return;
-      case PVec::Closure: {
-        Closure* c = static_cast<Closure*>(x);
+      case PVec::Closure:
         // (what it captured is in its environment, below: it comes back as a
         // closure not compiled yet)
         out.u8(OK_CLOSURE); out.u64(x->size);
         return;
-      }
       case PVec::Bignum: {
         out.u8(OK_BIGNUM);
         char* s = mpz_get_str(nullptr, 16, xbignum(v)->z);
@@ -480,6 +533,7 @@ struct Writer {
       case PVec::Marker: out.u8(OK_MARKER); return;
       case PVec::Overlay: out.u8(OK_OVERLAY); return;
       case PVec::Buffer: out.u8(OK_BUFFER); return;
+      case PVec::Lib: if (query_parts(v)) { out.u8(OK_TSQUERY); return; } break;
       default: break;
     }
     throw DumpUnsupported{"object type " + std::to_string(int(x->type)) + " created during loadup"};
@@ -531,7 +585,10 @@ struct Writer {
         for (uint64_t i = 0; i < x->size; ++i) out.val(c->slots()[i]);
         return;
       }
-      case PVec::Bignum: case PVec::BoolVector: case PVec::Subr: case PVec::Lib: return;
+      case PVec::Lib:
+        if (const QueryParts q = query_parts(v)) { out.val(*q.language); out.val(*q.source); }
+        return;
+      case PVec::Bignum: case PVec::BoolVector: case PVec::Subr: return;
       case PVec::HashTable: {
         Value tn, cmp, hfn, weak; int kind;
         hash_table_dump_header(v, &tn, &cmp, &hfn, &kind, &weak);
@@ -630,8 +687,9 @@ struct Writer {
 
 // ------------------------------------------------------------ reader
 struct Reader {
-  std::vector<Value> objs;
-  GcVec root;
+  std::unique_ptr<Value[]> made;   // the objects, by number
+  const Value* objs = nullptr;
+  size_t nobjs = 0;
   DumpIn in;
   bool keep = false;   // last decoded value was KEEP
 
@@ -643,7 +701,7 @@ struct Reader {
     if (c == ENC_KEEP) { keep = true; return Qunbound; }
     switch (c & 3) {
       case 1: { uint64_t z = c >> 2; return make_fixnum(int64_t(z >> 1) ^ -int64_t(z & 1)); }
-      case 2: if ((c >> 2) < objs.size()) return objs[c >> 2]; break;
+      case 2: if ((c >> 2) < nobjs) return objs[c >> 2]; break;
       case 3: if ((c >> 2) < base_objects.size()) return base_objects[c >> 2]; break;
     }
     in.bad = true;
@@ -829,7 +887,10 @@ void restore_body(Reader& R, Value v, Pending& P) {
       w->horizontal = fl & 1; w->mini = fl & 2; w->live_ = fl & 4; w->deleted = fl & 8; w->cursor_off = fl & 16;
       return;
     }
-    case PVec::Subr: case PVec::Lib: case PVec::Bignum: case PVec::BoolVector: return;
+    case PVec::Lib:
+      if (const QueryParts q = query_parts(v)) { *q.language = in.val(); *q.source = in.val(); }
+      return;
+    case PVec::Subr: case PVec::Bignum: case PVec::BoolVector: return;
     default: break;
   }
   in.bad = true;
@@ -873,6 +934,9 @@ Value make_shell(Reader& R, uint8_t kind) {
       b->self = v;
       return v;
     }
+#if ELISPP_HAVE_TREESIT
+    case OK_TSQUERY: return make_lib(new TsQueryObj);
+#endif
   }
   in.bad = true;
   return Qnil;
@@ -959,7 +1023,7 @@ void pdump_save(const PdumpKey& key) {
       if (base_index.count(v.bits)) return;
       if (identity_kind(v) && !symbolp(v) && !pvecp(v, PVec::HashTable) && !pvecp(v, PVec::CharTable) &&
           !pvecp(v, PVec::Obarray) && !pvecp(v, PVec::Marker) && !pvecp(v, PVec::Overlay) &&
-          !pvecp(v, PVec::Buffer))
+          !pvecp(v, PVec::Buffer) && !query_parts(v))
         throw DumpUnsupported{"new identity object of type " + std::to_string(int(xvec(v)->type))};
       W.index[v.bits] = W.objs.size();
       W.objs.push_back(v);
@@ -978,9 +1042,28 @@ void pdump_save(const PdumpKey& key) {
       const char* val = std::getenv(e.c_str());
       meta.bytes(e); meta.u8(val != nullptr); meta.bytes(val ? val : "");
     }
-    W.out.u64(W.objs.size());
-    for (Value v : W.objs) W.shell(v);
-    for (Value v : W.objs) W.body(v);
+    // what fills itself in first (restore_order), otherwise as found
+    std::stable_sort(W.objs.begin(), W.objs.end(), [](Value a, Value b) { return restore_order(a) < restore_order(b); });
+    uint64_t ncons = 0, nsimple = 0;
+    for (size_t i = 0; i < W.objs.size(); ++i) {
+      W.index[W.objs[i].bits] = i;
+      const int o = restore_order(W.objs[i]);
+      ncons += o == 0;
+      nsimple += o < 2;
+    }
+    W.out.u64(W.objs.size()); W.out.u64(ncons); W.out.u64(nsimple);
+    for (size_t i = ncons; i < W.objs.size(); ++i) W.shell(W.objs[i]);
+    std::string head;
+    std::swap(head, W.out.buf);
+    std::vector<uint64_t> starts;
+    for (size_t i = 0; i < nsimple; ++i) {
+      if (i % CHUNK == 0) starts.push_back(W.out.buf.size());
+      W.body(W.objs[i]);
+    }
+    std::swap(head, W.out.buf);   // (HEAD: the simple bodies now)
+    for (uint64_t s : starts) W.out.u64(s);
+    W.out.bytes(head);
+    for (size_t i = nsimple; i < W.objs.size(); ++i) W.body(W.objs[i]);
     uint64_t nbase = 0;
     for (Value v : base_objects) if (!subrp(v) && !pvecp(v, PVec::Lib)) ++nbase;
     W.out.u64(nbase);
@@ -1024,8 +1107,9 @@ bool pdump_restore(const PdumpKey& key) {
   std::string kb = key_blob(key);
   std::string path = cache_path(kb);
   if (path.empty()) return false;
-  std::string blob;
-  if (!read_file(path, &blob)) return false;
+  const Mapped file(path);
+  if (!file) return false;
+  const std::string_view blob = file.bytes();
   auto reject = [&](const char* why) {
     if (verbose()) fprintf(stderr, "[snapshot] ignored %s: %s\n", path.c_str(), why);
     return false;
@@ -1067,12 +1151,44 @@ bool pdump_restore(const PdumpKey& key) {
   R.in.ctx = &R;
   bool saved_inhibit = gc_inhibit;
   gc_inhibit = true;
-  uint64_t n = R.in.u64();
-  R.objs.resize(size_t(n));
-  for (uint64_t i = 0; i < n && !R.in.bad; ++i) R.objs[i] = make_shell(R, R.in.u8());
-  R.root.assign(R.objs.begin(), R.objs.end());
+  const uint64_t n = R.in.u64(), ncons = R.in.u64(), nsimple = R.in.u64();
+  if (ncons > nsimple || nsimple > n || n > body_s.size()) R.in.bad = true;
   Pending P;
-  for (uint64_t i = 0; i < n && !R.in.bad; ++i) restore_body(R, R.objs[i], P);
+  if (!R.in.bad) {
+    R.made = std::make_unique_for_overwrite<Value[]>(size_t(n));
+    R.objs = R.made.get();
+    R.nobjs = size_t(n);
+    Value* made = R.made.get();
+    for (uint64_t i = 0; i < ncons; ++i) made[i] = cons(Qnil, Qnil);
+    for (uint64_t i = ncons; i < n; ++i) made[i] = R.in.bad ? Qnil : make_shell(R, R.in.u8());
+    std::vector<uint64_t> starts((nsimple + CHUNK - 1) / CHUNK);
+    for (uint64_t& s : starts) s = R.in.u64();
+    const std::string_view simple = R.in.bytes();
+    std::atomic<size_t> next{0};
+    std::atomic<bool> bad{R.in.bad};
+    const auto fill = [&] {
+      Reader r;
+      r.objs = R.objs;
+      r.nobjs = R.nobjs;
+      Pending none;
+      for (size_t k; !bad && (k = next++) < starts.size();) {
+        if (starts[k] > simple.size()) { bad = true; return; }
+        r.in = DumpIn{simple.data() + starts[k], simple.data() + simple.size(), &Reader::dec_cb, &r};
+        const uint64_t to = std::min<uint64_t>(nsimple, (k + 1) * CHUNK);
+        for (uint64_t i = k * CHUNK; i < to && !r.in.bad; ++i) restore_body(r, r.objs[i], none);
+        if (r.in.bad) bad = true;
+      }
+    };
+    std::vector<std::thread> helpers;
+    const size_t want = std::min<size_t>({5, starts.size(), std::max(1u, std::thread::hardware_concurrency())});
+    try {
+      while (helpers.size() + 1 < want) helpers.emplace_back(fill);
+    } catch (const std::system_error&) {}   // (no more threads: this one does it)
+    for (uint64_t i = nsimple; i < n && !R.in.bad; ++i) restore_body(R, R.objs[i], P);
+    fill();
+    for (std::thread& t : helpers) t.join();
+    if (bad) R.in.bad = true;
+  }
   uint64_t nbase = R.in.u64();
   for (uint64_t k = 0; k < nbase && !R.in.bad; ++k) {
     uint64_t j = R.in.u64();
@@ -1110,7 +1226,7 @@ bool pdump_restore(const PdumpKey& key) {
     ::unlink(path.c_str());
     std::_Exit(70);
   }
-  if (verbose()) fprintf(stderr, "[snapshot] restored %zu objects from %s\n", R.objs.size(), path.c_str());
+  if (verbose()) fprintf(stderr, "[snapshot] restored %zu objects from %s\n", R.nobjs, path.c_str());
   return true;
 }
 

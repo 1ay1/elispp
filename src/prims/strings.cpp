@@ -528,7 +528,25 @@ Value Fformat(Value* args, int64_t n, bool message) {
 }
 
 // ---------------------------------------------------------------- primitives
-static int compare_strings(Value a, Value b) {
+// By their characters' codes. The bytes of internal multibyte text are in the
+// same order as its characters, all but the raw bytes (led by C0 and C1), so
+// two strings are compared where they lie; only what has those, or one kind
+// of string against the other beyond ASCII, is taken apart.
+int compare_strings(Value a, Value b) {
+  {
+    const std::string_view s = xstring(a)->sv(), t = xstring(b)->sv();
+    const size_t n = std::min(s.size(), t.size());
+    size_t i = 0;
+    unsigned char high = 0;
+    while (i < n && s[i] == t[i]) high |= static_cast<unsigned char>(s[i++]);
+    const bool multi = xstring(a)->multibyte();
+    if (multi == xstring(b)->multibyte() || high < 0x80) {
+      if (i == n) return s.size() < t.size() ? -1 : s.size() > t.size() ? 1 : 0;
+      const auto x = static_cast<unsigned char>(s[i]), y = static_cast<unsigned char>(t[i]);
+      if ((x < 0x80 && y < 0x80) || (multi == xstring(b)->multibyte() && x != 0xC0 && x != 0xC1 && y != 0xC0 && y != 0xC1))
+        return x < y ? -1 : 1;
+    }
+  }
   std::vector<int64_t> x = string_to_chars(a), y = string_to_chars(b);
   size_t n = std::min(x.size(), y.size());
   for (size_t i = 0; i < n; ++i)

@@ -866,31 +866,46 @@ int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64
     // Four or fewer characters can start a match (a literal, folded or not;
     // most keywords): blocks with none of them are passed over 32 at a step,
     // compared in the processor's wide registers, not looked up one by one.
-    char32_t few[4] = {};
-    int nfew = 0;
-    if (!high) {
+    // (With the second character known too, a place must have both: " \n" is
+    // not in a block for having a space. What is not ASCII counts as a hit
+    // wherever it may be one; the loop below looks properly.)
+    const auto few_of = [](const uint64_t* set, char32_t* out) {
       int k = 0;
-      for (int w = 0; w < 4 && k <= 4; ++w)
-        for (uint64_t m = lo[w]; m != 0 && k <= 4; m &= m - 1, ++k)
-          if (k < 4) few[k] = char32_t(w * 64 + std::countr_zero(m));
-      if (k >= 1 && k <= 4) {
-        nfew = k;
-        for (int j = k; j < 4; ++j) few[j] = few[0];
-      }
-    }
+      for (int w = 0; w < 4; ++w)
+        for (uint64_t m = set[w]; m != 0; m &= m - 1, ++k) {
+          if (k == 4) return 5;
+          out[k] = char32_t(w * 64 + std::countr_zero(m));
+        }
+      for (int j = k; j < 4; ++j) out[j] = k > 0 ? out[0] : ~char32_t(0);
+      return k;
+    };
+    char32_t few[4] = {}, few2[4] = {};
+    const int nfirst = few_of(lo, few);
+    const bool skip = nfirst <= 4 && (nfirst >= 1 || high);
+    const bool pairs = skip && use2 && few_of(sec, few2) <= 4;
+    const uint32_t other = high ? 1 : 0;
     for (int64_t p = start; p <= end;) {
       size_t from, to;
       const char32_t* t = text.stretch(size_t(p), &from, &to);
       const int64_t stop = std::min<int64_t>(end, int64_t(to) - 1);
       while (p <= stop) {
         int64_t upto = stop;
-        if (nfew > 0) {
-          while (stop - p >= 31) {
+        if (skip) {
+          const auto in = [](char32_t c, const char32_t* set) {
+            return uint32_t(c == set[0]) | uint32_t(c == set[1]) | uint32_t(c == set[2]) | uint32_t(c == set[3]);
+          };
+          while (stop - p >= 32) {
             uint32_t hit = 0;
-            for (int k = 0; k < 32; ++k) {
-              const char32_t c = t[p + k];
-              hit |= uint32_t(c == few[0]) | uint32_t(c == few[1]) | uint32_t(c == few[2]) | uint32_t(c == few[3]);
-            }
+            if (pairs)
+              for (int k = 0; k < 32; ++k) {
+                const char32_t c = t[p + k], d = t[p + k + 1];
+                hit |= (in(c, few) | (other & uint32_t(c > 0x7f))) & (in(d, few2) | uint32_t(d > 0x7f));
+              }
+            else
+              for (int k = 0; k < 32; ++k) {
+                const char32_t c = t[p + k];
+                hit |= in(c, few) | (other & uint32_t(c > 0x7f));
+              }
             if (hit != 0) break;
             p += 32;
           }

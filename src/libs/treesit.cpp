@@ -39,6 +39,21 @@ static int64_t bytes_between(const BufferObj* b, int64_t from, int64_t to) {
   b->text.each(size_t(from - 1), size_t(to - from), [&](const char32_t* t, size_t k) { n += int64_t(chars_bytes(t, k)); });
   return n;
 }
+// The byte position of the buffer's end.
+static int64_t end_byte_of(BufferObj* b) {
+  if (b->end_byte_gen != b->text_gen) {
+    b->end_byte = b->byte_cache_byte + bytes_between(b, b->byte_cache_char, b->z());
+    b->end_byte_gen = b->text_gen;
+  }
+  return b->end_byte;
+}
+// Every character is one byte, and known to be: a position is its own byte
+// position. So is nearly every source file. Asking first counts the text
+// when the place asked for is FAR from the anchor (an edit keeps the count).
+static bool one_byte_each(BufferObj* b, int64_t far) {
+  if (b->end_byte_gen != b->text_gen && far < 1000) return false;
+  return end_byte_of(b) == b->z();
+}
 int64_t buf_charpos_to_bytepos(BufferObj* buf, int64_t charpos) {
   BufferObj* b = buf->base ? buf->base : buf;
   // The two ends are asked for at every use of a parser (the region it may
@@ -47,16 +62,11 @@ int64_t buf_charpos_to_bytepos(BufferObj* buf, int64_t charpos) {
   if (charpos <= 1) return 1;
   if (!b->multibyte) return std::min(charpos, b->z());   // one byte a character
   ensure_byte_cache(b);
-  if (charpos >= b->z()) {
-    if (b->end_byte_gen != b->text_gen) {
-      const int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
-      b->end_byte = by + bytes_between(b, c, b->z());
-      b->end_byte_gen = b->text_gen;
-    }
-    return b->end_byte;
-  }
+  if (charpos >= b->z()) return end_byte_of(b);
   int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
+  if (one_byte_each(b, std::abs(charpos - c))) return charpos;
   if (charpos < c / 2) { c = 1; by = 1; }
+  else if (charpos > c && b->end_byte_gen == b->text_gen && b->z() - charpos < charpos - c) { c = b->z(); by = b->end_byte; }
   if (c < charpos) by += bytes_between(b, c, charpos);
   else if (c > charpos) by -= bytes_between(b, charpos, c);
   c = charpos;
@@ -66,12 +76,26 @@ int64_t buf_charpos_to_bytepos(BufferObj* buf, int64_t charpos) {
 }
 int64_t buf_bytepos_to_charpos(BufferObj* buf, int64_t bytepos) {
   BufferObj* b = buf->base ? buf->base : buf;
-  if (!b->multibyte) return std::clamp<int64_t>(bytepos, 1, b->z());
+  const int64_t z = b->z();
+  if (!b->multibyte) return std::clamp<int64_t>(bytepos, 1, z);
   ensure_byte_cache(b);
   int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
+  if (one_byte_each(b, std::abs(bytepos - by))) return std::clamp<int64_t>(bytepos, 1, z);
   if (bytepos < by / 2) { c = 1; by = 1; }
-  int64_t z = b->z();
+  else if (bytepos > by && b->end_byte_gen == b->text_gen && b->end_byte - bytepos < bytepos - by) { c = z; by = b->end_byte; }
+  // by blocks, then the last of the way a character at a time
+  constexpr int64_t block = 1024;
+  while (by < bytepos && z - c > block) {
+    const int64_t n = bytes_between(b, c, c + block);
+    if (by + n > bytepos) break;
+    by += n, c += block;
+  }
   while (by < bytepos && c < z) by += char_len(b, c++);
+  while (by > bytepos && c > block) {
+    const int64_t n = bytes_between(b, c - block, c);
+    if (by - n < bytepos) break;
+    by -= n, c -= block;
+  }
   while (by > bytepos && c > 1) by -= char_len(b, --c);
   b->byte_cache_char = c;
   b->byte_cache_byte = by;
