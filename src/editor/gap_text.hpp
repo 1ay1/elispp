@@ -188,6 +188,12 @@ class GapText {
     gap_ = glen_ = 0;
     bare_from_ = bare_to_ = 0;
   }
+  // Empty, and the room given back.
+  void release() {
+    std::u32string().swap(s_);
+    gap_ = glen_ = 0;
+    bare_from_ = bare_to_ = 0;
+  }
   void assign(const char32_t* p, size_t n) {
     s_.assign(p, n);
     gap_ = n;

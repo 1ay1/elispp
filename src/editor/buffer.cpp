@@ -1154,6 +1154,20 @@ EL_INIT_PRIO(init_buffers, 30) {
       if (nilp(buffer_list)) buffer_list = list1(new_buffer(make_string_auto("*scratch*")));
       current_buffer_v = XCAR(buffer_list);
     }
+    // Its text, its variables and its keys go now (free_buffer_text,
+    // reset_buffer_local_variables), not when the last thing that still names
+    // it does: a timer, a closure or a history held a killed file's megabytes.
+    if (!bo->base) {
+      bo->text.release();
+      bo->props = PropList{};
+      ++bo->text_gen;
+    }
+    bo->pt = bo->begv = bo->zv = 1;
+    bo->locals = Qnil;
+    ++bo->locals_gen;
+    bo->locals_index.clear();
+    bo->keymap = bo->mark = Qnil;
+    bo->ovx = {};
     run_buffer_list_update(bo);
     return Qt;
   });
@@ -1300,6 +1314,7 @@ EL_INIT_PRIO(init_buffers, 30) {
   });
   DEFUN("insert-buffer-substring", (Value buf, Opt<Value> start, Opt<Value> end) -> Value {
     BufferObj* src = native_of<BufferObj>(buffer_arg(buf));
+    if (!src->live) error("Selecting deleted buffer");
     int64_t a = start ? pos_arg(*start) : src->begv, e = end ? pos_arg(*end) : src->zv;
     if (a > e) std::swap(a, e);
     insert_string(cur(), text_to_string(src, a, e, true), false, false);
@@ -1428,6 +1443,11 @@ EL_INIT_PRIO(init_buffers, 30) {
     }
     Value bv = buffer_arg(buf.value_or(Qnil));
     BufferObj* b = native_of<BufferObj>(bv);
+    if (!b->live) {   // in a killed buffer there is no place
+      if (m->buf) unlink_marker(m->buf->markers, m.ptr());
+      m->buf = nullptr; m->bufv = Qnil;
+      return m;
+    }
     // (moved within its buffer, as markers mostly are: it keeps its place in
     // the buffer's list; taking it out was a search through all of them)
     const int64_t at = std::clamp<int64_t>(pos_arg(pos), 1, b->z());
