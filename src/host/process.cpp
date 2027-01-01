@@ -12,6 +12,9 @@
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
@@ -386,10 +389,12 @@ static void reap_children() {
     if (p->pid <= 0 || p->reaped) continue;
     int st;
     pid_t r = waitpid(p->pid, &st, WNOHANG | WUNTRACED);
+    if (r < 0 && errno != EINTR) p->forget_exit();   // (another has waited for it: it would be readable for ever)
     if (r != p->pid) continue;
     if (WIFEXITED(st)) { p->status = ProcObj::St::Exit; p->code = WEXITSTATUS(st); p->reaped = true; }
     else if (WIFSIGNALED(st)) { p->status = ProcObj::St::Signal; p->code = WTERMSIG(st); p->reaped = true; }
     else if (WIFSTOPPED(st)) p->status = ProcObj::St::Stop;
+    if (p->reaped) p->forget_exit();
     p->status_changed = true;
   }
 }
@@ -535,6 +540,12 @@ static bool write_unsent(ProcObj* x) {
 }
 static bool has_unsent(const ProcObj* x) { return x->in_fd >= 0 && x->unsent_off < x->unsent.size(); }
 
+// Until when a child that was told to stop is asked for often: its exit_fd says only that it is gone.
+static double stop_expected_until = 0;
+static void expect_stop(int signal) {
+  if (signal == SIGSTOP || signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU) stop_expected_until = now_seconds() + 0.5;
+}
+
 static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, bool stop_on_input = false) {
   // process.c wait_reading_process_output: once some output was handled the
   // select timeout drops to READ_OUTPUT_DELAY_INCREMENT (10ms), and the loop
@@ -550,7 +561,11 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, 
     if (Value tag = find_symbol_value(Q<"throw-on-input">); !nilp(tag) && tag != Qunbound &&
         elispp::host().input_pending())
       lisp_throw(tag, Qt);
+    const auto runs = timer_runs;
     double next_timer = run_timers();
+    // (a timer may have left an event to read, or changed what the host shows:
+    // read_char looks, once what is ready here has been read)
+    const bool timer_ran = stop_on_input && timer_runs != runs;
     reap_children();
     if (status_notify()) got = true;
     // Continue non-blocking TLS handshakes (retry every 10ms while pending).
@@ -578,6 +593,9 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, 
     std::vector<ProcObj*> writers;
     for (Value v : processes)
       if (ProcObj* p = native_of<ProcObj>(v); has_unsent(p)) { fds.push_back({p->in_fd, POLLOUT, 0}); writers.push_back(p); }
+    // A child's exit ends the wait (reap_children does the rest).
+    for (Value v : processes)
+      if (ProcObj* p = native_of<ProcObj>(v); p->exit_fd >= 0) fds.push_back({p->exit_fd, POLLIN, 0});
     // The host's input, when the caller waits FOR input (read_char, sit-for):
     // pending input ends the wait at once (keyboard.c's READABLE_EVENTS), so a
     // key typed while a timer is pending isn't held for the poll interval.
@@ -603,12 +621,17 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, 
       if (now_seconds() >= deadline) return got;
       wait = 0;
     }
-    // Poll children periodically for exit even without output.
-    bool live_children = std::any_of(processes.begin(), processes.end(),
-                                     [](Value v) { return native_of<ProcObj>(v)->pid > 0 && !native_of<ProcObj>(v)->reaped; });
-    if (live_children) wait = std::min(wait, 0.02);
+    // A child whose exit no descriptor tells is asked every 20 ms, which kept an
+    // editor with a language server awake for good; the others now and then, for
+    // one that was stopped.
+    bool live_children = false, untold = now_seconds() < stop_expected_until;
+    for (Value v : processes)
+      if (const ProcObj* p = native_of<ProcObj>(v); p->pid > 0 && !p->reaped) { live_children = true; untold |= p->exit_fd < 0; }
+    if (live_children) wait = std::min(wait, untold ? 0.02 : 1.0);
+    extern bool other_threads_alive();
+    if (other_threads_alive()) wait = std::min(wait, 0.05);
     if (tls_retry) wait = std::min(wait, 0.01);
-    if (tls_buffered) wait = 0;
+    if (tls_buffered || timer_ran) wait = 0;
     if (fds.empty() && !live_children && !std::isfinite(next_timer) && !std::isfinite(deadline)) return got;
     int ms = std::isfinite(wait) ? int(std::ceil(wait * 1000)) : -1;
     int r = fds.empty() ? (ms > 0 ? (usleep(useconds_t(ms) * 1000), 0) : 0) : poll(fds.data(), fds.size(), ms);
@@ -646,7 +669,7 @@ static bool wait_events(double timeout, ProcObj* wait_proc, bool just_this_one, 
     reap_children();
     if (status_notify()) got = true;
     if (wait_proc && (wait_proc->out_fd < 0 && wait_proc->reaped && !wait_proc->status_changed)) return got;
-    if (input_ready) return true;   // the output that was ready is read; now the input
+    if (input_ready || timer_ran) return true;   // the output that was ready is read; now the input
     if (settling) {
       // More output: wait another READ_OUTPUT_DELAY_INCREMENT for the rest.
       if (r > 0 || tls_buffered) settle_end = now_seconds() + 0.01;
@@ -894,7 +917,7 @@ Value register_process(ProcObj* p) {
   return v;
 }
 
-ProcObj::~ProcObj() { tls_free(tls); }
+ProcObj::~ProcObj() { tls_free(tls); forget_exit(); }
 
 void process_wait_briefly(double seconds) { wait_events(seconds, nullptr, false); }
 
@@ -1087,6 +1110,9 @@ static Value make_process(Rest r) {
   p->command = command;
   p->buffer = nilp(buffer) ? Qnil : funcall_lisp(Q<"get-buffer-create">, {buffer});
   p->pid = s.pid;
+#ifdef SYS_pidfd_open
+  p->exit_fd = int(syscall(SYS_pidfd_open, s.pid, 0));
+#endif
   p->in_fd = s.in_fd;
   p->out_fd = s.out_fd;
   fcntl(p->out_fd, F_SETFL, fcntl(p->out_fd, F_GETFL) | O_NONBLOCK);
@@ -1468,6 +1494,7 @@ EL_INIT_PRIO(init_process, 150) {
       for (auto& [k, v] : names) if (n == k) signo = v;
     }
     pid_t pid = fixnump(p) ? pid_t(xfixnum(p)) : (proc(p)->pid);
+    expect_stop(signo);
     return make_fixnum(pid > 0 && kill(pid, signo) == 0 ? 0 : -1);
   });
   DEFUN("signal-process", (Value p, Value s, Opt<Value> remote) -> Value {
@@ -1500,7 +1527,7 @@ EL_INIT_PRIO(init_process, 150) {
       else if (x->status == ProcObj::St::Run) x->status = ProcObj::St::Stop;
       return x->self;
     }
-    if (x->pid > 0 && !x->reaped) kill(x->pid, SIGSTOP);
+    if (x->pid > 0 && !x->reaped) kill(x->pid, SIGSTOP), expect_stop(SIGSTOP);
     return x->self;
   });
   DEFUN("continue-process", (Opt<Value> p, Opt<Value> group) -> Value {
@@ -1541,6 +1568,7 @@ EL_INIT_PRIO(init_process, 150) {
       int st;
       waitpid(x->pid, &st, 0);
       x->reaped = true;
+      x->forget_exit();
       if (x->status != ProcObj::St::Exit && x->status != ProcObj::St::Signal) {
         x->status = ProcObj::St::Signal;
         x->code = SIGKILL;

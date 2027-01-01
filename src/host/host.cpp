@@ -408,7 +408,8 @@ Value read_char(bool commandflag, double timeout) {
         xsignal1(Q<"end-of-file">, make_string_auto("Error reading from stdin"));
       double rem = std::chrono::duration<double>(end - clock::now()).count();
       if (rem <= 0) return Qnil;
-      wait_events_for_input(std::min(rem, 0.05));
+      // (a host whose input is no descriptor is looked at every 50 ms)
+      wait_events_for_input(std::min(rem, host().input_fd() >= 0 ? 1.0 : 0.05));
       if (consp(find_symbol_value(Q<"unread-command-events">))) return read_char(commandflag, timeout);
     }
     if (!ev) {

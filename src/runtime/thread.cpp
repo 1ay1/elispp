@@ -371,6 +371,7 @@ bool thread_yield_point() {
   check_pending_signal();
   return ran;
 }
+bool other_threads_alive() { return all.size() > 1; }
 bool other_threads_runnable() {
   for (ThreadObj* t : all) if (t != cur && runnable(t)) return true;
   return false;

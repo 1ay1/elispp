@@ -16,6 +16,7 @@
 //   so accept-process-output without a process returns t after it ran.
 //   Process fds are polled internally and do not go through this table.
 #pragma once
+#include <unistd.h>
 #include <sys/types.h>
 #include <functional>
 #include <optional>
@@ -40,6 +41,8 @@ struct ProcObj final : NativeObj {
   enum class Kind { Real, Pipe, Network, Serial } kind = Kind::Real;
   pid_t pid = -1;
   int in_fd = -1, out_fd = -1, err_fd = -1;   // our ends: write to child / read from child
+  int exit_fd = -1;                           // readable once it has exited (Linux's pidfd), -1: there is none, ask waitpid
+  void forget_exit() { if (exit_fd >= 0) close(exit_fd); exit_fd = -1; }
   enum class St { Run, Stop, Exit, Signal, Closed, Open, Listen, Connect, Failed } status = St::Run;
   int code = 0;
   bool query_on_exit = true, status_changed = false, reaped = false;
