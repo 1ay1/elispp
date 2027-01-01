@@ -480,7 +480,6 @@ EL_INIT(init_fns_extra) {
   DEFUN("clear-buffer-auto-save-failure", () -> Value { return Qnil; });
   DEFUN("combine-after-change-execute", () -> Value { return Qnil; });
   DEFUN("debugger-trap", () -> Value { return Qnil; });
-  DEFUN("command-modes", (Value cmd) -> Value { return get(cmd, Q<"command-modes">); });
   // keyboard.c input modes. In batch the selected frame is not a tty frame:
   // flow control and meta mode only apply to tty terminals, so the setters
   // are no-ops there and current-input-mode reports the non-tty values.

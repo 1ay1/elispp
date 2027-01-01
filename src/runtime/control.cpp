@@ -268,6 +268,30 @@ Value interactive_form(Value cmd) {
   return Qnil;
 }
 
+// data.c Fcommand_modes
+static Value command_modes(Value cmd) {
+  if (nilp(indirect_function(cmd))) return Qnil;
+  Value fun = cmd;
+  while (symbolp(fun) && !nilp(fun)) {
+    const Value modes = get(fun, Q<"command-modes">);
+    if (!nilp(modes)) return modes;
+    fun = xsymbol(fun)->function;
+  }
+  if (closurep(fun)) {
+    Closure* c = xclosure(fun);
+    if (c->size <= CLOSURE_INTERACTIVE) return Qnil;
+    const Value form = c->slots()[CLOSURE_INTERACTIVE];
+    return vectorp(form) && xvector(form)->size > 1 ? xvector(form)->items()[1] : Qnil;   // (no vector: no modes)
+  }
+  if (!consp(fun)) return Qnil;
+  if (XCAR(fun) == Qlambda) return cdr(cdr(funcall_lisp(Q<"assq">, {Qinteractive, cdr(XCDR(fun))})));
+  if (XCAR(fun) == Qautoload) {
+    const Value modes = car(cdr(cdr(cdr(fun))));
+    return consp(modes) ? modes : Qnil;
+  }
+  return Qnil;
+}
+
 // eval.c Fcommandp
 static bool commandp(Value function, bool for_call_interactively) {
   Value fun = indirect_function(function);
@@ -514,6 +538,7 @@ EL_INIT_PRIO(init_control, 20) {
   DEFUN("functionp", (Value f) -> bool { return functionp(f); });
   DEFUN("func-arity", (Value f) -> Value { return func_arity(f); });
   DEFUN("interactive-form", (Value f) -> Value { return interactive_form(f); });
+  DEFUN("command-modes", (Value cmd) -> Value { return command_modes(cmd); });
   DEFUN("commandp", (Value f, Opt<Value> forcall) -> bool { return commandp(f, !nilp(forcall.value_or(Qnil))); });
   DEFUN("make-interpreted-closure", (Value args, Value body, Value env, Opt<Value> doc, Opt<Value> iform) -> Value {
     Value spec = Qnil;
