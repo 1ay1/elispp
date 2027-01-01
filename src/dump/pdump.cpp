@@ -147,6 +147,7 @@ template <class F> void each_child(Value v, F&& f) {
     }
     case PVec::Closure: {
       Closure* c = static_cast<Closure*>(x);
+      closure_env(v);   // (what it captured, as an environment)
       for (uint64_t i = 0; i < x->size; ++i) f(c->slots()[i]);
       return;
     }
@@ -334,6 +335,7 @@ std::string key_blob(const PdumpKey& key) {
   o.bytes(key.lisp_dir);
   o.u64(key.extra_load_path.size());
   for (auto& p : key.extra_load_path) o.bytes(p);
+  o.bytes(key.preload);
   for (const char* e : kKeyEnv) {
     const char* v = std::getenv(e);
     o.u8(v != nullptr);
@@ -454,8 +456,8 @@ struct Writer {
       case PVec::Record: out.u8(OK_RECORD); out.u64(x->size); return;
       case PVec::Closure: {
         Closure* c = static_cast<Closure*>(x);
-        if (c->ncaps() != 0 || c->slots()[CLOSURE_CONSTANTS] == Qunbound)
-          throw DumpUnsupported{"closure with captured variables"};
+        // (what it captured is in its environment, below: it comes back as a
+        // closure not compiled yet)
         out.u8(OK_CLOSURE); out.u64(x->size);
         return;
       }

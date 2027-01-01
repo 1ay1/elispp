@@ -165,7 +165,7 @@ std::vector<std::string> Runtime::load_or_restore() {
   // Startup snapshot (dump/pdump.cpp): record the init-time heap, then try
   // to restore the post-loadup state instead of evaluating ~117 files.
   el::pdump_note_preload();
-  el::PdumpKey key{opt_.lisp_dir, opt_.extra_load_path};
+  el::PdumpKey key{opt_.lisp_dir, opt_.extra_load_path, opt_.preload_key};
   // normal-top-level's subdirs.el pass (startup.el), which native runs skip:
   // each subdirs.el adds its subdirectories right after its own directory.
   Value dumped_load_path = el::default_value(el::Qload_path);
@@ -206,6 +206,7 @@ std::vector<std::string> Runtime::load_or_restore() {
   for (const char* f : {"emacs-lisp/debug-early", "emacs-lisp/byte-run", "emacs-lisp/backquote", "subr"})
     funcall_lisp(Q<"load">, {make_string_auto(f), Qnil, Qt});
   funcall_lisp(Q<"load">, {make_string_auto(std::string(ELISPP_LISP_DIR) + "/elispp-loadup.el"), Qnil, Qt});
+  if (opt_.preload) opt_.preload();
   // Save the snapshot only when loadup was clean.
   if (nilp(find_symbol_value(Q<"elispp-loadup-failures">))) el::pdump_save(key);
   // A dumped Emacs starts with load_path_default (lisp/ only) and lets

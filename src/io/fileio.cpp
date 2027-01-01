@@ -516,6 +516,7 @@ EL_INIT(init_fileio) {
   });
   DEFUN("insert-file-contents", (Str f, Opt<Value> visit, Opt<Value> beg, Opt<Value> end, Opt<Value> replace) -> Value {
     extern bool read_file_raw(const std::string& path, std::string* out);
+    extern bool read_file_part(const std::string& path, int64_t beg, int64_t end, std::string* out);
     // fileio.c empty_undo_list_p: if the undo log only contains the
     // insertion (first fill of a visiting buffer), drop it.
     bool empty_undo_list_p = visit && !nilp(*visit) && nilp(find_symbol_value(Q<"buffer-undo-list">)) &&
@@ -544,7 +545,7 @@ EL_INIT(init_fileio) {
       }
       close(fd);
       ranged = false;
-    } else if (!exists || !read_file_raw(p, &text)) {
+    } else if (!exists || !(ranged ? read_file_part(p, beg && fixnump(*beg) ? xfixnum(*beg) : 0, end && fixnump(*end) ? xfixnum(*end) : INT64_MAX, &text) : read_file_raw(p, &text))) {
       if (visit) {
         funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
         // fileio.c: visiting a missing file records the NONEXISTENT modtime.
@@ -553,13 +554,6 @@ EL_INIT(init_fileio) {
         current_buffer()->visited_modtime_size = -1;
       }
       xsignal3(Qfile_missing, make_string_auto("Opening input file"), make_string_auto("No such file or directory"), f);
-    }
-    if (ranged) {
-      int64_t b = beg && fixnump(*beg) ? xfixnum(*beg) : 0;
-      int64_t e = end && fixnump(*end) ? xfixnum(*end) : int64_t(text.size());
-      b = std::clamp<int64_t>(b, 0, int64_t(text.size()));
-      e = std::clamp<int64_t>(e, b, int64_t(text.size()));
-      text = text.substr(size_t(b), size_t(e - b));
     }
     // Decode with coding-system-for-read; else ask set-auto-coding-function
     // (coding: tags, auto-coding-alist...) about the head and tail of the

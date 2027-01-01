@@ -127,6 +127,13 @@ struct Options {
   // The embedder will call startup.el's normal-top-level after bootstrap()
   // (as `emacs' does); it then builds load-path from subdirs.el itself.
   bool run_startup = false;
+  // The embedder's own Lisp: evaluated by bootstrap() after Emacs's, and kept
+  // in the startup snapshot with it, so that a later start doesn't evaluate it.
+  // `preload_key' names it (another key: another snapshot). It must not depend
+  // on the process: what it reads of the environment, but with getenv, is the
+  // first run's for good.
+  std::function<void()> preload;
+  std::string preload_key;
 };
 
 class Runtime {

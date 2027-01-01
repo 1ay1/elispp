@@ -87,6 +87,7 @@ struct DumpUnsupported {
 struct PdumpKey {
   std::string lisp_dir;
   std::vector<std::string> extra_load_path;
+  std::string preload;   // Options::preload_key
 };
 void pdump_note_preload();
 bool pdump_restore(const PdumpKey& key);

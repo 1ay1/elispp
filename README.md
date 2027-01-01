@@ -169,6 +169,10 @@ an environment variable loadup read changes. Variables that loadup never
 touched (`process-environment`, `exec-path`, user names ...) keep each
 process's own values.
 
+An embedder's own Lisp goes in the same snapshot: `Options::preload` runs
+after Emacs's files, and only when there is no snapshot to restore
+(`Options::preload_key` names it).
+
 * `ELISPP_SNAPSHOT=0` disables it, `ELISPP_SNAPSHOT_FILE=path` overrides the
   location, and `ELISPP_SNAPSHOT_VERBOSE=1` reports writes, restores and why
   a snapshot was ignored.

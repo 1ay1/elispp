@@ -34,9 +34,33 @@ void flush_output();
 bool read_file_raw(const std::string& path, std::string* out) {
   std::ifstream in(path, std::ios::binary);
   if (!in) return false;
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  *out = ss.str();
+  // As much room as the file says it needs, so a large one is in memory once,
+  // not three times; then on to its end, for one that grows or says 0 (/proc).
+  struct stat st;
+  size_t have = 0;
+  out->resize(stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) ? size_t(st.st_size) + 1 : 65536);
+  while (in.read(out->data() + have, std::streamsize(out->size() - have)), in.gcount() > 0) {
+    have += size_t(in.gcount());
+    if (have == out->size()) out->resize(have + std::max<size_t>(65536, have / 2));
+  }
+  out->resize(have);
+  return true;
+}
+
+// Its bytes BEG to END (as many as there are): only those are read, however
+// large the file is.
+bool read_file_part(const std::string& path, int64_t beg, int64_t end, std::string* out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  beg = std::max<int64_t>(beg, 0);
+  if (beg > 0 && !in.seekg(beg)) return true;
+  char buf[65536];
+  for (int64_t left = end - beg; left > 0;) {
+    in.read(buf, std::streamsize(std::min<int64_t>(left, int64_t(sizeof buf))));
+    if (in.gcount() <= 0) break;
+    out->append(buf, size_t(in.gcount()));
+    left -= in.gcount();
+  }
   return true;
 }
 
