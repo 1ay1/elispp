@@ -249,7 +249,7 @@ void buffer_set_char(BufferObj* b, int64_t pos, int64_t c, bool record_undo) {
     record_insert(b, pos, 1);
   }
   TsEdit tse = treesit_pre_change(b, pos, pos + 1);
-  b->text[size_t(pos - 1)] = char32_t(c);
+  b->text.put(size_t(pos - 1), char32_t(c));
   treesit_text_changed(b, pos);
   treesit_post_change(b, tse, pos + 1);
   notify_change(b, pos, pos + 1, pos + 1);

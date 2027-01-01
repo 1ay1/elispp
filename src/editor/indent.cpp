@@ -26,8 +26,7 @@ static int64_t advance(int64_t col, int64_t c, int64_t tw, bool ctl_arrow) {
 }
 
 static int64_t line_start(BufferObj* b, int64_t pos) {
-  while (pos > b->begv && b->text[size_t(pos - 2)] != U'\n') --pos;
-  return pos;
+  return pos > b->begv ? prev_newline(b, pos, b->begv) + 1 : pos;
 }
 
 // TEXT_PROP_MEANS_INVISIBLE: 0 visible, 1 invisible, 2 invisible w/ ellipsis.

@@ -42,14 +42,12 @@ int prop_means_invisible(Value prop) {
 // newline search, i.e. the position after the previous newline (or BEGV).
 int64_t line_beg_from(int64_t pos) {
   BufferObj* b = cb();
-  while (pos > b->begv && fetch(pos - 1) != '\n') --pos;
-  return pos;
+  return pos > b->begv ? prev_newline(b, pos, b->begv) + 1 : pos;
 }
 
 // find_before_next_newline (pos, to, 1).
 int64_t before_next_newline(int64_t pos, int64_t to) {
-  while (pos < to && fetch(pos) != '\n') ++pos;
-  return pos;
+  return pos < to ? next_newline(cb(), pos, to) : pos;
 }
 
 int64_t skip_invisible(int64_t pos, int64_t* next_boundary_p, int64_t to, Value window);

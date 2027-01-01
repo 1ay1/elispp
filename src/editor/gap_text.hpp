@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <string_view>
 
@@ -55,7 +56,7 @@ class GapText {
   [[nodiscard]] bool empty() const { return s_.size() == glen_; }
   [[nodiscard]] size_t capacity() const { return s_.capacity() - glen_; }
   [[nodiscard]] char32_t operator[](size_t i) const { return s_[i + (i >= gap_ ? glen_ : 0)]; }
-  [[nodiscard]] char32_t& operator[](size_t i) { return s_[i + (i >= gap_ ? glen_ : 0)]; }
+  void put(size_t i, char32_t c) { s_[i + (i >= gap_ ? glen_ : 0)] = c; if (c == U'\n') bare_cut(i, i + 1); }
 
   [[nodiscard]] std::u32string_view first() const { return {s_.data(), gap_}; }
   [[nodiscard]] std::u32string_view second() const { return {s_.data() + gap_ + glen_, s_.size() - gap_ - glen_}; }
@@ -104,9 +105,61 @@ class GapText {
   [[nodiscard]] const char32_t* data() const { move_gap(size()); return s_.data(); }
   [[nodiscard]] std::u32string_view whole() const { return {data(), size()}; }
 
+  // The first newline at or after FROM, before LIMIT; LIMIT when there is none.
+  // In a file of one long line (minified code, a dump) this looked through
+  // megabytes each time, and a command asks it many times: the last long
+  // stretch found without one is remembered, through the edits made since.
+  [[nodiscard]] size_t next_newline(size_t from, size_t limit) const {
+    if (from >= limit) return limit;
+    size_t i = from;
+    if (from >= bare_from_ && from < bare_to_ && (i = bare_to_) >= limit) return limit;
+    const TextView v = view();
+    size_t at = limit;
+    while (i < limit) {
+      size_t a, z;
+      const char32_t* t = v.stretch(i, &a, &z);
+      z = std::min(z, limit);
+      const char32_t* hit = newline_in(t + i, z - i);
+      if (hit) { at = size_t(hit - t); break; }
+      i = z;
+    }
+    bare_add(from, at);
+    return at;
+  }
+  // The place after the last newline in [LIMIT, FROM), or LIMIT when there is none (*found: was there one).
+  [[nodiscard]] size_t after_prev_newline(size_t from, size_t limit, bool* found) const {
+    *found = false;
+    if (from <= limit) return limit;
+    size_t i = from;
+    if (from > bare_from_ && from <= bare_to_ && (i = bare_from_) <= limit) return limit;
+    const TextView v = view();
+    size_t at = limit;
+    while (i > limit) {
+      size_t a, z;
+      const char32_t* t = v.stretch(i - 1, &a, &z);
+      a = std::max(a, limit);
+      constexpr size_t kBlock = 64;
+      while (i - a >= kBlock) {
+        uint32_t hit = 0;
+        for (size_t k = i - kBlock; k < i; ++k) hit |= uint32_t(t[k] == U'\n');
+        if (hit) break;
+        i -= kBlock;
+      }
+      while (i > a && t[i - 1] != U'\n') --i;
+      if (i > a) { at = i; *found = true; break; }
+    }
+    bare_add(at, from);
+    return at;
+  }
+
   void insert(size_t pos, std::u32string_view ins) {
     const size_t n = ins.size();
     if (n == 0) return;
+    if (pos <= bare_from_) { bare_from_ += n; bare_to_ += n; }
+    else if (pos < bare_to_) {
+      bare_to_ += n;
+      if (n > kLong || newline_in(ins.data(), n)) bare_cut(pos, pos + n);
+    }
     if (n > glen_) grow(n);
     move_gap(pos);
     std::memcpy(s_.data() + gap_, ins.data(), n * sizeof(char32_t));
@@ -116,6 +169,9 @@ class GapText {
   void erase(size_t pos, size_t n) {
     n = std::min(n, size() - pos);
     if (n == 0) return;
+    const auto moved = [&](size_t x) { return x <= pos ? x : x <= pos + n ? pos : x - n; };
+    bare_from_ = moved(bare_from_);
+    bare_to_ = moved(bare_to_);
     if (pos + n < gap_) move_gap(pos + n);     // the stretch ends before the gap: bring the gap to its end
     else if (pos > gap_) move_gap(pos);        // it begins after: to its start
     gap_ = pos;                                // (else it lies around the gap already)
@@ -130,11 +186,13 @@ class GapText {
     if (s_.capacity() > (size_t(1) << 20)) std::u32string().swap(s_);
     else s_.clear();
     gap_ = glen_ = 0;
+    bare_from_ = bare_to_ = 0;
   }
   void assign(const char32_t* p, size_t n) {
     s_.assign(p, n);
     gap_ = n;
     glen_ = 0;
+    bare_from_ = bare_to_ = 0;
   }
   // A text made elsewhere becomes this one, not copied: what room it has
   // past its end is the gap.
@@ -142,6 +200,7 @@ class GapText {
     s_ = std::move(s);
     gap_ = s_.size();
     glen_ = 0;
+    bare_from_ = bare_to_ = 0;
     return *this;
   }
   void reserve(size_t n) {
@@ -153,6 +212,30 @@ class GapText {
   mutable std::u32string s_;
   mutable size_t gap_ = 0;
   size_t glen_ = 0;
+  // [bare_from_, bare_to_) has no newline in it (empty: none is known).
+  static constexpr size_t kLong = 4096;   // shorter ones are found again as fast
+  mutable size_t bare_from_ = 0, bare_to_ = 0;
+
+  // The first newline of the N characters at T, or null (wchar_t is char32_t here: the C library's scan).
+  [[nodiscard]] static const char32_t* newline_in(const char32_t* t, size_t n) {
+    if constexpr (sizeof(wchar_t) == sizeof(char32_t)) {
+      return static_cast<const char32_t*>(static_cast<const void*>(std::wmemchr(reinterpret_cast<const wchar_t*>(t), L'\n', n)));
+    } else {
+      const char32_t* at = std::find(t, t + n, U'\n');
+      return at == t + n ? nullptr : at;
+    }
+  }
+  // [from, to) was looked through and has none: with what it touches of the known one, or in its place when longer.
+  void bare_add(size_t from, size_t to) const {
+    if (from <= bare_to_ && to >= bare_from_ && bare_to_ > bare_from_) { bare_from_ = std::min(from, bare_from_); bare_to_ = std::max(to, bare_to_); }
+    else if (to - from >= kLong && to - from > bare_to_ - bare_from_) { bare_from_ = from; bare_to_ = to; }
+  }
+  // There may be one in [from, to) now: the longer side stays.
+  void bare_cut(size_t from, size_t to) {
+    if (to <= bare_from_ || from >= bare_to_) return;
+    const size_t left = from > bare_from_ ? from - bare_from_ : 0, right = bare_to_ > to ? bare_to_ - to : 0;
+    if (left >= right) bare_to_ = bare_from_ + left; else bare_from_ = to;
+  }
 
   void move_gap(size_t to) const {
     if (to == gap_) return;

@@ -175,48 +175,15 @@ Value marker_object(MarkerObj* m);
 int64_t position_arg(Value v);
 
 // The first newline at a position in [P, LIMIT), or LIMIT; the last one in
-// [LIMIT, P), or LIMIT - 1. In blocks: a line may be a megabyte.
-// [FROM, TO) as indexes into T (wchar_t is char32_t here: the C library's scan).
-inline const char32_t* find_newline_in(const char32_t* t, int64_t from, int64_t to) {
-  if constexpr (sizeof(wchar_t) == sizeof(char32_t)) {
-    const void* at = std::wmemchr(reinterpret_cast<const wchar_t*>(t + from), L'\n', size_t(to - from));
-    return at ? static_cast<const char32_t*>(at) : t + to;
-  } else {
-    return std::find(t + from, t + to, U'\n');
-  }
-}
+// [LIMIT, P), or LIMIT - 1. (Position P is index P - 1 of the text.)
 inline int64_t next_newline(const BufferObj* b, int64_t p, int64_t limit) {
-  if (p >= limit) return limit;
-  // (indexes from 0 below: position P is index P - 1)
-  const TextView v = b->text.view();
-  for (int64_t i = p - 1, end = limit - 1; i < end;) {
-    size_t from, to;
-    const char32_t* t = v.stretch(size_t(i), &from, &to);
-    const int64_t stop = std::min<int64_t>(end, int64_t(to));
-    const char32_t* at = find_newline_in(t, i, stop);
-    if (at != t + stop) return (at - t) + 1;
-    i = stop;
-  }
-  return limit;
+  return p >= limit ? limit : int64_t(b->text.next_newline(size_t(p - 1), size_t(limit - 1))) + 1;
 }
 inline int64_t prev_newline(const BufferObj* b, int64_t p, int64_t limit) {
-  const TextView v = b->text.view();
-  // the stretch before the gap, then (for a place after it) the one after
-  for (int64_t i = p - 1; i > limit - 1;) {   // the character at index i - 1 is looked at next
-    size_t from, to;
-    const char32_t* t = v.stretch(size_t(i - 1), &from, &to);
-    const int64_t low = std::max<int64_t>(limit - 1, int64_t(from));
-    constexpr int64_t kBlock = 64;
-    while (i - low >= kBlock) {
-      uint32_t hit = 0;
-      for (int64_t k = i - kBlock; k < i; ++k) hit |= uint32_t(t[k] == U'\n');
-      if (hit) break;
-      i -= kBlock;
-    }
-    while (i > low && t[i - 1] != U'\n') --i;
-    if (i > low) return i;   // t[i - 1] is the newline: position i
-  }
-  return limit - 1;
+  if (p <= limit) return limit - 1;
+  bool found;
+  const size_t at = b->text.after_prev_newline(size_t(p - 1), size_t(limit - 1), &found);
+  return found ? int64_t(at) : limit - 1;
 }
 
 }  // namespace el
