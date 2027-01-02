@@ -91,6 +91,18 @@ void malloc_probe(size_t size);         // alloc.c malloc_probe
 
 enum Pool : uint8_t { P_CONS, P_FLOAT, P_SYMBOL, P_STRING, P_VEC_FIRST };
 void* gc_alloc_pool(int pool_kind, size_t bytes);
+// N objects at once, side by side in blocks of their own: where each of them
+// lies, nothing written there yet (the snapshot's, filled in by many threads).
+struct GcRun {
+  std::vector<char*> first;   // of each block
+  uint32_t per = 1, size = 0;
+  char* at(size_t i) const { return first[i / per] + (i % per) * size; }
+};
+GcRun gc_alloc_run(int pool_kind, size_t bytes, size_t n);
+int gc_pool_of(size_t bytes);   // the pool of a vector this long; -1 past the largest
+// Strings' bytes between these are the mapped snapshot's, not malloc's.
+extern const uint8_t *snapshot_bytes, *snapshot_bytes_end;
+void free_string_bytes(uint8_t* p);
 
 // Inline allocation cursor over one block's alloc bitmap. The fast path is a
 // load, a ctz and an or; the slow path (next block, GC trigger) is out of line.

@@ -488,10 +488,17 @@ void drain_parallel(Tracer& t) {
   t.par = false;
 }
 
+}  // namespace
+const uint8_t *snapshot_bytes = nullptr, *snapshot_bytes_end = nullptr;
+void free_string_bytes(uint8_t* p) {
+  if (p < snapshot_bytes || p >= snapshot_bytes_end) std::free(p);
+}
+namespace {
+
 void finalize(uint8_t kind, char* obj) {
   if (kind == K_STRING) {
     String* s = reinterpret_cast<String*>(obj);
-    std::free(s->data);
+    free_string_bytes(s->data);
     s->data = nullptr;
   } else if (kind == K_VEC || kind == K_LARGE) {
     finalize_vec(reinterpret_cast<VecLike*>(obj));
@@ -657,6 +664,27 @@ void* gc_alloc_pool(int pool, size_t bytes) {
     pool = vec_class_for16[(bytes + 15) / 16];
   }
   return alloc_small(pool);
+}
+
+int gc_pool_of(size_t bytes) { return bytes > MAX_CLASS ? -1 : vec_class_for16[(bytes + 15) / 16]; }
+
+GcRun gc_alloc_run(int pool, size_t bytes, size_t n) {
+  if (!pools_ready) init_pools();
+  if (pool >= P_VEC_FIRST) pool = gc_pool_of(bytes);
+  GcRun r;
+  r.size = pools[pool].objsize;
+  r.per = std::min<uint32_t>(uint32_t((BLOCK - SMALL_HDR) / r.size), WORDS * 64);
+  r.first.reserve(n / r.per + 1);
+  for (size_t left = n; left > 0;) {
+    Block* b = new_block(pool);
+    const uint32_t k = uint32_t(std::min<size_t>(left, b->nobjs));
+    for (uint32_t w = 0; w < k / 64; ++w) b->alloc[w] = ~uint64_t(0);
+    if (k % 64) b->alloc[k / 64] |= (uint64_t(1) << (k % 64)) - 1;
+    r.first.push_back(b->first);
+    left -= k;
+  }
+  gc_bytes_since += pool == P_CONS || pool == P_FLOAT ? r.first.size() * (BLOCK / 4) : n * r.size;
+  return r;
 }
 
 void* gc_alloc(size_t bytes) { return gc_alloc_pool(P_VEC_FIRST, bytes); }

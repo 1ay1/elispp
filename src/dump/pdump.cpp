@@ -38,6 +38,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -91,7 +94,7 @@ extern Value Vtoplevel_specials;
 namespace {
 
 enum ObjKind : uint8_t {
-  OK_CONS = 1, OK_FLOAT, OK_STRING, OK_SYMBOL, OK_VECTOR, OK_RECORD, OK_CLOSURE, OK_BIGNUM,
+  OK_SYMBOL = 1, OK_VECTOR, OK_RECORD, OK_CLOSURE, OK_BIGNUM,
   OK_BOOLVEC, OK_HASH, OK_CHARTAB, OK_OBARRAY, OK_MARKER, OK_OVERLAY, OK_BUFFER, OK_TSQUERY
 };
 
@@ -319,7 +322,7 @@ uint64_t base_fingerprint() {
 }
 
 // ------------------------------------------------------------ file
-constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '3'};
+constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '4'};
 
 std::string self_exe() { return el::platform::executable_path(); }
 
@@ -398,27 +401,85 @@ bool disabled() {
 }
 bool verbose() { return std::getenv("ELISPP_SNAPSHOT_VERBOSE") != nullptr; }
 
+// A few threads that do numbered jobs, one lot after another: start() gives
+// them a lot, finish() helps and waits for it.
+class Crew {
+  struct Lot {
+    std::function<void(size_t)> job;
+    size_t n = 0;
+    std::atomic<size_t> next{0}, done{0};
+    void work() { for (size_t k; (k = next++) < n;) { job(k); done.fetch_add(1, std::memory_order_release); } }
+  };
+  std::mutex m_;
+  std::condition_variable cv_;
+  std::shared_ptr<Lot> lot_;
+  bool quit_ = false;
+  std::vector<std::thread> threads_;
+
+ public:
+  explicit Crew(size_t n) {
+    try {
+      while (threads_.size() < n) threads_.emplace_back([this] {
+        std::shared_ptr<Lot> was;
+        for (;;) {
+          {
+            std::unique_lock lk(m_);
+            cv_.wait(lk, [&] { return quit_ || lot_ != was; });
+            if (quit_) return;
+            was = lot_;
+          }
+          was->work();
+        }
+      });
+    } catch (const std::system_error&) {}   // (no more threads: whoever calls finish() does it all)
+  }
+  ~Crew() {
+    { std::lock_guard lk(m_); quit_ = true; }
+    cv_.notify_all();
+    for (std::thread& t : threads_) t.join();
+  }
+  void start(size_t n, std::function<void(size_t)> job) {
+    auto lot = std::make_shared<Lot>();
+    lot->job = std::move(job);
+    lot->n = n;
+    { std::lock_guard lk(m_); lot_ = std::move(lot); }
+    cv_.notify_all();
+  }
+  void finish() {
+    lot_->work();
+    while (lot_->done.load(std::memory_order_acquire) < lot_->n) std::this_thread::yield();
+  }
+};
+
 // 64-bit FNV-1a over the metadata and body (four lanes of 8 bytes at a time
 // with a final mix): catches truncation and bit rot before any heap is touched.
-uint64_t checksum(std::string_view a, std::string_view b) {
+// A megabyte at a time, and then over what those came to.
+constexpr size_t SUM_PIECE = 1 << 20;
+uint64_t checksum_piece(std::string_view s) {
   constexpr uint64_t prime = 1099511628211ull;
   uint64_t h = 14695981039346656037ull;
-  for (std::string_view s : {a, b}) {
-    size_t i = 0;
-    uint64_t lane[4] = {h, h ^ 1, h ^ 2, h ^ 3};
-    for (; i + 32 <= s.size(); i += 32) {
-      uint64_t w[4];
-      std::memcpy(w, s.data() + i, 32);
-      for (int k = 0; k < 4; ++k) {
-        lane[k] = (lane[k] ^ w[k]) * prime;
-        lane[k] ^= lane[k] >> 29;
-      }
+  size_t i = 0;
+  uint64_t lane[4] = {h, h ^ 1, h ^ 2, h ^ 3};
+  for (; i + 32 <= s.size(); i += 32) {
+    uint64_t w[4];
+    std::memcpy(w, s.data() + i, 32);
+    for (int k = 0; k < 4; ++k) {
+      lane[k] = (lane[k] ^ w[k]) * prime;
+      lane[k] ^= lane[k] >> 29;
     }
-    for (uint64_t l : lane) { h = (h ^ l) * prime; h ^= h >> 29; }
-    for (; i < s.size(); ++i) h = (h ^ uint8_t(s[i])) * prime;
-    h = (h ^ s.size()) * prime;
   }
-  return h;
+  for (uint64_t l : lane) { h = (h ^ l) * prime; h ^= h >> 29; }
+  for (; i < s.size(); ++i) h = (h ^ uint8_t(s[i])) * prime;
+  return (h ^ s.size()) * prime;
+}
+size_t sum_pieces(std::string_view s) { return (s.size() + SUM_PIECE - 1) / SUM_PIECE; }
+uint64_t sum_of(const std::vector<uint64_t>& pieces) {
+  return checksum_piece({reinterpret_cast<const char*>(pieces.data()), pieces.size() * sizeof(uint64_t)});
+}
+uint64_t checksum(std::string_view s) {
+  std::vector<uint64_t> sums(sum_pieces(s));
+  for (size_t k = 0; k < sums.size(); ++k) sums[k] = checksum_piece(s.substr(k * SUM_PIECE, SUM_PIECE));
+  return sum_of(sums);
 }
 
 // A file's bytes where the system has them (the snapshot is replaced by
@@ -439,22 +500,45 @@ struct Mapped {
   }
   Mapped(const Mapped&) = delete;
   ~Mapped() { if (at != MAP_FAILED) ::munmap(at, size); }
+  // Let go of all but PART, which stays for good and may be written (here, not in the file).
+  void keep(std::string_view part) {
+    const uintptr_t page = uintptr_t(::sysconf(_SC_PAGESIZE)), lo = uintptr_t(at), hi = (lo + size + page - 1) & ~(page - 1);
+    const uintptr_t from = uintptr_t(part.data()) & ~(page - 1), to = (uintptr_t(part.data() + part.size()) + page - 1) & ~(page - 1);
+    if (from > lo) ::munmap(at, from - lo);
+    if (hi > to) ::munmap(reinterpret_cast<void*>(to), hi - to);
+    ::mprotect(reinterpret_cast<void*>(from), to - from, PROT_READ | PROT_WRITE);
+    at = MAP_FAILED;
+  }
   explicit operator bool() const { return at != MAP_FAILED; }
   std::string_view bytes() const { return {static_cast<const char*>(at), size}; }
 };
 
 // The kinds whose contents are only values of their own: filling one in
-// touches nothing else. They come first in the file, the conses before the
-// rest, and are filled in by as many threads as there are, CHUNK at a time.
-int restore_order(Value v) {
+// touches nothing else. They come first in the file, those of a size together
+// (a Group: the conses first), so that where each of them will lie is known
+// before any is made, and they are made by as many threads as there are, some
+// thousands at a time. The rest (G_REST) are made and filled in one by one.
+enum : int { G_CONS, G_FLOAT, G_STRING, G_SYMBOL, G_VEC, G_REST = 1 << 20 };
+size_t vec_bytes(Value v) { return (pvecp(v, PVec::Closure) ? sizeof(Closure) : sizeof(VecLike)) + size_t(xvec(v)->size) * sizeof(Value); }
+int group_of(Value v) {
   switch (v.bits & TAG_MASK) {
-    case T_CONS: return 0;
-    case T_FLOAT: case T_STRING: return 1;
-    case T_SYMBOL: return 2;
-    default: return pvecp(v, PVec::Normal) || pvecp(v, PVec::Record) || pvecp(v, PVec::Closure) ? 1 : 2;
+    case T_CONS: return G_CONS;
+    case T_FLOAT: return G_FLOAT;
+    case T_STRING: return G_STRING;
+    case T_SYMBOL: return xsymbol(v)->redirect == Redirect::Localized ? G_REST : G_SYMBOL;
+    default: break;
   }
+  if (!pvecp(v, PVec::Normal) && !pvecp(v, PVec::Record) && !pvecp(v, PVec::Closure)) return G_REST;
+  const int pool = gc_pool_of(vec_bytes(v));
+  return pool < 0 ? G_REST : G_VEC + pool;
 }
+struct Group { int kind; uint64_t bytes, n; };
+// Long, and nobody else's business: each of these is one more job.
+bool aside(Value v) { return pvecp(v, PVec::CharTable) || pvecp(v, PVec::Obarray); }
+// A job: the objects from FROM to the next one's, their contents at AT, their strings' bytes at TEXT.
+struct Piece { uint64_t from, at, text; uint32_t group; };
 constexpr uint64_t CHUNK = 16384;
+constexpr uint32_t CONS_PER_BLOCK = 3968;
 
 // ------------------------------------------------------------ writer
 struct Writer {
@@ -495,13 +579,6 @@ struct Writer {
 
   void shell(Value v) {
     switch (v.bits & TAG_MASK) {
-      case T_CONS: out.u8(OK_CONS); return;
-      case T_FLOAT: out.u8(OK_FLOAT); out.f64(xfloat(v)); return;
-      case T_STRING: {
-        String* s = xstring(v);
-        out.u8(OK_STRING); out.u8(s->multibyte()); out.bytes(s->sv());
-        return;
-      }
       case T_SYMBOL: out.u8(OK_SYMBOL); return;
       default: break;
     }
@@ -537,6 +614,25 @@ struct Writer {
       default: break;
     }
     throw DumpUnsupported{"object type " + std::to_string(int(x->type)) + " created during loadup"};
+  }
+
+  std::string text;   // the strings' bytes, each with a NUL after it
+  // One of a group's: what it is and its contents together.
+  void whole(Value v) {
+    switch (v.bits & TAG_MASK) {
+      case T_FLOAT: out.f64(xfloat(v)); return;
+      case T_STRING: {
+        String* s = xstring(v);
+        out.u64(uint64_t(s->nbytes()) << 1 | uint64_t(s->multibyte()));
+        if (s->multibyte()) out.u64(uint64_t(s->size));
+        text.append(s->sv());
+        text.push_back('\0');
+        break;
+      }
+      case T_VEC: out.u8(uint8_t(xvec(v)->type)); out.u64(xvec(v)->size); break;
+      default: break;
+    }
+    body(v);
   }
 
   void body(Value v) {
@@ -688,9 +784,9 @@ struct Writer {
 
 // ------------------------------------------------------------ reader
 struct Reader {
-  std::unique_ptr<Value[]> made;   // the objects, by number
-  const Value* objs = nullptr;
-  size_t nobjs = 0;
+  const GcRun* conses = nullptr;   // the first NCONS of the objects
+  const Value* objs = nullptr;     // the others, from NCONS on
+  size_t ncons = 0, nobjs = 0;
   DumpIn in;
   bool keep = false;   // last decoded value was KEEP
 
@@ -702,7 +798,11 @@ struct Reader {
     if (c == ENC_KEEP) { keep = true; return Qunbound; }
     switch (c & 3) {
       case 1: { uint64_t z = c >> 2; return make_fixnum(int64_t(z >> 1) ^ -int64_t(z & 1)); }
-      case 2: if ((c >> 2) < nobjs) return objs[c >> 2]; break;
+      case 2:
+        c >>= 2;
+        if (c < ncons) return make_cons_value(reinterpret_cast<Cons*>(conses->first[uint32_t(c) / CONS_PER_BLOCK]) + uint32_t(c) % CONS_PER_BLOCK);
+        if (c < nobjs) return objs[c - ncons];
+        break;
       case 3: if ((c >> 2) < base_objects.size()) return base_objects[c >> 2]; break;
     }
     in.bad = true;
@@ -896,12 +996,62 @@ void restore_body(Reader& R, Value v, Pending& P) {
   in.bad = true;
 }
 
+// The objects of one piece, made and filled in where they are to lie.
+// (No collector's allocation here: other threads are at it too.)
+void make_piece(Reader& R, const Group& g, const GcRun& run, uint64_t from, uint64_t n, char* text, const char* text_end) {
+  DumpIn& in = R.in;
+  const auto val = [&] { return R.dec(in.u64()); };
+  Pending none;
+  if (g.kind == G_CONS) {
+    while (n > 0 && !in.bad) {
+      Cons* c = reinterpret_cast<Cons*>(run.at(from));
+      const uint64_t k = std::min<uint64_t>(n, run.per - from % run.per);
+      for (Cons* e = c + k; c < e; ++c) { c->car = val(); c->cdr = val(); }
+      from += k, n -= k;
+    }
+    return;
+  }
+  for (const uint64_t to = from + n; from < to && !in.bad; ++from) {
+    char* at = run.at(from);
+    switch (g.kind) {
+      case G_FLOAT: reinterpret_cast<Float*>(at)->d = in.f64(); break;
+      case G_STRING: {
+        String* s = reinterpret_cast<String*>(at);
+        const uint64_t h = in.u64(), nb = h >> 1;
+        if (nb >= uint64_t(text_end - text)) { in.bad = true; return; }
+        s->size_byte = h & 1 ? int64_t(nb) : -1;
+        s->size = h & 1 ? int64_t(in.u64()) : int64_t(nb);
+        s->data = reinterpret_cast<uint8_t*>(text);
+        text += nb + 1;
+        s->plist = val();
+        break;
+      }
+      case G_SYMBOL: {
+        Symbol* s = reinterpret_cast<Symbol*>(at);
+        std::memset(static_cast<void*>(s), 0, sizeof(Symbol));
+        s->val = Qunbound;
+        restore_body(R, make_symbol_value(s), none);
+        break;
+      }
+      default: {
+        VecLike* x = reinterpret_cast<VecLike*>(at);
+        const PVec type = PVec(in.u8());
+        const uint64_t size = in.u64();
+        if ((type == PVec::Closure ? sizeof(Closure) : sizeof(VecLike)) + size * sizeof(Value) > run.size) { in.bad = true; return; }
+        std::memset(static_cast<void*>(x), 0, sizeof(VecLike));
+        x->type = type;
+        x->size = size;
+        Value* it = type == PVec::Closure ? static_cast<Closure*>(x)->slots() : static_cast<Vector*>(x)->items();
+        if (type == PVec::Closure) static_cast<Closure*>(x)->code = Qnil;
+        for (uint64_t i = 0; i < size; ++i) it[i] = val();
+      }
+    }
+  }
+}
+
 Value make_shell(Reader& R, uint8_t kind) {
   DumpIn& in = R.in;
   switch (kind) {
-    case OK_CONS: return cons(Qnil, Qnil);
-    case OK_FLOAT: return make_float(in.f64());
-    case OK_STRING: { bool mb = in.u8(); std::string_view s = in.bytes(); return make_string(s, mb); }
     case OK_SYMBOL: return dump_new_symbol();
     case OK_VECTOR: return make_vector(int64_t(in.u64()), Qnil);
     case OK_RECORD: return make_pvec(PVec::Record, int64_t(in.u64()), Qnil);
@@ -1042,34 +1192,56 @@ void pdump_save(const PdumpKey& key) {
       const char* val = std::getenv(e.c_str());
       meta.bytes(e); meta.u8(val != nullptr); meta.bytes(val ? val : "");
     }
-    // what fills itself in first (restore_order), otherwise as found
-    std::stable_sort(W.objs.begin(), W.objs.end(), [](Value a, Value b) { return restore_order(a) < restore_order(b); });
-    uint64_t ncons = 0, nsimple = 0;
-    for (size_t i = 0; i < W.objs.size(); ++i) {
-      W.index[W.objs[i].bits] = i;
-      const int o = restore_order(W.objs[i]);
-      ncons += o == 0;
-      nsimple += o < 2;
+    // by group, and in each as found
+    std::stable_sort(W.objs.begin(), W.objs.end(), [](Value a, Value b) { return group_of(a) < group_of(b); });
+    std::vector<Group> groups;
+    std::vector<Piece> pieces;
+    size_t simple = 0;
+    for (size_t i = 0; i < W.objs.size(); ++i) W.index[W.objs[i].bits] = i;
+    for (; simple < W.objs.size(); ++simple) {
+      const Value v = W.objs[simple];
+      const int g = group_of(v);
+      if (g == G_REST) break;
+      if (groups.empty() ? g != G_CONS : g != groups.back().kind) {
+        if (groups.empty()) groups.push_back({G_CONS, 0, 0});   // (always there, if only to be empty)
+        if (g != groups.back().kind) groups.push_back({g, g >= G_VEC ? vec_bytes(v) : 0, 0});
+      } else if (groups.empty()) groups.push_back({G_CONS, 0, 0});
+      Group& G = groups.back();
+      if (G.n++ % (g == G_CONS ? CHUNK : CHUNK / 4) == 0) pieces.push_back({G.n - 1, W.out.buf.size(), W.text.size(), uint32_t(groups.size() - 1)});
+      W.whole(v);
     }
-    W.out.u64(W.objs.size()); W.out.u64(ncons); W.out.u64(nsimple);
-    for (size_t i = ncons; i < W.objs.size(); ++i) W.shell(W.objs[i]);
-    std::string head;
-    std::swap(head, W.out.buf);
-    std::vector<uint64_t> starts;
-    for (size_t i = 0; i < nsimple; ++i) {
-      if (i % CHUNK == 0) starts.push_back(W.out.buf.size());
-      W.body(W.objs[i]);
-    }
-    std::swap(head, W.out.buf);   // (HEAD: the simple bodies now)
-    for (uint64_t s : starts) W.out.u64(s);
-    W.out.bytes(head);
-    for (size_t i = nsimple; i < W.objs.size(); ++i) W.body(W.objs[i]);
+    const std::string contents = std::exchange(W.out.buf, {});
+    std::vector<std::pair<std::pair<bool, uint64_t>, std::string>> asides;   // (of the base?, its number), contents
+    const auto set_aside = [&](bool base, uint64_t i, Value v) {
+      std::string was = std::exchange(W.out.buf, {});
+      W.body(v);
+      asides.push_back({{base, i}, std::exchange(W.out.buf, std::move(was))});
+    };
+    W.out.u64(W.objs.size()); W.out.u64(simple);
+    W.out.u64(groups.size());
+    for (const Group& g : groups) { W.out.u64(uint64_t(g.kind)); W.out.u64(g.bytes); W.out.u64(g.n); }
+    W.out.u64(pieces.size());
+    for (const Piece& p : pieces) { W.out.u64(p.from); W.out.u64(p.at); W.out.u64(p.text); W.out.u64(p.group); }
+    W.out.bytes(contents);
+    for (size_t i = simple; i < W.objs.size(); ++i) W.shell(W.objs[i]);
+    for (size_t i = simple; i < W.objs.size(); ++i)
+      if (aside(W.objs[i])) set_aside(false, i - simple, W.objs[i]);
+    for (size_t j = 0; j < base_objects.size(); ++j)
+      if (aside(base_objects[j])) set_aside(true, j, base_objects[j]);
+    // the obarrays each by itself, and then the char-tables, one job for them all (set_range counts its calls)
+    std::stable_sort(asides.begin(), asides.end(), [&](auto& a, auto& b) {
+      const auto tab = [&](auto& x) { return pvecp(x.first.first ? base_objects[x.first.second] : W.objs[simple + x.first.second], PVec::CharTable); };
+      return tab(a) < tab(b);
+    });
+    W.out.u64(asides.size());
+    for (auto& [what, body] : asides) { W.out.u8(what.first); W.out.u64(what.second); W.out.bytes(body); }
+    for (size_t i = simple; i < W.objs.size(); ++i) if (!aside(W.objs[i])) W.body(W.objs[i]);
     uint64_t nbase = 0;
-    for (Value v : base_objects) if (!subrp(v) && !pvecp(v, PVec::Lib)) ++nbase;
+    for (Value v : base_objects) if (!subrp(v) && !pvecp(v, PVec::Lib) && !aside(v)) ++nbase;
     W.out.u64(nbase);
     for (size_t j = 0; j < base_objects.size(); ++j) {
       Value v = base_objects[j];
-      if (subrp(v) || pvecp(v, PVec::Lib)) continue;
+      if (subrp(v) || pvecp(v, PVec::Lib) || aside(v)) continue;
       W.out.u64(j);
       W.body(v);
     }
@@ -1090,7 +1262,8 @@ void pdump_save(const PdumpKey& key) {
     file.buf = kb;
     file.bytes(meta.buf);
     file.bytes(W.out.buf);
-    file.u64(checksum(meta.buf, W.out.buf));
+    file.bytes(W.text);
+    file.u64(checksum(file.buf));
     if (write_atomic(path, file.buf)) {
       prune_cache(path);
       if (verbose())
@@ -1107,7 +1280,7 @@ bool pdump_restore(const PdumpKey& key) {
   std::string kb = key_blob(key);
   std::string path = cache_path(kb);
   if (path.empty()) return false;
-  const Mapped file(path);
+  Mapped file(path);
   if (!file) return false;
   const std::string_view blob = file.bytes();
   auto reject = [&](const char* why) {
@@ -1118,9 +1291,15 @@ bool pdump_restore(const PdumpKey& key) {
   DumpIn outer{blob.data() + kb.size(), blob.data() + blob.size()};
   std::string_view meta_s = outer.bytes();
   std::string_view body_s = outer.bytes();
+  const std::string_view text_s = outer.bytes();
+  const std::string_view summed = blob.substr(0, size_t(outer.p - blob.data()));
   uint64_t sum = outer.u64();
   if (outer.bad) return reject("truncated");
-  if (sum != checksum(meta_s, body_s)) return reject("checksum mismatch");
+  Crew crew(std::min<size_t>(4, std::max(1u, std::thread::hardware_concurrency()) - 1));
+  std::vector<uint64_t> sums(sum_pieces(summed));
+  crew.start(sums.size(), [&](size_t k) { sums[k] = checksum_piece(summed.substr(k * SUM_PIECE, SUM_PIECE)); });
+  crew.finish();
+  if (sum != sum_of(sums)) return reject("checksum mismatch");
   DumpIn meta{meta_s.data(), meta_s.data() + meta_s.size()};
   if (meta.u64() != base_fingerprint()) return reject("base objects differ");
   uint64_t nd = meta.u64();
@@ -1151,50 +1330,84 @@ bool pdump_restore(const PdumpKey& key) {
   R.in.ctx = &R;
   bool saved_inhibit = gc_inhibit;
   gc_inhibit = true;
-  const uint64_t n = R.in.u64(), ncons = R.in.u64(), nsimple = R.in.u64();
-  if (ncons > nsimple || nsimple > n || n > body_s.size()) R.in.bad = true;
+  const uint64_t n = R.in.u64(), nsimple = R.in.u64(), ngroups = R.in.u64();
   Pending P;
-  if (!R.in.bad) {
-    R.made = std::make_unique_for_overwrite<Value[]>(size_t(n));
-    R.objs = R.made.get();
-    R.nobjs = size_t(n);
-    Value* made = R.made.get();
-    for (uint64_t i = 0; i < ncons; ++i) made[i] = cons(Qnil, Qnil);
-    for (uint64_t i = ncons; i < n; ++i) made[i] = R.in.bad ? Qnil : make_shell(R, R.in.u8());
-    std::vector<uint64_t> starts((nsimple + CHUNK - 1) / CHUNK);
-    for (uint64_t& s : starts) s = R.in.u64();
-    const std::string_view simple = R.in.bytes();
-    std::atomic<size_t> next{0};
-    std::atomic<bool> bad{R.in.bad};
-    const auto fill = [&] {
-      Reader r;
-      r.objs = R.objs;
-      r.nobjs = R.nobjs;
-      Pending none;
-      for (size_t k; !bad && (k = next++) < starts.size();) {
-        if (starts[k] > simple.size()) { bad = true; return; }
-        r.in = DumpIn{simple.data() + starts[k], simple.data() + simple.size(), &Reader::dec_cb, &r};
-        const uint64_t to = std::min<uint64_t>(nsimple, (k + 1) * CHUNK);
-        for (uint64_t i = k * CHUNK; i < to && !r.in.bad; ++i) restore_body(r, r.objs[i], none);
-        if (r.in.bad) bad = true;
-      }
-    };
-    std::vector<std::thread> helpers;
-    const size_t want = std::min<size_t>({5, starts.size(), std::max(1u, std::thread::hardware_concurrency())});
-    try {
-      while (helpers.size() + 1 < want) helpers.emplace_back(fill);
-    } catch (const std::system_error&) {}   // (no more threads: this one does it)
-    for (uint64_t i = nsimple; i < n && !R.in.bad; ++i) restore_body(R, R.objs[i], P);
-    fill();
-    for (std::thread& t : helpers) t.join();
-    if (bad) R.in.bad = true;
+  std::vector<Group> groups;
+  for (uint64_t i = 0, all = 0; i < ngroups && !R.in.bad; ++i) {
+    Group g{int(R.in.u64()), R.in.u64(), R.in.u64()};
+    if ((all += g.n) > nsimple || n > body_s.size() || (i == 0) != (g.kind == G_CONS)) R.in.bad = true;
+    groups.push_back(g);
   }
+  std::vector<Piece> pieces(R.in.bad ? 0 : std::min<uint64_t>(R.in.u64(), body_s.size()));
+  for (Piece& p : pieces) {
+    p = {R.in.u64(), R.in.u64(), R.in.u64(), uint32_t(R.in.u64())};
+    if (p.group >= groups.size() || p.from >= groups[p.group].n) R.in.bad = true;
+  }
+  const std::string_view contents = R.in.bytes();
+  std::vector<GcRun> runs;
+  std::unique_ptr<Value[]> others;
+  if (!R.in.bad && !groups.empty()) {
+    for (const Group& g : groups)
+      runs.push_back(gc_alloc_run(g.kind == G_CONS ? P_CONS : g.kind == G_FLOAT ? P_FLOAT : g.kind == G_STRING ? P_STRING : g.kind == G_SYMBOL ? P_SYMBOL : P_VEC_FIRST, size_t(g.bytes), size_t(g.n)));
+    R.conses = &runs[0];
+    R.ncons = size_t(groups[0].n);
+    R.nobjs = size_t(n);
+    others = std::make_unique_for_overwrite<Value[]>(size_t(n - R.ncons));
+    Value* o = others.get();
+    for (size_t k = 1; k < groups.size(); ++k) {
+      const uint64_t t = groups[k].kind == G_FLOAT ? T_FLOAT : groups[k].kind == G_STRING ? T_STRING : groups[k].kind == G_SYMBOL ? T_SYMBOL : T_VEC;
+      for (uint64_t i = 0; i < groups[k].n;) {
+        char* at = runs[k].at(i);
+        for (const uint64_t to = std::min<uint64_t>(groups[k].n, i + runs[k].per); i < to; ++i, at += runs[k].size) *o++ = Value{reinterpret_cast<uint64_t>(at) + t};
+      }
+    }
+    R.objs = others.get();
+    for (Value* e = others.get() + (n - R.ncons); o < e; ++o) *o = R.in.bad ? Qnil : make_shell(R, R.in.u8());
+  }
+  // what is long and by itself, then the pieces
+  struct Aside { Value v; std::string_view body; };
+  std::vector<Aside> asides(R.in.bad ? 0 : std::min<uint64_t>(R.in.u64(), n));
+  size_t alone = 0;   // the char-tables, from here on, are one job
+  for (Aside& a : asides) {
+    const bool base = R.in.u8();
+    const uint64_t i = R.in.u64();
+    a.body = R.in.bytes();
+    if (R.in.bad || i >= (base ? base_objects.size() : n - nsimple)) { R.in.bad = true; break; }
+    a.v = base ? base_objects[i] : R.objs[nsimple - R.ncons + i];
+    alone += pvecp(a.v, PVec::Obarray);
+  }
+  if (R.in.bad) pieces.clear(), asides.clear(), alone = 0;
+  std::atomic<bool> bad{false};
+  char* const text = const_cast<char*>(text_s.data());
+  snapshot_bytes = reinterpret_cast<uint8_t*>(text);
+  snapshot_bytes_end = snapshot_bytes + text_s.size();
+  crew.start(alone + 1 + pieces.size(), [&](size_t k) {
+    Reader r;
+    r.conses = R.conses, r.ncons = R.ncons, r.objs = R.objs, r.nobjs = R.nobjs;
+    Pending none;
+    const auto from = [&](std::string_view s) { r.in = DumpIn{s.data(), s.data() + s.size(), &Reader::dec_cb, &r}; };
+    if (k <= alone) {
+      for (size_t i = k, e = k < alone ? k + 1 : asides.size(); i < e && !r.in.bad; ++i) { from(asides[i].body); restore_body(r, asides[i].v, none); }
+    } else {
+      const Piece& p = pieces[k - alone - 1];
+      const Group& g = groups[p.group];
+      const uint64_t to = k - alone < pieces.size() && pieces[k - alone].group == p.group ? pieces[k - alone].from : g.n;
+      if (p.at > contents.size() || p.text > text_s.size() || to < p.from) { bad = true; return; }
+      from(contents.substr(size_t(p.at)));
+      make_piece(r, g, runs[p.group], p.from, to - p.from, text + p.text, text + text_s.size());
+    }
+    if (r.in.bad) bad = true;
+  });
+  for (uint64_t i = nsimple; i < n && !R.in.bad; ++i)
+    if (const Value v = R.objs[i - R.ncons]; !aside(v)) restore_body(R, v, P);
   uint64_t nbase = R.in.u64();
   for (uint64_t k = 0; k < nbase && !R.in.bad; ++k) {
     uint64_t j = R.in.u64();
     if (j >= base_objects.size()) { R.in.bad = true; break; }
     restore_body(R, base_objects[j], P);
   }
+  crew.finish();
+  if (bad) R.in.bad = true;
   auto& roots = gc_static_roots();
   uint64_t nr = R.in.u64();
   if (nr != n_preload_roots) R.in.bad = true;
@@ -1220,6 +1433,7 @@ bool pdump_restore(const PdumpKey& key) {
   }
   if (!R.in.bad)
     for (auto& [h, kv] : P.hashes) hash_table_restore_entries(h, kv);
+  file.keep(text_s);
   gc_inhibit = saved_inhibit;
   if (R.in.bad) {
     fprintf(stderr, "elispp: corrupt startup snapshot %s (removed); restart\n", path.c_str());

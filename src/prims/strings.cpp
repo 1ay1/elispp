@@ -118,7 +118,7 @@ void string_set_char(Value v, int64_t idx, int64_t c) {
     cs[size_t(idx)] = c;
     std::string out;
     for (int64_t ch : cs) append_char(out, ch < 0x80 ? ch : (ch < 0x100 ? byte8_to_char(int(ch)) : ch));
-    std::free(s->data);
+    free_string_bytes(s->data);
     s->data = static_cast<uint8_t*>(std::malloc(out.size() + 1));
     std::memcpy(s->data, out.data(), out.size() + 1);
     s->size_byte = int64_t(out.size());
@@ -132,7 +132,7 @@ void string_set_char(Value v, int64_t idx, int64_t c) {
   std::string out(reinterpret_cast<char*>(s->data), size_t(b));
   out.append(reinterpret_cast<char*>(buf), size_t(newlen));
   out.append(reinterpret_cast<char*>(s->data + b + oldlen), size_t(s->size_byte - b - oldlen));
-  std::free(s->data);
+  free_string_bytes(s->data);
   s->data = static_cast<uint8_t*>(std::malloc(out.size() + 1));
   std::memcpy(s->data, out.data(), out.size() + 1);
   s->size_byte = int64_t(out.size());
