@@ -93,7 +93,7 @@ static Coding* find_coding(Value sym) {
   auto it = coding_index.find(sym.bits);
   return it == coding_index.end() ? nullptr : &codings[it->second];
 }
-static Value detect_with(std::string_view bytes, size_t nchars, bool highest);
+static Value detect_with(std::string_view bytes, size_t nchars, bool highest, bool* found = nullptr);
 
 static Coding& check_coding(Value sym) {
   Coding* c = find_coding(sym);
@@ -496,8 +496,13 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   if (cs.type == CodingType::Undecided) {
     bool nonascii = std::any_of(raw.begin(), raw.end(), [](char ch) { return uint8_t(ch) >= 0x80 || ch == 0x1B || ch == 0; });
     if (nonascii) {
-      Value d = detect_with(raw, raw.size(), true);
-      Coding* dc = symbolp(d) ? find_coding(d) : nullptr;
+      bool found = false;
+      Value d = detect_with(raw, raw.size(), true, &found);
+      // coding.c detect_coding: an escape that designates no charset (a log's
+      // colours) in ASCII text says nothing; the text stays undecided.  Taken for
+      // iso-2022, a letter typed in it was written as escape codes.
+      bool only_escapes = !found && std::none_of(raw.begin(), raw.end(), [](char ch) { return uint8_t(ch) >= 0x80 || ch == 0; });
+      Coding* dc = symbolp(d) && !only_escapes ? find_coding(d) : nullptr;
       if (dc && dc->type != CodingType::Undecided) {
         // The detected coding keeps this coding's explicit EOL type.
         if (cs.eol != EOL_DETECT && vectorp(find_coding(dc->base)->subsidiaries)) {
@@ -1135,7 +1140,7 @@ static Value detect_eol_variant(Value base, int eol) {
   int idx = eol == 1 ? 0 : eol == 4 ? 1 : eol == 2 ? 2 : -1;
   return idx < 0 ? base : xvector(c->subsidiaries)->items()[idx];
 }
-static Value detect_with(std::string_view bytes, size_t nchars, bool highest) {
+static Value detect_with(std::string_view bytes, size_t nchars, bool highest, bool* found) {
   static DetectEnv env;
   auto truthy = [](Value v) { return !nilp(v) && !(v == Qunbound); };
   for (int i = 0; i < kNumCategories; ++i) {
@@ -1175,7 +1180,9 @@ static Value detect_with(std::string_view bytes, size_t nchars, bool highest) {
   env.inhibit_iso_escape_detection = truthy(find_symbol_value(Q<"inhibit-iso-escape-detection">));
   env.prefer_utf_8 = false;
   (void)und;
-  return detect_coding_system(env, bytes, nchars, highest, 20, Q<"undecided">, Qnil, detect_eol_variant);
+  Value d = detect_coding_system(env, bytes, nchars, highest, 20, Q<"undecided">, Qnil, detect_eol_variant);
+  if (found) *found = env.found;
+  return d;
 }
 
 void mark_coding_roots(Tracer& t) {

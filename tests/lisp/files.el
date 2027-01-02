@@ -30,3 +30,4 @@
 (abbreviate-file-name (expand-file-name "~/foo"))
 (file-name-base "/a/b/c.txt")
 (with-temp-buffer (insert "a\r\nb\r\n") (let ((f (make-temp-file "elispp-crlf-"))) (unwind-protect (progn (let ((coding-system-for-write 'no-conversion)) (write-region nil nil f)) (erase-buffer) (insert-file-contents f) (list (buffer-string) buffer-file-coding-system)) (delete-file f))))
+(mapcar (lambda (s) (let ((f (make-temp-file "elispp-esc-"))) (unwind-protect (with-temp-buffer (let ((coding-system-for-write 'no-conversion)) (write-region s nil f nil 'quiet)) (insert-file-contents f) (list (coding-system-base last-coding-system-used) (buffer-string))) (delete-file f)))) '("\033[31mred\033[0m\n" "\033[1mcaf\303\251\n" "\033$B$3$s\033(B\n" "x\016y\n"))

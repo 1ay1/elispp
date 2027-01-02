@@ -648,6 +648,7 @@ Value detect_coding_system(const DetectEnv& env, std::string_view bytes, size_t 
         }
       }
     }
+    env.found = di.found != 0;
     if ((di.rejected & M_ANY) == M_ANY || null_byte_found) {
       di.found = M(C_RAW_TEXT);
       ids = {-2};   // no-conversion

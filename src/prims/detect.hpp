@@ -27,6 +27,7 @@ struct DetectEnv {
   bool inhibit_null_byte_detection = false;
   bool inhibit_iso_escape_detection = false;
   bool prefer_utf_8 = false;
+  mutable bool found = false;   // out: a detector recognised something (not only failed to reject it)
 };
 
 // CODING_CAT is the category of the coding system to detect with (20 for
