@@ -109,8 +109,8 @@ EL_INIT_PRIO(init_replace, 200) {
     if (a == b) error("Cannot replace a buffer with itself");
 
     // Common prefix and suffix need no diffing.
-    const char32_t* ta = a->text.data() + (min_a - 1);
-    const char32_t* tb = b->text.data() + (min_b - 1);
+    const std::u32string text_a = a->text.substr(size_t(min_a - 1), size_t(size_a)), text_b = b->text.substr(size_t(min_b - 1), size_t(size_b));
+    const char32_t *ta = text_a.data(), *tb = text_b.data();
     int64_t pre = 0;
     while (pre < size_a && pre < size_b && ta[pre] == tb[pre]) ++pre;
     int64_t suf = 0;

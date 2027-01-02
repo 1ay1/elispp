@@ -941,27 +941,31 @@ int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64
     const bool skip = nfirst <= 4 && (nfirst >= 1 || high);
     const bool pairs = skip && use2 && few_of(sec, few2) <= 4;
     const uint32_t other = high ? 1 : 0;
-    for (int64_t p = start; p <= end;) {
-      size_t from, to;
-      const char32_t* t = text.stretch(size_t(p), &from, &to);
+    int64_t p = start;
+    const auto through = [&]<class C>(const C* t, size_t, size_t to) {   // the piece P is in: true when something matched
+      // (in bytes of the text's own width, as many as a register holds of them: what is not ASCII is no byte of the text)
+      using Is = std::conditional_t<sizeof(C) == 1, uint8_t, uint32_t>;
+      const auto as = [](const char32_t* s, C* o) { for (int k = 0; k < 4; ++k) o[k] = C(s[k]); };
+      C want[4], want2[4];
+      as(few, want), as(few2, want2);
+      const Is odd = Is(other);
       const int64_t stop = std::min<int64_t>(end, int64_t(to) - 1);
       while (p <= stop) {
         int64_t upto = stop;
         if (skip) {
-          const auto in = [](char32_t c, const char32_t* set) {
-            return uint32_t(c == set[0]) | uint32_t(c == set[1]) | uint32_t(c == set[2]) | uint32_t(c == set[3]);
-          };
+          const auto in = [](C c, const C* set) { return Is(Is(c == set[0]) | Is(c == set[1]) | Is(c == set[2]) | Is(c == set[3])); };
+          const auto beyond = [](C c) { return Is(sizeof(C) > 1 && c > C(0x7f)); };
           while (stop - p >= 32) {
-            uint32_t hit = 0;
+            Is hit = 0;
             if (pairs)
               for (int k = 0; k < 32; ++k) {
-                const char32_t c = t[p + k], d = t[p + k + 1];
-                hit |= (in(c, few) | (other & uint32_t(c > 0x7f))) & (in(d, few2) | uint32_t(d > 0x7f));
+                const C c = t[p + k], d = t[p + k + 1];
+                hit = Is(hit | ((in(c, want) | (odd & beyond(c))) & (in(d, want2) | beyond(d))));
               }
             else
               for (int k = 0; k < 32; ++k) {
-                const char32_t c = t[p + k];
-                hit |= in(c, few) | (other & uint32_t(c > 0x7f));
+                const C c = t[p + k];
+                hit = Is(hit | in(c, want) | (odd & beyond(c)));
               }
             if (hit != 0) break;
             p += 32;
@@ -976,10 +980,13 @@ int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64
             const uint64_t c2 = uint64_t(text[size_t(p + 1)]);
             if (c2 < 256 && !((sec[c2 >> 6] >> (c2 & 63)) & 1)) continue;
           }
-          if (match_at(s, p, limit, groups)) return p;
+          if (match_at(s, p, limit, groups)) return true;
         }
       }
-    }
+      return false;
+    };
+    while (p <= end)
+      if (text.stretch(size_t(p), through)) return p;
   } else {
     for (int64_t p = start; p >= last_start; --p)
       if (may_start(p) && match_at(s, p, limit, groups)) return p;

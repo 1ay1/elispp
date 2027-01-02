@@ -33,6 +33,20 @@ inline std::vector<size_t> cut_text(std::string_view text, size_t n) {
   return from;
 }
 
+// Is TEXT what every way to read a file leaves as it is: ASCII, with no NUL, no escape and no CR in it?
+inline bool plain_text(std::string_view text) {
+  const char* p = text.data();
+  size_t n = text.size();
+  const auto odd = [](unsigned char c) { return static_cast<unsigned char>((c >= 0x80) | (c == 0) | (c == 0x1B) | (c == '\r')); };
+  for (; n >= 256; p += 256, n -= 256) {
+    unsigned char any = 0;
+    for (size_t k = 0; k < 256; ++k) any = static_cast<unsigned char>(any | odd(static_cast<unsigned char>(p[k])));
+    if (any) return false;
+  }
+  for (; n > 0; ++p, --n) if (odd(static_cast<unsigned char>(*p))) return false;
+  return true;
+}
+
 // Is F true of any piece of TEXT (all of it, when it is short)?
 template <class F> bool any_piece(std::string_view text, F&& f) {
   const size_t n = pieces_of(text.size(), 1 << 20);

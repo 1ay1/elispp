@@ -39,7 +39,7 @@ static std::vector<size_t> bytes_by_piece(const BufferObj* b, size_t at, size_t 
   std::vector<size_t> bytes(pieces + 1, 0);
   at_once(pieces, [&](size_t k) {
     const size_t a = n / pieces * k, z = k + 1 == pieces ? n : n / pieces * (k + 1);
-    b->text.each(at + a, z - a, [&](const char32_t* t, size_t m) { bytes[k + 1] += chars_bytes(t, m); });
+    b->text.each(at + a, z - a, [&](const auto* t, size_t m) { bytes[k + 1] += chars_bytes(t, m); });
   });
   for (size_t k = 0; k < pieces; ++k) bytes[k + 1] += bytes[k];
   return bytes;
@@ -47,9 +47,10 @@ static std::vector<size_t> bytes_by_piece(const BufferObj* b, size_t at, size_t 
 // The bytes of positions [FROM, TO) of a multibyte buffer.
 static int64_t bytes_between(const BufferObj* b, int64_t from, int64_t to) {
   const size_t n = size_t(to - from);
+  if (b->text.thin()) return to - from;
   if (n >= 2 << 20) return int64_t(bytes_by_piece(b, size_t(from - 1), n, pieces_of(n, 1 << 20)).back());
   int64_t bytes = 0;
-  b->text.each(size_t(from - 1), n, [&](const char32_t* t, size_t k) { bytes += int64_t(chars_bytes(t, k)); });
+  b->text.each(size_t(from - 1), n, [&](const auto* t, size_t k) { bytes += int64_t(chars_bytes(t, k)); });
   return bytes;
 }
 // The byte position of the buffer's end.
@@ -64,6 +65,7 @@ static int64_t end_byte_of(BufferObj* b) {
 // position. So is nearly every source file. Asking first counts the text
 // when the place asked for is FAR from the anchor (an edit keeps the count).
 static bool one_byte_each(BufferObj* b, int64_t far) {
+  if (b->text.thin()) return true;
   if (b->end_byte_gen != b->text_gen && far < 1000) return false;
   return end_byte_of(b) == b->z();
 }
@@ -127,7 +129,7 @@ int64_t buf_line_at(BufferObj* buf, int64_t pos) {
   if (pos < p / 2) p = line = 1;
   const auto count = [&](int64_t from, int64_t to) {   // newlines at positions [from, to)
     int64_t k = 0;
-    b->text.each(size_t(from - 1), size_t(to - from), [&](const char32_t* t, size_t n) { k += std::count(t, t + n, U'\n'); });
+    b->text.each(size_t(from - 1), size_t(to - from), [&](const auto* t, size_t n) { k += int64_t(count_newlines(t, n)); });
     return k;
   };
   if (pos > p) line += count(p, pos);
@@ -317,7 +319,7 @@ void record_change_1(BufferObj* cur, int64_t start_byte, int64_t old_end_byte, i
       np = make_ts_point(nb, new_end_lc);
     }
     if (tree && ++p->edits <= TsParserObj::kMaxEdits) tree_edit_1(tree, start_offset, old_end_offset, new_end_offset, sp, op, np);
-    if (p->background || !p->copy.empty()) p->dirty.add(start_offset, old_end_offset, new_end_offset);
+    if (p->background || p->copy) p->dirty.add(start_offset, old_end_offset, new_end_offset);
     if (p->background && int64_t(p->background->edits.size()) <= TsParserObj::kMaxEdits)
       p->background->edits.push_back({uint32_t(start_offset), uint32_t(old_end_offset), uint32_t(new_end_offset), sp, op, np});
     p->need_reparse = true;
@@ -799,6 +801,7 @@ static Value take_background(Value parser) {
   p->need_reparse = !bg->edits.empty();
   p->timestamp++;
   Value ranges = Qnil;
+  if (!bg->had_base) p->head = 0;
   if (old && !bg->had_base) {   // (a stand-in was asked meanwhile: all of this is new)
     ts_tree_delete(old);
     old = nullptr;
@@ -844,27 +847,36 @@ static bool parse_in_background(Value parser) {
       at_once(pieces, [&](size_t k) {
         const size_t i = n / pieces * k, e = k + 1 == pieces ? n : n / pieces * (k + 1);
         uint8_t* o = reinterpret_cast<uint8_t*>(p) + base + bytes[k];
-        buffer->text.each(a + i, e - i, [&](const char32_t* t, size_t m) { o = chars_encode(t, m, o); });
+        buffer->text.each(a + i, e - i, [&](const auto* t, size_t m) { o = chars_encode(t, m, o); });
       });
       return base + bytes.back();
     });
   };
   // the last parse's copy, with what changed since spliced in; else a new one
   const int64_t bytes = p->visible_end - p->visible_beg;
-  bg->text = std::move(p->copy);
-  p->copy.clear();
-  if (const TsDirty& d = p->dirty; !bg->text.empty() && p->copy_beg == p->visible_beg &&
-      int64_t(bg->text.size()) + (d.new_end - d.old_end) == bytes && size_t(d.old_end) <= bg->text.size()) {
+  bg->text = std::exchange(p->copy, nullptr);
+  if (const TsDirty& d = p->dirty; bg->text && !bg->text->empty() && p->copy_beg == p->visible_beg &&
+      int64_t(bg->text->size()) + (d.new_end - d.old_end) == bytes && size_t(d.old_end) <= bg->text->size()) {
     if (d.new_end > d.beg || d.old_end > d.beg) {
       std::string now;
       utf8(now, size_t(buf_bytepos_to_charpos(buffer, p->visible_beg + d.beg) - 1),
            size_t(buf_bytepos_to_charpos(buffer, p->visible_beg + d.new_end) - 1));
-      bg->text.replace(size_t(d.beg), size_t(d.old_end - d.beg), now);
+      if (bg->text.use_count() == 1) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const_cast<std::string&>(*bg->text).replace(size_t(d.beg), size_t(d.old_end - d.beg), now);
+      } else {   // (the buffer's, as it was opened)
+        const std::string_view was = *bg->text;
+        std::string next;
+        next.reserve(size_t(bytes) + size_t(bytes) / 16 + 64);
+        next.append(was.substr(0, size_t(d.beg))).append(now).append(was.substr(size_t(d.old_end)));
+        bg->text = std::make_shared<std::string>(std::move(next));
+      }
     }
-  } else {
-    bg->text.clear();
-    bg->text.reserve(size_t(bytes) + size_t(bytes) / 16 + 64);
-    utf8(bg->text, from, to);
+  } else if (bg->text = from == 0 && to == buffer->text.size() ? buffer->text.shared() : nullptr; !bg->text) {
+    std::string made;
+    made.reserve(size_t(bytes) + size_t(bytes) / 16 + 64);
+    utf8(made, from, to);
+    bg->text = std::make_shared<std::string>(std::move(made));
   }
   p->dirty = {};
   p->copy_beg = p->visible_beg;
@@ -875,9 +887,9 @@ static bool parse_in_background(Value parser) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto read = [](void* payload, uint32_t at, TSPoint, uint32_t* n) -> const char* {
       auto* b = static_cast<TsBackground*>(payload);
-      if (at >= b->text.size() || b->cancel.load(std::memory_order_relaxed)) { *n = 0; return ""; }
-      *n = uint32_t(std::min<size_t>(b->text.size() - at, 65536));
-      return b->text.data() + at;
+      if (at >= b->text->size() || b->cancel.load(std::memory_order_relaxed)) { *n = 0; return ""; }
+      *n = uint32_t(std::min<size_t>(b->text->size() - at, 65536));
+      return b->text->data() + at;
     };
     b->tree = ts_parser_parse(b->parser, b->base, TSInput{b, read, TSInputEncodingUTF8, nullptr});
     if (!b->base && b->tree) measure(b);
@@ -889,11 +901,20 @@ static bool parse_in_background(Value parser) {
   return true;
 }
 
-// A tree to answer with while a big text's first parse is still on its way: an
-// empty one. What is asked of it finds nothing; the real tree replaces it.
+// A tree to answer with while a big text's first parse is still on its way: of
+// the text's opening, which takes a few ms and is what a file just opened shows.
+// What is asked of the rest finds nothing; the real tree replaces it.
 static void stand_in(TsParserObj* p) {
   if (p->tree) return;
-  p->tree = ts_parser_parse_string(p->parser, nullptr, "", 0);
+  const std::string_view text = p->background && p->background->text ? std::string_view(*p->background->text) : std::string_view{};
+  size_t n = std::min<size_t>(text.size(), 32768);
+  if (n < text.size()) {
+    if (const size_t nl = text.rfind('\n', n); nl != std::string_view::npos) n = nl + 1;
+    while (n > 0 && (uint8_t(text[n]) & 0xC0) == 0x80) --n;
+  }
+  p->tree = ts_parser_parse_string(p->parser, nullptr, text.data(), uint32_t(n));
+  p->head = int64_t(n);
+  if (p->background) for (const TSInputEdit& e : p->background->edits) ts_tree_edit(p->tree, &e);
   p->timestamp++;
 }
 
@@ -910,8 +931,9 @@ Value treesit_ensure_parsed(Value parser) {
   TsParserObj* p = xts_parser(parser);
   if (p->within_reparse) return Qnil;
   BufferObj* buffer = parser_buffer(p);
-  const bool defer = buffer->live && buffer->zv - buffer->begv > 200000 && nilp(p->last_set_ranges) &&
-                     !nilp(find_symbol_value(Q<"treesit-defer-slow-parses">));
+  const Value deferring = find_symbol_value(Q<"treesit-defer-slow-parses">);
+  const bool defer = buffer->live && nilp(p->last_set_ranges) && !nilp(deferring) &&
+                     (buffer->zv - buffer->begv > 200000 || deferring == Q<"all">);
   if (defer) {
     if (p->background && !p->background->done.load(std::memory_order_acquire)) {
       stand_in(p);
@@ -1298,6 +1320,15 @@ EL_INIT_PRIO(init_treesit, 172) {
     treesit_check_parser(parser);
     TsParserObj* p = xts_parser(parser);
     return p->background && !p->background->done.load(std::memory_order_acquire);
+  });
+  // While a big text's first parse is at work: the position up to which the tree so far is of the text (what is
+  // near where that was cut left out), nil when it is of none of it or the text has changed.
+  DEFUN("treesit-background-head", (Value parser) -> Value {
+    treesit_check_parser(parser);
+    TsParserObj* p = xts_parser(parser);
+    if (!p->background || p->background->had_base || !p->background->edits.empty()) return Qnil;
+    stand_in(p);
+    return p->head ? make_fixnum(buf_bytepos_to_charpos(parser_buffer(p), p->visible_beg + p->head / 4 * 3)) : Qnil;
   });
   DEFUN("treesit-parser-changed-regions", (Value parser) -> Value {
     treesit_check_parser(parser);

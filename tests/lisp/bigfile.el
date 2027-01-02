@@ -30,4 +30,19 @@
 (bf-read (concat bf-plain "\377\n") 'no-conversion)
 ;; into a buffer that has text, at point
 (with-temp-buffer (insert "before after") (goto-char 8) (list (cadr (insert-file-contents bf-file)) (point) (buffer-substring 1 20) (buffer-substring (- (point-max) 8) (point-max))))
+;; past 8 MB it is known plain from the reading: one odd character at each end and inside, each kind
+(let ((big (concat bf-plain bf-plain)))
+  (list (bf-read big) (bf-read big 'utf-8-dos) (bf-read big 'latin-1) (bf-read big 'no-conversion) (bf-read big 'raw-text)
+        (mapcar (lambda (odd) (mapcar (lambda (at) (bf-read (concat (substring big 0 at) odd (substring big at)))) (list 0 5600000 (length big))))
+                '("\377" "\303\251" "\r\n" "\0" "\n\e[31m"))))
+;; a text of ASCII (a byte a character) that gets a character that is not, and loses it again
+(mapcar (lambda (c)
+          (with-temp-buffer
+            (insert bf-plain)
+            (goto-char 2000000) (insert c "\n") (goto-char 1000) (insert "x" c)
+            (subst-char-in-region 1 90 ?a ?b) (condition-case nil (subst-char-in-region 1 90 ?b c) (error (insert "no")))
+            (list (buffer-size) (point) (line-number-at-pos (point-max)) (md5 (encode-coding-string (buffer-string) 'utf-8-emacs-unix))
+                  (progn (goto-char 1) (search-forward (string c) nil t)) (progn (goto-char (point-max)) (re-search-backward "[^[:ascii:]]" nil t))
+                  (progn (erase-buffer) (insert "plain") (buffer-string)))))
+        '(?b ?\u00e9 ?\u65e5 ?\U0001f600 ?\x3fffff))
 (progn (delete-file bf-file) (file-exists-p bf-file))

@@ -279,23 +279,26 @@ void Changes::make_text() {
   const size_t old = t.size(), size = size_t(int64_t(old) + grown_);
   const bool whole = last - first > old / 4;   // (all of it made anew: each character is copied once)
   const size_t from = whole ? 0 : first, to = whole ? old : last, n = size - (old - (to - from));
-  std::u32string s;
-  s.resize_and_overwrite(n + (whole ? n / 16 + 256 : 0), [&](char32_t* o, size_t) {
-    char32_t* const o0 = o;
-    size_t at = from;
-    for (const One& c : all_) {
-      const size_t till = size_t(c.at - 1), k = c.to - c.from;
-      t.copy(at, till - at, o);
-      o += till - at;
-      if (k) std::memcpy(o, pool_.data() + c.from, k * sizeof(char32_t));
-      o += k;
-      at = till + size_t(c.gone);
-    }
-    t.copy(at, to - at, o);
-    return size_t(o - o0) + (to - at);
-  });
-  if (whole) t = std::move(s);
-  else t.replace(first, last - first, s);
+  const auto make = [&]<class C>(std::basic_string<C> s) {
+    s.resize_and_overwrite(n + (whole ? n / 16 + 256 : 0), [&](C* o, size_t) {
+      C* const o0 = o;
+      size_t at = from;
+      for (const One& c : all_) {
+        const size_t till = size_t(c.at - 1), k = c.to - c.from;
+        t.copy(at, till - at, o);
+        o += till - at;
+        copy_chars(pool_.data() + c.from, k, o);
+        o += k;
+        at = till + size_t(c.gone);
+      }
+      t.copy(at, to - at, o);
+      return size_t(o - o0) + (to - at);
+    });
+    if (whole) t = std::move(s);
+    else t.replace(first, last - first, std::basic_string_view<C>(s));
+  };
+  if (t.thin() && all_ascii(pool_.data(), pool_.size())) make(std::string());
+  else make(std::u32string());
 }
 
 void Changes::make_props(int64_t old_size) {

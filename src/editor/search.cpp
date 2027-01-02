@@ -159,10 +159,11 @@ static int64_t literal_find(const TextView& t, const std::u32string& pat, bool f
     // the places before this one have been looked at; not made ready for a find close by (`return' again and again)
     int64_t looked = start + 200;
     first[0] = ~char32_t(0);
-    for (int64_t at = start; at + m <= lim;) {
-      // Where the text lies in one piece (all of it but at the gap), by its own address.
-      size_t from, to;
-      const char32_t* d = t.stretch(size_t(at), &from, &to);
+    int64_t at = start;
+    // Where the text lies in one piece (all of it but at the gap), by its own address, in characters of its own
+    // width: 1 when P is found, at AT; 0 when it is not in it; -1 when the piece is too short.
+    const auto through = [&]<class C>(const C* d, size_t, size_t to) {
+      using Is = std::conditional_t<sizeof(C) == 1, uint8_t, uint32_t>;
       const int64_t piece = std::min<int64_t>(int64_t(to), lim);
       if (t.raw == 0 && at + m <= piece) {
         const char32_t want = p[size_t(m - 1)];
@@ -170,27 +171,34 @@ static int64_t literal_find(const TextView& t, const std::u32string& pat, bool f
           if (wide && at >= looked) {
             if (first[0] == ~char32_t(0) && !(spelled(p[0], first) && spelled(p[size_t(m - 1)], final))) { wide = false; continue; }
             for (; at + 31 + m <= piece; at += 32) {
-              const char32_t *a = d + at, *z = a + (m - 1);
-              uint32_t hit = 0;
+              const C *a = d + at, *z = a + (m - 1);
+              const C a0 = C(first[0]), a1 = C(first[1]), z0 = C(final[0]), z1 = C(final[1]);
+              const auto beyond = [&](C c) { return Is(sizeof(C) > 1 && c > C(0x7f) ? other : 0); };
+              Is hit = 0;
               for (int k = 0; k < 32; ++k)
-                hit |= (uint32_t(a[k] == first[0]) | uint32_t(a[k] == first[1]) | (other & uint32_t(a[k] > 0x7f))) &
-                       (uint32_t(z[k] == final[0]) | uint32_t(z[k] == final[1]) | (other & uint32_t(z[k] > 0x7f)));
+                hit = Is(hit | ((Is(a[k] == a0) | Is(a[k] == a1) | beyond(a[k])) & (Is(z[k] == z0) | Is(z[k] == z1) | beyond(z[k]))));
               if (hit != 0) break;
             }
             looked = at + 32;
           }
           if (at + m > piece) break;
-          const char32_t c = d[at + m - 1];
+          const char32_t c = char32_t(d[at + m - 1]);
           const char32_t last = !fold ? c : c < 256 ? low[c] : char32_t(canon_char(c));
           if (last == want) {
             int64_t k = m - 2;
-            while (k >= 0 && canon(d[at + k]) == p[size_t(k)]) --k;
-            if (k < 0) return at;
+            while (k >= 0 && canon(char32_t(d[at + k])) == p[size_t(k)]) --k;
+            if (k < 0) return 1;
           }
           at += skip[last & 255];
         }
-        continue;
+        return 0;
       }
+      return -1;
+    };
+    while (at + m <= lim) {
+      const int hit = t.stretch(size_t(at), through);
+      if (hit > 0) return at;
+      if (hit == 0) continue;
       const char32_t last = canon(t[size_t(at + m - 1)]);
       if (last == p[size_t(m - 1)]) {
         int64_t k = m - 2;
@@ -202,23 +210,28 @@ static int64_t literal_find(const TextView& t, const std::u32string& pat, bool f
     return -1;
   }
   for (int64_t i = m - 1; i >= 1; --i) skip[p[size_t(i)] & 255] = i;
-  for (int64_t at = start - m; at >= lim;) {
-    size_t from, to;
-    const char32_t* d = t.stretch(size_t(at + m - 1), &from, &to);   // (the piece the place's far end is in)
+  int64_t at = start - m;
+  const auto through = [&](const auto* d, size_t from, size_t) {
     const int64_t piece = std::max<int64_t>(int64_t(from), lim);
     if (t.raw == 0 && at >= piece) {
       while (at >= piece) {
-        const char32_t c = d[at];
+        const char32_t c = char32_t(d[at]);
         const char32_t first = !fold ? c : c < 256 ? low[c] : char32_t(canon_char(c));
         if (first == p[0]) {
           int64_t k = 1;
-          while (k < m && canon(d[at + k]) == p[size_t(k)]) ++k;
-          if (k == m) return at;
+          while (k < m && canon(char32_t(d[at + k])) == p[size_t(k)]) ++k;
+          if (k == m) return 1;
         }
         at -= skip[first & 255];
       }
-      continue;
+      return 0;
     }
+    return -1;
+  };
+  while (at >= lim) {
+    const int hit = t.stretch(size_t(at + m - 1), through);   // (the piece the place's far end is in)
+    if (hit > 0) return at;
+    if (hit == 0) continue;
     const char32_t first = canon(t[size_t(at)]);
     if (first == p[0]) {
       int64_t k = 1;

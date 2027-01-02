@@ -659,7 +659,8 @@ struct Writer {
         out.i64(b->modiff); out.i64(b->chars_modiff); out.i64(b->save_modiff); out.i64(b->autosave_modiff);
         out.i64(b->visited_modtime_sec); out.i64(b->visited_modtime_nsec); out.i64(b->visited_modtime_size);
         out.u64(b->text.size());
-        out.buf.append(reinterpret_cast<const char*>(b->text.data()), b->text.size() * sizeof(char32_t));
+        const std::u32string text = b->text.substr(0);
+        out.buf.append(reinterpret_cast<const char*>(text.data()), text.size() * sizeof(char32_t));
         out.u64(b->props.runs.size());
         for (auto& r : b->props.runs) { out.i64(r.start); out.i64(r.end); out.val(r.plist); }
         out.u64(b->overlays.size());

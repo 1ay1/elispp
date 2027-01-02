@@ -380,11 +380,16 @@ template <bool CONTROL> static bool has_odd_byte(std::string_view s) {
   return false;
 }
 
+// The file now decoded, when it is known to be plain_text: every question below is answered for it.
+static std::string_view plain_file;
+static bool known_plain(std::string_view s) {
+  return !plain_file.empty() && s.data() >= plain_file.data() && s.data() + s.size() <= plain_file.data() + plain_file.size();
+}
 static bool valid_utf8(std::string_view s) {
-  return !any_piece(s, [](std::string_view v) { bool uni; return !multibyte_as_is(v, &uni) || !uni; });
+  return known_plain(s) || !any_piece(s, [](std::string_view v) { bool uni; return !multibyte_as_is(v, &uni) || !uni; });
 }
 static bool has_cr(std::string_view s) {
-  return any_piece(s, [](std::string_view v) { return !v.empty() && std::memchr(v.data(), '\r', v.size()); });
+  return !known_plain(s) && any_piece(s, [](std::string_view v) { return !v.empty() && std::memchr(v.data(), '\r', v.size()); });
 }
 
 // DIRECT, when given: text that is RAW's own bytes is pointed at there, and no
@@ -522,7 +527,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
   // coding.c decode_coding_object with an undecided coding: detect the
   // coding system (with this coding's EOL if it has one) and decode with it.
   if (cs.type == CodingType::Undecided) {
-    if (any_piece(raw, has_odd_byte<true>)) {
+    if (!known_plain(raw) && any_piece(raw, has_odd_byte<true>)) {
       bool found = false;
       Value d = detect_with(raw, raw.size(), true, &found);
       // coding.c detect_coding: an escape that designates no charset (a log's
@@ -567,7 +572,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
       std::string_view v = in;
       if (v.starts_with("\xEF\xBB\xBF") && (c->bom || cs.type == CodingType::Undecided)) v.remove_prefix(3);
       bool na;
-      if (known || !any_piece(v, [](std::string_view s) { return !multibyte_as_is(s, nullptr); })) { as_is = v; have_as_is = true; }
+      if (known || known_plain(v) || !any_piece(v, [](std::string_view s) { return !multibyte_as_is(s, nullptr); })) { as_is = v; have_as_is = true; }
       else out = bytes_to_multibyte(v, &na);
       break;
     }
@@ -632,7 +637,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
   // coding.c: an undecided coding becomes the detected one (utf-8 for
   // valid UTF-8 with non-ASCII bytes, raw-text for invalid bytes).
   if (cs.type == CodingType::Undecided) {
-    if (any_piece(raw, has_odd_byte<false>)) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
+    if (!known_plain(raw) && any_piece(raw, has_odd_byte<false>)) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
     if (t == CodingType::Utf8 && raw.starts_with("\xEF\xBB\xBF") && find_coding(Q<"utf-8-with-signature">))
       base = Q<"utf-8-with-signature">;
   }
@@ -766,7 +771,10 @@ static Value decode_file_bytes(std::string_view raw, Value coding, std::string_v
 Value decode_coding_for_file(Value s, Value coding) { return decode_file_bytes(bytes_of(s), coding); }
 // The same for a file's bytes as read: no Lisp string made of them first, nor
 // after, when they are the text as it is (DIRECT points at it, the value is t).
-Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct) {
+// PLAIN: RAW is known to be plain_text.
+Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct, bool plain) {
+  struct Known { ~Known() { plain_file = {}; } } known;
+  plain_file = plain ? raw : std::string_view{};
   // A file that stops in the middle of a character (a log still written, a download cut
   // off) is the UTF-8 it is up to there, as GNU Emacs has it: not Latin-1 all through.
   const Coding* c = symbolp(coding) ? find_coding(coding) : nullptr;
@@ -1530,7 +1538,7 @@ EL_INIT_PRIO(init_coding, 40) {
         // copy of the whole file, as 8 bytes a character, sorted.
         std::vector<uint64_t> bmp(1024, 0);
         std::vector<int64_t> rest;
-        buf->text.each(size_t(from - 1), size_t(to - from), [&](const char32_t* t, size_t n) {
+        if (!buf->text.thin()) buf->text.each(size_t(from - 1), size_t(to - from), [&](const auto* t, size_t n) {
           for (size_t i = 0; i < n;) {
             while (i + 16 <= n) {   // ASCII, sixteen at a step
               char32_t any = 0;
@@ -1539,7 +1547,7 @@ EL_INIT_PRIO(init_coding, 40) {
               i += 16;
             }
             for (const size_t end = std::min(i + 16, n); i < end; ++i) {
-              const char32_t c = t[i];
+              const char32_t c = char32_t(t[i]);
               if (c < 0x80) continue;
               if (c < 0x10000) bmp[c >> 6] |= uint64_t(1) << (c & 63);
               else if (rest.empty() || rest.back() != int64_t(c)) rest.push_back(int64_t(c));

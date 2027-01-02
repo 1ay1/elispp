@@ -132,7 +132,7 @@ static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool p
   uint8_t* o = nullptr;
   if (!b->multibyte) {
     s = make_string_raw(n, int64_t(n), false, &o);
-    b->text.each(at, n, [&](const char32_t* t, size_t k) {
+    b->text.each(at, n, [&](const auto* t, size_t k) {
       for (size_t i = 0; i < k; ++i) {
         const int64_t c = int64_t(t[i]);
         *o++ = uint8_t(c < 0x100 ? c : char_byte8_p(c) ? char_to_byte8(c) : c & 0xFF);
@@ -142,9 +142,9 @@ static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool p
     // insdel.c make_buffer_string_both: the string follows the buffer's
     // multibyteness, even when the text is ASCII.
     size_t nbytes = 0;
-    b->text.each(at, n, [&](const char32_t* t, size_t k) { nbytes += chars_bytes(t, k); });
+    b->text.each(at, n, [&](const auto* t, size_t k) { nbytes += chars_bytes(t, k); });
     s = make_string_raw(nbytes, int64_t(n), true, &o);
-    b->text.each(at, n, [&](const char32_t* t, size_t k) { o = chars_encode(t, k, o); });
+    b->text.each(at, n, [&](const auto* t, size_t k) { o = chars_encode(t, k, o); });
   }
   if (props && !b->props.empty()) {
     const NoGc still;
@@ -170,8 +170,9 @@ template <class F> static void for_each_sharer(BufferObj* b, F&& f) {
   for (BufferObj* o : root->indirects) if (o != b) f(o);
 }
 
-static void insert_text(BufferObj* b, std::u32string&& ins, bool before_markers = false,
-                        bool inherit = false, Value props_from = Qnil) {
+// (INS in bytes: ASCII)
+template <class C> static void insert_text(BufferObj* b, std::basic_string<C>&& ins, bool before_markers = false,
+                                           bool inherit = false, Value props_from = Qnil) {
   int64_t at = b->pt;
   int64_t n = int64_t(ins.size());
   if (n == 0) return;
@@ -181,7 +182,7 @@ static void insert_text(BufferObj* b, std::u32string&& ins, bool before_markers 
   if (b->text.empty() && ins.size() >= 65536) {
     b->text = std::move(ins);   // a file into its buffer: the text is not copied again
   } else {
-    b->text.insert(size_t(at - 1), ins);
+    b->text.insert(size_t(at - 1), std::basic_string_view<C>(ins));
   }
   treesit_text_changed(b, at);
   b->markers.inserted(at, n, before_markers);
@@ -270,7 +271,13 @@ std::u32string text_for_buffer(BufferObj* b, Value s) {
 }
 // A file's bytes, TEXT of which is its text in the internal form, into a
 // multibyte buffer at point: the characters it had.
-int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view text) {
+int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view text, bool ascii) {
+  const auto as_it_is = [&] {   // ASCII: the bytes are the buffer's
+    const auto n = int64_t(bytes.size());
+    insert_text(b, std::move(bytes));
+    return n;
+  };
+  if (ascii && text.size() == bytes.size()) return as_it_is();
   const auto* d = reinterpret_cast<const uint8_t*>(text.data());
   const size_t pieces = pieces_of(text.size(), 1 << 20);
   const std::vector<size_t> from = cut_text(text, pieces);
@@ -280,6 +287,7 @@ int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view tex
   });
   for (size_t k = 0; k < pieces; ++k) at[k + 1] += at[k];
   const auto n = int64_t(at[pieces]);
+  if (size_t(n) == bytes.size()) return as_it_is();
   std::u32string wide;
   wide.resize_and_overwrite(size_t(n) + room_after(size_t(n)), [&](char32_t* o, size_t) {
     at_once(pieces, [&](size_t k) { widen(d + from[k], from[k + 1] - from[k], o + at[k], at[k + 1] - at[k], true); });
@@ -292,7 +300,9 @@ int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view tex
 
 // Insert a Lisp string (with its text properties) at point.
 static void insert_string(BufferObj* b, Value s, bool before_markers, bool inherit) {
-  insert_text(b, text_for_buffer(b, s), before_markers, inherit, s);
+  const std::string_view bytes = xstring(s)->sv();
+  if (all_ascii(bytes.data(), bytes.size())) insert_text(b, std::string(bytes), before_markers, inherit, s);
+  else insert_text(b, text_for_buffer(b, s), before_markers, inherit, s);
 }
 
 static void delete_range(BufferObj* b, int64_t from, int64_t to) {

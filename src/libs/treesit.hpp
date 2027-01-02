@@ -54,10 +54,10 @@ int64_t buf_charpos_to_bytepos(BufferObj* b, int64_t charpos);
 int64_t buf_bytepos_to_charpos(BufferObj* b, int64_t bytepos);
 
 #if ELISPP_HAVE_TREESIT
-// A parse on a thread of its own, over a copy of the text: Lisp goes on
-// meanwhile, and what it edits is replayed on the tree when it is taken.
+// A parse on a thread of its own, over a copy of the text (or the buffer's
+// own, till that is edited: GapText::shared): Lisp goes on meanwhile, and what it edits is replayed on the tree when it is taken.
 struct TsBackground {
-  std::string text;
+  std::shared_ptr<const std::string> text;
   TSParser* parser = nullptr;
   TSTree* base = nullptr;   // the tree so far (a copy): only what changed is parsed
   TSTree* tree = nullptr;
@@ -99,8 +99,9 @@ struct TsParserObj final : LibObj {
   int64_t visible_beg = 1, visible_end = 1, timestamp = 0;
   TsLinecol visi_beg_linecol, visi_end_linecol;
   std::unique_ptr<TsBackground> background;
-  std::string copy;   // the text the last background parse read, `dirty' since
+  std::shared_ptr<const std::string> copy;   // the text the last background parse read, `dirty' since
   int64_t copy_beg = 0;
+  int64_t head = 0;   // `tree' is only of the text's first so many bytes, while all of it is parsed
   TsDirty dirty;
   // Changes made since `tree' was parsed. A tree changed in very many places is
   // no help to the next parse: over one of a file whose ten thousand lines were

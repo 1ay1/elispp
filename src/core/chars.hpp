@@ -82,6 +82,13 @@ inline uint8_t* chars_encode(const char32_t* t, size_t n, uint8_t* o) {
   return o;
 }
 
+// (of ASCII, a byte each)
+inline size_t chars_bytes(const char*, size_t n) { return n; }
+inline uint8_t* chars_encode(const char* t, size_t n, uint8_t* o) {
+  std::memcpy(o, t, n);
+  return o + n;
+}
+
 // Decode one char from a multibyte string; advances *len.
 inline int64_t string_char(const uint8_t* p, int* len) {
   uint8_t c = p[0];

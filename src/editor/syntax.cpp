@@ -58,8 +58,9 @@ struct Ctx {
   bool comment_end_can_be_escaped;
   bool multibyte_syntax_as_symbol;
   bool words_include_escapes;
+  mutable TextView text;   // the buffer's, taken again whenever Lisp ran
 
-  explicit Ctx(BufferObj* buf) : b(buf) {
+  explicit Ctx(BufferObj* buf) : b(buf), text(buf->text.view()) {
     auto truthy = [](Value v) { return !nilp(v) && !(v == Qunbound); };
     lookup_props = truthy(find_symbol_value(Q<"parse-sexp-lookup-properties">));
     comment_end_can_be_escaped = truthy(find_symbol_value(Q<"comment-end-can-be-escaped">));
@@ -95,7 +96,7 @@ struct Ctx {
 
   int64_t BEGV() const { return b->begv; }
   int64_t ZV() const { return b->zv; }
-  int FETCH(int64_t pos) const { return int(b->text[size_t(pos - 1)]); }
+  int FETCH(int64_t pos) const { return int(text[size_t(pos - 1)]); }
 
   // SYNTAX_WITH_FLAGS of the character at POS (honoring syntax-table props).
   // Like gl_state, the property interval around the last position looked
@@ -106,7 +107,7 @@ struct Ctx {
   mutable Value run_prop = Qnil;
   mutable int ascii_swf[128];
   mutable bool ascii_valid = false;
-  void invalidate_caches() const { run_lo = 1; run_hi = 0; ascii_valid = false; }
+  void invalidate_caches() const { run_lo = 1; run_hi = 0; ascii_valid = false; text = b->text.view(); }
   Value prop_at(int64_t pos) const {
     int64_t off = pos - 1;
     if (off < run_lo || off >= run_hi) [[unlikely]] {

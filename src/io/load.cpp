@@ -33,18 +33,25 @@ void flush_output();
 // The file's bytes as stored (insert-file-contents: decompression is
 // jka-compr's business).
 // The first N bytes of a file, read in pieces side by side: how many there were, up to where one fell short.
-static size_t read_pieces(int fd, char* p, size_t n) {
+// *PLAIN: whether they are plain_text (each part looked at as it comes, while the processor has it at hand).
+static size_t read_pieces(int fd, char* p, size_t n, bool* plain) {
   const size_t pieces = pieces_of(n, 4 << 20), step = n / pieces + 1;
   std::vector<size_t> got(pieces, 0);
+  std::atomic<bool> odd = false;
   at_once(pieces, [&](size_t k) {
     const size_t from = std::min(n, step * k), most = std::min(n, from + step) - from;
+    bool fine = true;
     while (got[k] < most) {
-      const ssize_t r = pread(fd, p + from + got[k], most - got[k], off_t(from + got[k]));
+      char* const to = p + from + got[k];
+      const ssize_t r = pread(fd, to, std::min<size_t>(most - got[k], 1 << 19), off_t(from + got[k]));
       if (r < 0 && errno == EINTR) continue;
       if (r <= 0) break;
+      fine = fine && plain_text({to, size_t(r)});
       got[k] += size_t(r);
     }
+    if (!fine) odd = true;
   });
+  *plain = !odd;
   size_t have = 0;
   for (size_t k = 0; k < pieces; ++k) {
     have += got[k];
@@ -53,18 +60,21 @@ static size_t read_pieces(int fd, char* p, size_t n) {
   return have;
 }
 
-bool read_file_raw(const std::string& path, std::string* out) {
+// *PLAIN, when asked for: whether it is known to be plain_text (looked for in a big one only).
+bool read_file_raw(const std::string& path, std::string* out, bool* plain) {
   const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   // As much room as the file says it needs, so a large one is in memory once,
   // not three times; then on to its end, for one that grows or says 0 (/proc).
   struct stat st;
   size_t room = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? size_t(st.st_size) + 1 : 65536, have = 0;
-  bool more = true;
+  bool more = true, fine = false;
+  size_t seen = 0;   // how much of it FINE is said of
   out->clear();
+  if (room > 65536) out->reserve(room + room / 16 + 256);   // (ASCII, it becomes the buffer's text as it is: with room to type in)
   while (more) {
     out->resize_and_overwrite(room, [&](char* p, size_t n) {   // (not filled with zeros first)
-      if (have == 0 && n > (8 << 20)) have = size_t(std::max<off_t>(0, lseek(fd, off_t(read_pieces(fd, p, n - 1)), SEEK_SET)));
+      if (have == 0 && n > (8 << 20)) seen = have = size_t(std::max<off_t>(0, lseek(fd, off_t(read_pieces(fd, p, n - 1, &fine)), SEEK_SET)));
       while (have < n) {
         const ssize_t r = read(fd, p + have, n - have);
         if (r < 0 && errno == EINTR) continue;
@@ -76,6 +86,7 @@ bool read_file_raw(const std::string& path, std::string* out) {
     room = have + std::max<size_t>(65536, have / 2);
   }
   close(fd);
+  if (plain) *plain = fine && seen == have;
   return true;
 }
 
@@ -107,7 +118,7 @@ bool read_file(const std::string& path, std::string* out) {
     gzclose(f);
     return true;
   }
-  return read_file_raw(path, out);
+  return read_file_raw(path, out, nullptr);
 }
 
 static bool file_exists(const std::string& p) {

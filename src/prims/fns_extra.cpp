@@ -330,6 +330,8 @@ EL_INIT(init_fns_extra) {
       int64_t s = position_arg(a), e = position_arg(b);
       if (s > e) std::swap(s, e);
       if (s < bo->begv || e > bo->zv) args_out_of_range(a, b);
+      if (bo->multibyte && char_bytes(from.get()) != char_bytes(to.get()))
+        error("Characters in `subst-char-in-region' have different byte-lengths");
       for (int64_t p = s; p < e; ++p) {
         if (int64_t(bo->text[size_t(p - 1)]) != from.get()) continue;
         if (changed < 0) changed = p;

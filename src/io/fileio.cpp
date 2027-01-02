@@ -515,13 +515,14 @@ EL_INIT(init_fileio) {
     return make_string(std::string(x.substr(start)), xstring(filename)->multibyte());
   });
   DEFUN("insert-file-contents", (Str f, Opt<Value> visit, Opt<Value> beg, Opt<Value> end, Opt<Value> replace) -> Value {
-    extern bool read_file_raw(const std::string& path, std::string* out);
+    extern bool read_file_raw(const std::string& path, std::string* out, bool* plain);
     extern bool read_file_part(const std::string& path, int64_t beg, int64_t end, std::string* out);
     // fileio.c empty_undo_list_p: if the undo log only contains the
     // insertion (first fill of a visiting buffer), drop it.
     bool empty_undo_list_p = visit && !nilp(*visit) && nilp(find_symbol_value(Q<"buffer-undo-list">)) &&
                              current_buffer()->z() == 1;
     std::string text;
+    bool plain = false;   // known to be plain_text
     std::string p = expand(f);
     struct stat st;
     bool exists = stat(p.c_str(), &st) == 0;
@@ -545,7 +546,7 @@ EL_INIT(init_fileio) {
       }
       close(fd);
       ranged = false;
-    } else if (!exists || !(ranged ? read_file_part(p, beg && fixnump(*beg) ? xfixnum(*beg) : 0, end && fixnump(*end) ? xfixnum(*end) : INT64_MAX, &text) : read_file_raw(p, &text))) {
+    } else if (!exists || !(ranged ? read_file_part(p, beg && fixnump(*beg) ? xfixnum(*beg) : 0, end && fixnump(*end) ? xfixnum(*end) : INT64_MAX, &text) : read_file_raw(p, &text, &plain))) {
       if (visit) {
         funcall_lisp(Q<"set">, {Q<"buffer-file-name">, make_string_auto(p)});
         // fileio.c: visiting a missing file records the NONEXISTENT modtime.
@@ -612,12 +613,12 @@ EL_INIT(init_fileio) {
     }
     if (nilp(find_symbol_value(Q<"enable-multibyte-characters">)))
       coding = funcall_lisp(Q<"coding-system-change-text-conversion">, {coding, Q<"raw-text">});
-    extern Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct);
-    extern int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view text);
+    extern Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct, bool plain);
+    extern int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view text, bool ascii);
     // (a big file's text goes from its bytes into the buffer, with no string between)
     std::string_view direct;
     const bool straight = !(replace && !nilp(*replace)) && current_buffer()->multibyte && text.size() > 65536;
-    Value s = decode_coding_for_file(std::string_view(text), coding, straight ? &direct : nullptr);
+    Value s = decode_coding_for_file(std::string_view(text), coding, straight ? &direct : nullptr, plain);
     if (!direct.data()) std::string().swap(text);   // a big file's bytes are not kept while its text is inserted
     GcRoot keep(s);
     Value used = find_symbol_value(Q<"last-coding-system-used">);
@@ -676,7 +677,7 @@ EL_INIT(init_fileio) {
     if (replaced_middle < 0) {
       size_t depth = specpdl.size();
       specbind(Q<"inhibit-read-only">, visit ? Qt : find_symbol_value(Q<"inhibit-read-only">));
-      if (direct.data()) direct_n = insert_file_text(current_buffer(), std::move(text), direct);
+      if (direct.data()) direct_n = insert_file_text(current_buffer(), std::move(text), direct, plain);
       else funcall_lisp(Q<"insert">, {s});
       unbind_to(depth);
       funcall_lisp(Q<"goto-char">, {pt});
@@ -876,7 +877,9 @@ EL_INIT(init_fileio) {
       if (stream_from >= b->begv && stream_to <= b->zv) {
         char32_t most = 0;   // a raw byte is written as itself, not as its two bytes: the long way
         b->text.each(size_t(stream_from - 1), size_t(stream_to - stream_from),
-                     [&](const char32_t* t, size_t k) { for (size_t i = 0; i < k; ++i) most = std::max(most, t[i]); });
+                     [&]<class C>(const C* t, size_t k) {
+                       if constexpr (sizeof(C) > 1) for (size_t i = 0; i < k; ++i) most = std::max(most, t[i]);
+                     });
         stream = most <= char32_t(MAX_5_BYTE_CHAR);
       }
     }
@@ -940,11 +943,15 @@ EL_INIT(init_fileio) {
       stream_to = std::min(stream_to, b->z());
       stream_from = std::min(stream_from, stream_to);
       constexpr size_t kChars = size_t(1) << 18;   // at most 5 bytes each
-      std::unique_ptr<uint8_t[]> bytes(new uint8_t[kChars * 5]);
-      b->text.each(size_t(stream_from - 1), size_t(stream_to - stream_from), [&](const char32_t* t, size_t k) {
-        for (size_t i = 0; ok && i < k; i += kChars) {
-          const uint8_t* e = chars_encode(t + i, std::min(kChars, k - i), bytes.get());
-          put(reinterpret_cast<const char*>(bytes.get()), size_t(e - bytes.get()));
+      std::unique_ptr<uint8_t[]> bytes;
+      b->text.each(size_t(stream_from - 1), size_t(stream_to - stream_from), [&]<class C>(const C* t, size_t k) {
+        if constexpr (sizeof(C) == 1) put(t, k);   // (ASCII lies there as it is written)
+        else {
+          if (!bytes) bytes.reset(new uint8_t[kChars * 5]);
+          for (size_t i = 0; ok && i < k; i += kChars) {
+            const uint8_t* e = chars_encode(t + i, std::min(kChars, k - i), bytes.get());
+            put(reinterpret_cast<const char*>(bytes.get()), size_t(e - bytes.get()));
+          }
         }
       });
     } else {
