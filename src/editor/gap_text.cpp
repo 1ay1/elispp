@@ -14,7 +14,8 @@ void GapText::copy_held(size_t pos, size_t need) {
     in_b();
     return;
   }
-  const size_t more = need + std::max<size_t>(256, n / 16);
+  // (room for a first change, not for a sixteenth more text: that is made, by reserve(), for who goes on)
+  const size_t more = need + std::clamp<size_t>(n / 16, 256, 1 << 20);
   b_.resize_and_overwrite(n + more, [&](char* o, size_t all) {
     const size_t pieces = pieces_of(n, 1 << 20);
     at_once(pieces, [&](size_t k) {
