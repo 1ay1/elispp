@@ -32,18 +32,27 @@ void flush_output();
 // The file's bytes as stored (insert-file-contents: decompression is
 // jka-compr's business).
 bool read_file_raw(const std::string& path, std::string* out) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return false;
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
   // As much room as the file says it needs, so a large one is in memory once,
   // not three times; then on to its end, for one that grows or says 0 (/proc).
   struct stat st;
-  size_t have = 0;
-  out->resize(stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) ? size_t(st.st_size) + 1 : 65536);
-  while (in.read(out->data() + have, std::streamsize(out->size() - have)), in.gcount() > 0) {
-    have += size_t(in.gcount());
-    if (have == out->size()) out->resize(have + std::max<size_t>(65536, have / 2));
+  size_t room = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? size_t(st.st_size) + 1 : 65536, have = 0;
+  bool more = true;
+  out->clear();
+  while (more) {
+    out->resize_and_overwrite(room, [&](char* p, size_t n) {   // (not filled with zeros first)
+      while (have < n) {
+        const ssize_t r = read(fd, p + have, n - have);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { more = false; break; }
+        have += size_t(r);
+      }
+      return have;
+    });
+    room = have + std::max<size_t>(65536, have / 2);
   }
-  out->resize(have);
+  close(fd);
   return true;
 }
 

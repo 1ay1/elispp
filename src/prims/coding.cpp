@@ -356,12 +356,37 @@ static bool multibyte_as_is(std::string_view s, bool* unicode) {
   return true;
 }
 
+// Has S a byte of 0x80 or more?  With CONTROL, an escape or a NUL counts too.
+// Eight bytes at a time: asked of every file, whole.
+template <bool CONTROL> static bool has_odd_byte(std::string_view s) {
+  constexpr uint64_t high = 0x8080808080808080ull, ones = 0x0101010101010101ull;
+  const char* p = s.data();
+  size_t n = s.size();
+  for (; n >= 32; p += 32, n -= 32) {
+    uint64_t w[4], hit = 0;
+    std::memcpy(w, p, 32);
+    for (const uint64_t x : w) {
+      hit |= x;
+      // (a byte less one borrows from its top bit only when it was 0; true of bytes below 0x80)
+      if constexpr (CONTROL) hit |= (x - ones) | ((x ^ (ones * 0x1B)) - ones);
+    }
+    if (hit & high) break;
+  }
+  for (; n > 0; ++p, --n) {
+    const auto c = static_cast<unsigned char>(*p);
+    if (c >= 0x80 || (CONTROL && (c == 0x1B || c == 0))) return true;
+  }
+  return false;
+}
+
 static bool valid_utf8(std::string_view s) {
   bool uni;
   return multibyte_as_is(s, &uni) && uni;
 }
 
-static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used);
+// DIRECT, when given: text that is RAW's own bytes is pointed at there, and no
+// string made of it (the value is t).
+static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std::string_view* direct = nullptr);
 static Value coding_prop(Coding& c, Value key) {
   for (Value l = c.plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
     if (XCAR(l) == key) return XCAR(XCDR(l));
@@ -371,9 +396,9 @@ static Value coding_prop(Coding& c, Value key) {
 // function is called with the decoded text's length, with that text in a
 // work buffer and point at its start; the buffer's new contents are the
 // result.
-static Value decode_bytes(std::string_view raw, Coding& cs, Value* used) {
-  Value r = decode_bytes_raw(raw, cs, used);
+static Value decode_bytes(std::string_view raw, Coding& cs, Value* used, std::string_view* direct = nullptr) {
   Value fn = coding_prop(cs, Q<":post-read-conversion">);
+  Value r = decode_bytes_raw(raw, cs, used, nilp(fn) ? direct : nullptr);
   if (nilp(fn)) return r;
   GcRoot k1(r), k2(fn);
   Value saved_used = *used;
@@ -490,12 +515,11 @@ static MbCoding& mb_coding(Coding& c) {
   return m;
 }
 
-static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
+static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std::string_view* direct) {
   // coding.c decode_coding_object with an undecided coding: detect the
   // coding system (with this coding's EOL if it has one) and decode with it.
   if (cs.type == CodingType::Undecided) {
-    bool nonascii = std::any_of(raw.begin(), raw.end(), [](char ch) { return uint8_t(ch) >= 0x80 || ch == 0x1B || ch == 0; });
-    if (nonascii) {
+    if (has_odd_byte<true>(raw)) {
       bool found = false;
       Value d = detect_with(raw, raw.size(), true, &found);
       // coding.c detect_coding: an escape that designates no charset (a log's
@@ -509,13 +533,14 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
           Coding* bc = find_coding(dc->base);
           dc = find_coding(xvector(bc->subsidiaries)->items()[cs.eol]);
         }
-        if (dc) return decode_bytes_raw(raw, *dc, used);
+        if (dc) return decode_bytes_raw(raw, *dc, used, direct);
       }
     }
   }
   Coding* c = &cs;
   CodingType t = c->type;
-  if (t == CodingType::Undecided) t = valid_utf8(raw) ? CodingType::Utf8 : CodingType::RawText;
+  const bool known = t == CodingType::Undecided && valid_utf8(raw);   // (then no need to look again)
+  if (t == CodingType::Undecided) t = known ? CodingType::Utf8 : CodingType::RawText;
   int8_t eol_used;
   std::string in_store;
   std::string_view in = raw;
@@ -539,7 +564,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
       std::string_view v = in;
       if (v.starts_with("\xEF\xBB\xBF") && (c->bom || cs.type == CodingType::Undecided)) v.remove_prefix(3);
       bool na;
-      if (multibyte_as_is(v, nullptr)) { as_is = v; have_as_is = true; }
+      if (known || multibyte_as_is(v, nullptr)) { as_is = v; have_as_is = true; }
       else out = bytes_to_multibyte(v, &na);
       break;
     }
@@ -604,8 +629,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   // coding.c: an undecided coding becomes the detected one (utf-8 for
   // valid UTF-8 with non-ASCII bytes, raw-text for invalid bytes).
   if (cs.type == CodingType::Undecided) {
-    bool nonascii = std::any_of(raw.begin(), raw.end(), [](char ch) { return uint8_t(ch) >= 0x80; });
-    if (nonascii) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
+    if (has_odd_byte<false>(raw)) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
     if (t == CodingType::Utf8 && raw.starts_with("\xEF\xBB\xBF") && find_coding(Q<"utf-8-with-signature">))
       base = Q<"utf-8-with-signature">;
   }
@@ -616,6 +640,10 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used) {
   *used = bc && vectorp(bc->subsidiaries) && (cs.eol == EOL_DETECT || changed) && eol_idx >= 0 && eol_idx <= 2
               ? xvector(bc->subsidiaries)->items()[eol_idx]
               : (changed ? base : c->name);
+  if (direct && have_as_is && in_store.empty()) {
+    *direct = as_is;
+    return Qt;
+  }
   Value r = make_string(have_as_is ? as_is : std::string_view(out), true);
   if (mb_props) {
     // coding.c produce_charset: each run carries (charset NAME).
@@ -723,16 +751,17 @@ static bool ascii_identity(Value s, Coding& c, bool encodep) {
 
 // Decoding for insert-file-contents: always detects EOL and records the
 // precise coding used (decode_coding_object, never the string fast path).
-static Value decode_file_bytes(std::string_view raw, Value coding) {
+static Value decode_file_bytes(std::string_view raw, Value coding, std::string_view* direct = nullptr) {
   Coding& c = check_coding(coding);
   Value used;
-  Value r = decode_bytes(raw, c, &used);
+  Value r = decode_bytes(raw, c, &used, direct);
   set_internal(Q<"last-coding-system-used">, used);
   return r;
 }
 Value decode_coding_for_file(Value s, Value coding) { return decode_file_bytes(bytes_of(s), coding); }
-// The same for a file's bytes as read: no Lisp string made of them first.
-Value decode_coding_for_file(std::string_view raw, Value coding) { return decode_file_bytes(raw, coding); }
+// The same for a file's bytes as read: no Lisp string made of them first, nor
+// after, when they are the text as it is (DIRECT points at it, the value is t).
+Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct) { return decode_file_bytes(raw, coding, direct); }
 
 static Value encode_chars_raw(Value s, Coding& c, Value* used);
 // Whether CODING writes characters as their internal bytes, line ends as they

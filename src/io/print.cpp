@@ -248,7 +248,7 @@ EL_INIT(init_print) {
     if (ensure && !nilp(*ensure)) {
       if (pvecp(p, PVec::Buffer) || pvecp(p, PVec::Marker)) {
         BufferObj* b = pvecp(p, PVec::Buffer) ? native_of<BufferObj>(p) : native_of<MarkerObj>(p)->buf;
-        int64_t pos = pvecp(p, PVec::Buffer) ? b->pt : native_of<MarkerObj>(p)->pos;
+        int64_t pos = pvecp(p, PVec::Buffer) ? b->pt : native_of<MarkerObj>(p)->pos();
         need = pos > b->begv && b->text[size_t(pos - 2)] != '\n';
       } else if (nilp(p) || p == Qt) {
         need = last_stdout_char != '\n';

@@ -612,9 +612,13 @@ EL_INIT(init_fileio) {
     }
     if (nilp(find_symbol_value(Q<"enable-multibyte-characters">)))
       coding = funcall_lisp(Q<"coding-system-change-text-conversion">, {coding, Q<"raw-text">});
-    extern Value decode_coding_for_file(std::string_view raw, Value coding);
-    Value s = decode_coding_for_file(std::string_view(text), coding);
-    std::string().swap(text);   // a big file's bytes are not kept while its text is inserted
+    extern Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct);
+    extern int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view text);
+    // (a big file's text goes from its bytes into the buffer, with no string between)
+    std::string_view direct;
+    const bool straight = !(replace && !nilp(*replace)) && current_buffer()->multibyte && text.size() > 65536;
+    Value s = decode_coding_for_file(std::string_view(text), coding, straight ? &direct : nullptr);
+    if (!direct.data()) std::string().swap(text);   // a big file's bytes are not kept while its text is inserted
     GcRoot keep(s);
     Value used = find_symbol_value(Q<"last-coding-system-used">);
     bool replacing = replace && !nilp(*replace);
@@ -668,10 +672,12 @@ EL_INIT(init_fileio) {
     }
     bool was_empty = replacing || current_buffer()->text.empty();
     Value pt = funcall_lisp(Q<"point">, {});
+    int64_t direct_n = 0;
     if (replaced_middle < 0) {
       size_t depth = specpdl.size();
       specbind(Q<"inhibit-read-only">, visit ? Qt : find_symbol_value(Q<"inhibit-read-only">));
-      funcall_lisp(Q<"insert">, {s});
+      if (direct.data()) direct_n = insert_file_text(current_buffer(), std::move(text), direct);
+      else funcall_lisp(Q<"insert">, {s});
       unbind_to(depth);
       funcall_lisp(Q<"goto-char">, {pt});
     }
@@ -685,7 +691,7 @@ EL_INIT(init_fileio) {
       // Emacs also records the detected coding when inserting into an empty buffer.
       funcall_lisp(Q<"set">, {Q<"buffer-file-coding-system">, used});
     }
-    int64_t inserted = replaced_middle >= 0 ? replaced_middle : xstring(s)->size;
+    int64_t inserted = replaced_middle >= 0 ? replaced_middle : direct.data() ? direct_n : xstring(s)->size;
     Value visitv = visit.value_or(Qnil);
     auto check_inserted = [&](Value v) {
       BufferObj* b = current_buffer();
