@@ -21,3 +21,11 @@
                        (goto-char 1) (while (not (eobp)) (insert "x = 1;") (forward-line 1))
                        (treesit-buffer-root-node)
                        (condition-case e (treesit-node-type n) (error (insert (format "// %s\n" (car e))))))))
+;; a query that asks about each comment's text leaves no markers behind
+(if (not (treesit-language-available-p 'javascript)) 'none
+  (with-temp-buffer
+    (dotimes (i 400) (insert (format "f(%d); // INFO %d\n" i i)))
+    (treesit-parser-create 'javascript)
+    (goto-char 1) (search-forward "INFO")
+    (list (length (treesit-query-capture 'javascript '(((comment) @c (:match "INFO" @c)))))
+          (if (fboundp 'elispp--marker-count) (< (elispp--marker-count) 50) t))))

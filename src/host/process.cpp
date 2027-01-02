@@ -268,11 +268,11 @@ void run_filter(ProcObj* p, Value text) {
   try {
     funcall_lisp(f, {p->self, text});
   } catch (...) {
-    funcall_lisp(Q<"set-match-data">, {md});
+    funcall_lisp(Q<"set-match-data">, {md, Qt});
     unbind_to(depth);
     throw;
   }
-  funcall_lisp(Q<"set-match-data">, {md});
+  funcall_lisp(Q<"set-match-data">, {md, Qt});
   unbind_to(depth);
 }
 
@@ -297,11 +297,11 @@ void run_sentinel_msg(ProcObj* p, Value msg) {
   try {
     funcall_lisp(s, {p->self, msg});
   } catch (...) {
-    funcall_lisp(Q<"set-match-data">, {md});
+    funcall_lisp(Q<"set-match-data">, {md, Qt});
     unbind_to(depth);
     throw;
   }
-  funcall_lisp(Q<"set-match-data">, {md});
+  funcall_lisp(Q<"set-match-data">, {md, Qt});
   unbind_to(depth);
 }
 

@@ -236,7 +236,9 @@ bool predicate_match(Value args, CaptureRange caps, Value* signal_data) {
   b->begv = obegv;
   b->zv = ozv;
   b->pt = opt;
-  call(Q<"set-match-data">, {md});
+  // (its markers are let go here: left to the collector, a query over a hundred
+  // thousand comments left two hundred thousand for every later change to move)
+  call(Q<"set-match-data">, {md, Qt});
   unbind_to(depth);
   return !nilp(val);
 }
