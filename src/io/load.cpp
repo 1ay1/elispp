@@ -555,15 +555,17 @@ Value Vautoload_queue = Qnil;
 
 // eval.c un_autoload: undo the definitions and provides in the queue.
 static void un_autoload(Value oldqueue) {
-  extern uint64_t function_cells_set;   // runtime/obarray.cpp
-  ++function_cells_set;
+  extern void function_cell_set(Value);   // runtime/obarray.cpp
   Value queue = Vautoload_queue;
   GcRoot kq(queue);
   Vautoload_queue = oldqueue;
   for (; consp(queue); queue = XCDR(queue)) {
     Value first = XCAR(queue);
     if (consp(first) && XCAR(first) == make_fixnum(0)) set_default(Qfeatures, XCDR(first));
-    else xsymbol(first)->function = car(cdr(get(first, Q<"function-history">)));
+    else {
+      xsymbol(first)->function = car(cdr(get(first, Q<"function-history">)));
+      function_cell_set(first);
+    }
   }
 }
 

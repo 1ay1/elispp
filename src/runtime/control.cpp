@@ -403,8 +403,8 @@ Value Fdefalias_value(Value sym, Value def, Value doc) {
     for (Value f = def; symbolp(f) && !nilp(f); f = xsymbol(f)->function)
       if (f == sym) xsignal1(Qcyclic_function_indirection, sym);
     xsymbol(sym)->function = def;
-    extern uint64_t function_cells_set;   // runtime/obarray.cpp
-    ++function_cells_set;
+    extern void function_cell_set(Value);   // runtime/obarray.cpp
+    function_cell_set(sym);
   }
   if (!nilp(doc)) put(sym, Qfunction_documentation, doc);
   return sym;

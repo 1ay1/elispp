@@ -667,8 +667,8 @@ EL_INIT(init_data) {
   DEFUN("fmakunbound", (Sym s) -> Value {
     if (nilp(s.value()) || s.value() == Qt) xsignal1(Qsetting_constant, s.value());
     s->function = Qnil;
-    extern uint64_t function_cells_set;   // runtime/obarray.cpp
-    ++function_cells_set;
+    extern void function_cell_set(Value);   // runtime/obarray.cpp
+    function_cell_set(s.value());
     return s.value();
   });
   DEFUN("fset", (Sym s, Value def) -> Value {
@@ -677,8 +677,8 @@ EL_INIT(init_data) {
     for (Value f = def; symbolp(f) && !nilp(f); f = xsymbol(f)->function)
       if (f == s.value()) xsignal1(Qcyclic_function_indirection, s.value());
     s->function = def;
-    extern uint64_t function_cells_set;   // runtime/obarray.cpp
-    ++function_cells_set;
+    extern void function_cell_set(Value);   // runtime/obarray.cpp
+    function_cell_set(s.value());
     return def;
   });
   DEFUN("defalias", (Sym s, Value def, Opt<Value> doc) -> Value {

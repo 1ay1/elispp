@@ -171,32 +171,68 @@ bool expand_shorthand(std::string_view name, std::string* out) {
 
 // The symbol whose function cell holds FN (directly or as a macro). Every
 // frame of a backtrace asks (called-interactively-p walks them each time a
-// minor mode is toggled), and finding out reads every symbol there is: the
-// answers are kept, an owner for as long as its cell still holds FN, "nobody"
-// until a function cell is set. A collection (which frees objects) drops all.
-uint64_t function_cells_set = 0;   // bumped by fset, defalias, un_autoload
+// minor mode is toggled), and finding out by reading every symbol there is took
+// half a millisecond a function: so the cells are in an index, made the first
+// time somebody asks and added to as cells are set. A cell that has changed
+// since is told by looking at it, so nothing is ever taken out. A collection
+// (which frees symbols) drops it.
+uint64_t function_cells_set = 0;   // how often: what function_owner_in_handler's answers are good for
 
-Value function_owner(Value fn) {
-  if (nilp(fn)) return Qnil;
-  struct Answer { Value owner; uint64_t at; };
-  static std::unordered_map<uint64_t, Answer> known;
-  static uint64_t gcs = 0;
-  if (gcs != gc_count + gc_idle_count) {
-    known.clear();
-    gcs = gc_count + gc_idle_count;
+namespace {
+struct OwnerIndex {
+  std::vector<Value> slots;   // symbols, by what their cell holds; Value{0}: free
+  size_t used = 0;
+  uint64_t gcs = 0;
+
+  static size_t place(Value fn) { return size_t((fn.bits >> 3) * 0x9E3779B97F4A7C15ull >> 20); }
+  // what a cell answers for: a function, or the one in a macro (an autoload is nobody's frame)
+  static Value held(Value cell) {
+    if (consp(cell)) return XCAR(cell) == Qmacro ? XCDR(cell) : XCAR(cell) == Qautoload ? Qnil : cell;
+    return cell;
   }
-  auto owns = [&](Value sym) {
-    Value f = xsymbol(sym)->function;
-    return f == fn || (consp(f) && XCDR(f) == fn);
-  };
-  if (auto it = known.find(fn.bits); it != known.end() &&
-      (nilp(it->second.owner) ? it->second.at == function_cells_set : owns(it->second.owner)))
-    return it->second.owner;
-  Value owner = Qnil;
-  initial_obarray->each([&](Value v) { if (nilp(owner) && owns(v)) owner = v; });
-  known.insert_or_assign(fn.bits, Answer{owner, function_cells_set});
-  return owner;
+  void add(Value sym, Value fn) {
+    const size_t mask = slots.size() - 1;
+    size_t i = place(fn) & mask;
+    for (; slots[i].bits; i = (i + 1) & mask)
+      if (slots[i].bits == sym.bits) return;
+    slots[i] = sym;
+    ++used;
+  }
+  void make() {
+    size_t n = 0;
+    const auto each = [](auto&& f) {
+      initial_obarray->each([&](Value v) { if (const Value fn = held(xsymbol(v)->function); !nilp(fn)) f(v, fn); });
+    };
+    each([&](Value, Value) { ++n; });
+    slots.assign(std::bit_ceil(n * 2 + 1024), Value{0});
+    used = 0;
+    each([&](Value v, Value fn) { add(v, fn); });
+  }
+  Value find(Value fn) {
+    if (slots.empty() || gcs != gc_count + gc_idle_count) {
+      gcs = gc_count + gc_idle_count;
+      make();
+    }
+    const size_t mask = slots.size() - 1;
+    for (size_t i = place(fn) & mask; slots[i].bits; i = (i + 1) & mask)
+      if (held(xsymbol(slots[i])->function) == fn) return slots[i];
+    return Qnil;
+  }
+};
+OwnerIndex owners;
+}  // namespace
+
+// SYM's function cell was just set.
+void function_cell_set(Value sym) {
+  ++function_cells_set;
+  if (owners.slots.empty() || xsymbol(sym)->interned != 1) return;
+  const Value fn = OwnerIndex::held(xsymbol(sym)->function);
+  if (nilp(fn)) return;
+  if (owners.used * 4 > owners.slots.size() * 3) owners.slots.clear();   // (made again when next asked)
+  else owners.add(sym, fn);
 }
+
+Value function_owner(Value fn) { return nilp(fn) ? Qnil : owners.find(fn); }
 
 // The same where nothing may be allocated (a signal handler: the one above
 // keeps its answers in a map, and a signal that lands inside malloc waits for
