@@ -15,6 +15,48 @@ namespace el {
 struct MarkerObj;
 struct OverlayObj;
 
+// A buffer's markers, oldest first, and where each of them is: the places in
+// one array of their own, so that a change moves ten thousand of them in a few
+// microseconds (each marker looked up, a key typed at ten thousand cursors was
+// half a second of this alone).
+class MarkerList {
+ public:
+  void add(MarkerObj* m, int64_t pos);      // M is at POS of this buffer now
+  void remove(MarkerObj* m);                // M is nowhere (it remembers the place)
+  void drop_dying();                        // those the collector is about to free
+  void clear();                             // all of them nowhere
+  [[nodiscard]] size_t size() const { return who_.size() - gone_; }
+  [[nodiscard]] int64_t at(uint32_t slot) const { return at_[slot]; }
+  void put(uint32_t slot, int64_t pos) { at_[slot] = pos; }
+  // N characters came at AT: the markers after it, and those there that stay behind what is inserted.
+  void inserted(int64_t at, int64_t n, bool before_markers);
+  // What was in [FROM, TO) went.
+  void deleted(int64_t from, int64_t to);
+  // F(place) -> place, of each.
+  template <class F> void move(F&& f) { for (int64_t& p : at_) if (p > 0) p = f(p); }
+  // F(marker) for each, oldest first.
+  template <class F> void each(F&& f) const { for (MarkerObj* m : who_) if (m) f(m); }
+  // F(marker, place) for each in [FROM, TO], newest first.
+  template <class F> void each_in(int64_t from, int64_t to, F&& f) const {
+    for (size_t end = who_.size(); end > 0;) {
+      const size_t beg = end > kBlock ? end - kBlock : 0;
+      if (any_in(beg, end, from, to))
+        for (size_t i = end; i-- > beg;)
+          if (who_[i] && at_[i] >= from && at_[i] <= to) f(who_[i], at_[i]);
+      end = beg;
+    }
+  }
+  void swap(MarkerList& o) { who_.swap(o.who_); at_.swap(o.at_); std::swap(gone_, o.gone_); }
+
+ private:
+  std::vector<MarkerObj*> who_;   // null: one that left (they mostly leave in the order they came, the last first)
+  std::vector<int64_t> at_;       // its place; 0 where nobody is, which no change moves
+  size_t gone_ = 0;
+  static constexpr size_t kBlock = 256;   // looked through one by one only when a place in it asks for it
+  [[nodiscard]] bool any_in(size_t beg, size_t end, int64_t from, int64_t to) const;
+  void close_up();
+};
+
 struct BufferObj final : NativeObj {
   BufferObj() : text(own_text), props(own_props) {}
   // Indirect buffer: shares BASE's text and text properties.
@@ -53,7 +95,7 @@ struct BufferObj final : NativeObj {
   int64_t modiff = 1, chars_modiff = 1, save_modiff = 1, autosave_modiff = 0;
   // fileio.c modtime: nsec -2 unknown, -1 nonexistent; size -1: unchecked.
   int64_t visited_modtime_sec = 0, visited_modtime_nsec = -2, visited_modtime_size = -1;
-  std::vector<MarkerObj*> markers;
+  MarkerList markers;
   std::vector<Value> overlays;     // OverlayObj values (kept alive by the buffer)
   // The same overlays by where they are (overlay.cpp).  What covers a
   // position, and where the next one begins, is asked at every redisplay;
@@ -115,27 +157,45 @@ struct OverlayObj final : NativeObj {
   }
 };
 
-// Remove M from a buffer's marker list. Markers are mostly unlinked in
-// LIFO order (save-excursion's point marker, temporaries), so search from
-// the back: O(1) in practice where std::erase scanned thousands of entries.
-struct MarkerObj;
-inline void unlink_marker(std::vector<MarkerObj*>& v, MarkerObj* m) {
-  for (size_t i = v.size(); i-- > 0;)
-    if (v[i] == m) { v.erase(v.begin() + ptrdiff_t(i)); return; }
-}
-
 struct MarkerObj final : NativeObj {
   BufferObj* buf = nullptr;
   Value bufv = Qnil;
   Value self = Qnil;      // weak back-reference to the Lisp object (not traced)
-  int64_t pos = 0;
+  int64_t last = 0;       // where it was last, when it is nowhere
+  uint32_t slot = 0;      // its place among the buffer's markers
   bool insertion_type = false;
   bool dying = false;     // being swept: the collector unlinks dying markers in bulk
   ~MarkerObj() override {
-    if (buf) unlink_marker(buf->markers, this);
+    if (buf) buf->markers.remove(this);
   }
   void trace(Tracer& t) override { t.mark(bufv); }
+  [[nodiscard]] int64_t pos() const { return buf ? buf->markers.at(slot) : last; }
+  void set_pos(int64_t p) { if (buf) buf->markers.put(slot, p); else last = p; }
+  // To position P of B (BV), from wherever it is.
+  void attach(BufferObj* b, Value bv, int64_t p) {
+    if (buf == b) { bufv = bv; set_pos(p); return; }
+    detach();
+    b->markers.add(this, p);
+    buf = b; bufv = bv;
+  }
+  void detach() {
+    if (buf) buf->markers.remove(this);
+    buf = nullptr; bufv = Qnil;
+  }
 };
+
+inline void MarkerList::add(MarkerObj* m, int64_t pos) {
+  m->slot = uint32_t(who_.size());
+  who_.push_back(m);
+  at_.push_back(pos);
+}
+inline void MarkerList::remove(MarkerObj* m) {
+  const size_t i = m->slot;
+  m->last = at_[i];
+  who_[i] = nullptr; at_[i] = 0; ++gone_;
+  while (!who_.empty() && !who_.back()) { who_.pop_back(); at_.pop_back(); --gone_; }
+  if (gone_ > 64 && gone_ > who_.size() / 2) close_up();
+}
 
 template <> struct TypeTraits<BufferObj> {
   static bool test(Value v) { return pvecp(v, PVec::Buffer); }

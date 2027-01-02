@@ -143,15 +143,13 @@ void record_delete(BufferObj* b, int64_t beg, Value text) {
   record_first_change(b);
   // Marker adjustments for markers inside the deleted region, newest first
   // like BUF_MARKERS.
-  for (auto it = b->markers.rbegin(); it != b->markers.rend(); ++it) {
-    MarkerObj* m = *it;
-    if (m->pos < beg || m->pos > beg + len) continue;
-    int64_t adj = m->insertion_type ? (beg + len) - m->pos : beg - m->pos;
-    if (adj == 0) continue;
+  b->markers.each_in(beg, beg + len, [&](MarkerObj* m, int64_t p) {
+    int64_t adj = m->insertion_type ? (beg + len) - p : beg - p;
+    if (adj == 0) return;
     Value mv = marker_value_of(m);
-    if (nilp(mv)) continue;
+    if (nilp(mv)) return;
     set_undo_list(cons(cons(mv, make_fixnum(adj)), undo_list()));
-  }
+  });
   Value pos = make_fixnum(b->pt == beg + len ? -beg : beg);
   set_undo_list(cons(cons(text, pos), undo_list()));
 }
@@ -244,6 +242,10 @@ static void overlay_hooks_after(BufferObj* b, int64_t start, int64_t end, int64_
   call_ov_hooks(nreverse_list(live), {Qt, make_fixnum(start), make_fixnum(end), make_fixnum(oldlen)});
 }
 
+// The three markers of a change whose hooks changed nothing: nobody has seen
+// them (only an undo entry made meanwhile could), so the next change takes them.
+static Value spare_markers[3] = {Qnil, Qnil, Qnil};
+
 void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change, int64_t* preserve) {
   CurrentBuffer cb(b);
   barf_if_read_only(b, start);
@@ -269,17 +271,30 @@ void modify_begin(BufferObj* b, int64_t start, int64_t end, bool text_change, in
     if (!any) preserve = nullptr;
   }
   if (preserve) {
-    pm = funcall_lisp(Q<"copy-marker">, {make_fixnum(*preserve)});
-    sm = funcall_lisp(Q<"copy-marker">, {make_fixnum(start)});
-    em = funcall_lisp(Q<"copy-marker">, {make_fixnum(end)});
+    auto at = [&](int i, int64_t pos) -> Value {
+      Value v = std::exchange(spare_markers[i], Qnil);
+      if (nilp(v)) return funcall_lisp(Q<"copy-marker">, {make_fixnum(pos)});
+      native_of<MarkerObj>(v)->attach(b, buffer_value_of(b), pos);
+      return v;
+    };
+    pm = at(0, *preserve);
+    sm = at(1, start);
+    em = at(2, end);
   }
   struct Detach {
     Value &p, &s, &e;
+    BufferObj* b;
+    int64_t modiff;
     ~Detach() {
-      for (Value m : {p, s, e})
-        if (!nilp(m)) funcall_lisp(Q<"set-marker">, {m, Qnil});
+      int i = 0;
+      for (Value v : {p, s, e}) {
+        const int k = i++;
+        if (nilp(v)) continue;
+        native_of<MarkerObj>(v)->detach();
+        if (b->modiff == modiff) spare_markers[k] = v;
+      }
     }
-  } detach{pm, sm, em};
+  } detach{pm, sm, em, b, b->modiff};
   if (b->modiff <= b->save_modiff) run_change_hook(Q<"first-change-hook">, {});
   run_change_hook(Q<"before-change-functions">, {make_fixnum(start), make_fixnum(end)});
   overlay_hooks_before(b, start, end);
@@ -304,6 +319,7 @@ void signal_after_change(BufferObj* b, int64_t start, int64_t end, int64_t oldle
 
 EL_INIT(init_insdel) {
   staticpro(&last_boundary_buffer);
+  for (Value& v : spare_markers) staticpro(&v);
   staticpro(&pending_ov_hooks);
   defvar_lisp("before-change-functions", Qnil);
   defvar_lisp("after-change-functions", Qnil);

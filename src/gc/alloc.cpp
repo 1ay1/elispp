@@ -225,7 +225,7 @@ void finalize_flush() {
   if (dying_markers.empty()) return;
   for (MarkerObj* m : dying_markers)
     if (BufferObj* buf = m->buf) {
-      std::erase_if(buf->markers, [](MarkerObj* x) { return x->dying; });   // once per buffer:
+      buf->markers.drop_dying();   // once per buffer:
       for (MarkerObj* x : dying_markers) if (x->buf == buf) x->buf = nullptr;   // later ones skip it
     }
   for (MarkerObj* m : dying_markers) delete m;

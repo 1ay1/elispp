@@ -147,7 +147,7 @@ static bool equal_rec(Value a, Value b, int depth, EqualMemo*& memo) {
           case PVec::Marker: {
             MarkerObj* x = native_of<MarkerObj>(a);
             MarkerObj* y = native_of<MarkerObj>(b);
-            return x->buf == y->buf && (!x->buf || x->pos == y->pos);
+            return x->buf == y->buf && (!x->buf || x->pos() == y->pos());
           }
           case PVec::Overlay: {
             OverlayObj* x = native_of<OverlayObj>(a);

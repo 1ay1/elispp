@@ -32,8 +32,60 @@ Value marker_object(MarkerObj* m) {
   return v;
 }
 
-BufferObj::~BufferObj() {
-  for (MarkerObj* m : markers) { m->buf = nullptr; m->bufv = Qnil; }
+BufferObj::~BufferObj() { markers.clear(); }
+
+// Loops over every marker of a buffer, run for every change: with the wide
+// compares of the processor it runs on (x86-64's least has none for 64 bits).
+#if defined(__x86_64__) && defined(__linux__)
+#define EL_WIDE __attribute__((target_clones("avx2", "default")))
+#else
+#define EL_WIDE
+#endif
+EL_WIDE static bool places_inserted(int64_t* p, size_t k, int64_t at, int64_t n) {
+  int64_t there = 0;
+  for (size_t i = 0; i < k; ++i) {
+    there |= -int64_t(p[i] == at);
+    p[i] += p[i] > at ? n : 0;
+  }
+  return there != 0;
+}
+EL_WIDE static void places_deleted(int64_t* p, size_t k, int64_t from, int64_t to) {
+  const int64_t n = to - from;
+  for (size_t i = 0; i < k; ++i) p[i] = p[i] >= to ? p[i] - n : p[i] > from ? from : p[i];
+}
+EL_WIDE static bool places_any(const int64_t* p, size_t k, int64_t from, int64_t to) {
+  int64_t hit = 0;
+  for (size_t i = 0; i < k; ++i) hit |= -int64_t(p[i] >= from) & -int64_t(p[i] <= to);
+  return hit != 0;
+}
+
+void MarkerList::inserted(int64_t at, int64_t n, bool before_markers) {
+  for (size_t i = 0; i < at_.size(); i += kBlock) {
+    const size_t k = std::min(kBlock, at_.size() - i);
+    if (!places_inserted(at_.data() + i, k, at, n)) continue;
+    for (size_t j = i; j < i + k; ++j)
+      if (at_[j] == at && who_[j] && (before_markers || who_[j]->insertion_type)) at_[j] += n;
+  }
+}
+void MarkerList::deleted(int64_t from, int64_t to) { places_deleted(at_.data(), at_.size(), from, to); }
+bool MarkerList::any_in(size_t beg, size_t end, int64_t from, int64_t to) const { return places_any(at_.data() + beg, end - beg, from, to); }
+
+void MarkerList::close_up() {
+  size_t k = 0;
+  for (size_t i = 0; i < who_.size(); ++i)
+    if (who_[i]) { who_[k] = who_[i]; at_[k] = at_[i]; who_[k]->slot = uint32_t(k); ++k; }
+  who_.resize(k); at_.resize(k);
+  gone_ = 0;
+}
+void MarkerList::drop_dying() {
+  for (size_t i = 0; i < who_.size(); ++i)
+    if (who_[i] && who_[i]->dying) { who_[i] = nullptr; ++gone_; }
+  close_up();
+}
+void MarkerList::clear() {
+  for (size_t i = 0; i < who_.size(); ++i)
+    if (MarkerObj* m = who_[i]) { m->last = at_[i]; m->buf = nullptr; m->bufv = Qnil; }
+  who_.clear(); at_.clear(); gone_ = 0;
 }
 
 void mark_buffer_roots(Tracer& t) {
@@ -46,7 +98,7 @@ bool markerp(Value v) { return is<MarkerObj>(v); }
 Value marker_position_value(Value m) {
   MarkerObj* mk = native_of<MarkerObj>(m);
   if (!mk->buf) error("Marker does not point anywhere");
-  return make_fixnum(mk->pos);
+  return make_fixnum(mk->pos());
 }
 
 std::string buffer_print_name(Value b) {
@@ -57,7 +109,7 @@ std::string buffer_print_name(Value b) {
 std::string marker_print_desc(Value m) {
   MarkerObj* mk = native_of<MarkerObj>(m);
   if (!mk->buf) return "#<marker in no buffer>";
-  return "#<marker at " + std::to_string(mk->pos) + " in " + std::string(xstring(mk->buf->name)->sv()) + ">";
+  return "#<marker at " + std::to_string(mk->pos()) + " in " + std::string(xstring(mk->buf->name)->sv()) + ">";
 }
 
 // ------------------------------------------------------------ positions
@@ -128,15 +180,13 @@ static void insert_text(BufferObj* b, std::u32string&& ins, bool before_markers 
     b->text.insert(size_t(at - 1), ins);
   }
   treesit_text_changed(b, at);
-  for (MarkerObj* m : b->markers)
-    if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
+  b->markers.inserted(at, n, before_markers);
   b->props.insert_gap(at - 1, n, inherit);
   if (!b->overlays.empty()) overlays_adjust_insert(b, at, n, before_markers);
   b->zv += n;
   b->pt += n;
   for_each_sharer(b, [&](BufferObj* o) {
-    for (MarkerObj* m : o->markers)
-      if (m->pos > at || (m->pos == at && (m->insertion_type || before_markers))) m->pos += n;
+    o->markers.inserted(at, n, before_markers);
     if (!o->overlays.empty()) overlays_adjust_insert(o, at, n, before_markers);
     if (o->pt > at || (o->pt == at && before_markers)) o->pt += n;
     if (o->begv > at || (o->begv == at && before_markers)) o->begv += n;
@@ -173,20 +223,30 @@ std::vector<int64_t> chars_for_buffer(BufferObj* b, Value s) {
 
 // The same, as the buffer stores them: decoded once, with room to type after
 // a long text.
-static std::u32string text_for_buffer(BufferObj* b, Value s) {
-  const String* st = xstring(s);
-  const size_t n = size_t(st->size);
-  const bool smb = st->multibyte(), bmb = b->multibyte;
+static std::u32string wide_text(const uint8_t* d, size_t bytes, size_t n, bool smb, bool bmb) {
   std::u32string out;
   out.resize_and_overwrite(n + (n >= 65536 ? n / 16 + 256 : 0), [&](char32_t* o, size_t) {
-    const uint8_t* d = st->data;
     if (!smb) {
       for (size_t i = 0; i < n; ++i) o[i] = d[i] >= 0x80 && bmb ? char32_t(d[i]) + 0x3FFF00 : char32_t(d[i]);
       return n;
     }
     size_t k = 0;
-    for (int64_t i = 0, e = st->size_byte; i < e && k < n;) {
-      if (d[i] < 0x80) { o[k++] = d[i++]; continue; }
+    if (bytes == n) {   // a byte a character: nothing to decode
+      for (; k < n; ++k) o[k] = d[k];
+      return n;
+    }
+    for (int64_t i = 0, e = int64_t(bytes); i < e && k < n;) {
+      if (d[i] < 0x80) {
+        while (i + 32 <= e && k + 32 <= n) {   // (plain text by the stretch)
+          uint64_t w[4];
+          std::memcpy(w, d + i, 32);
+          if ((w[0] | w[1] | w[2] | w[3]) & 0x8080808080808080ull) break;
+          for (int j = 0; j < 32; ++j) o[k + size_t(j)] = d[i + j];
+          i += 32, k += 32;
+        }
+        if (i < e && k < n && d[i] < 0x80) o[k++] = d[i++];
+        continue;
+      }
       int len;
       const int64_t c = string_char(d + i, &len);
       o[k++] = char32_t(bmb ? c : c >= 0x3FFF80 ? c - 0x3FFF00 : c & 0xff);
@@ -195,6 +255,21 @@ static std::u32string text_for_buffer(BufferObj* b, Value s) {
     return k;
   });
   return out;
+}
+
+static std::u32string text_for_buffer(BufferObj* b, Value s) {
+  const String* st = xstring(s);
+  return wide_text(st->data, size_t(st->size_byte), size_t(st->size), st->multibyte(), b->multibyte);
+}
+// A file's bytes, TEXT of which is its text in the internal form, into a
+// multibyte buffer at point: the characters it had.
+int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view text) {
+  const auto* d = reinterpret_cast<const uint8_t*>(text.data());
+  const int64_t n = count_chars(d, int64_t(text.size()));
+  std::u32string wide = wide_text(d, text.size(), size_t(n), true, true);
+  std::string().swap(bytes);   // (not kept while its text goes in)
+  insert_text(b, std::move(wide));
+  return n;
 }
 
 // Insert a Lisp string (with its text properties) at point.
@@ -220,10 +295,7 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   b->text.erase(size_t(from - 1), size_t(to - from));
   treesit_text_changed(b, from);
   int64_t n = to - from;
-  for (MarkerObj* m : b->markers) {
-    if (m->pos >= to) m->pos -= n;
-    else if (m->pos > from) m->pos = from;
-  }
+  b->markers.deleted(from, to);
   if (b->pt >= to) b->pt -= n;
   else if (b->pt > from) b->pt = from;
   b->props.delete_range(from - 1, to - 1);
@@ -231,7 +303,7 @@ static void delete_range(BufferObj* b, int64_t from, int64_t to) {
   b->zv -= n;
   for_each_sharer(b, [&](BufferObj* o) {
     auto map = [&](int64_t p) { return p >= to ? p - n : p > from ? from : p; };
-    for (MarkerObj* m : o->markers) m->pos = map(m->pos);
+    o->markers.deleted(from, to);
     if (!o->overlays.empty()) overlays_adjust_delete(o, from, to);
     o->pt = map(o->pt); o->begv = map(o->begv); o->zv = map(o->zv);
     o->modiff = b->modiff; o->chars_modiff = b->chars_modiff;
@@ -291,7 +363,7 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
     treesit_text_changed(b, from);
     int64_t d = newlen - oldlen;
     auto map = [&](int64_t p) { return p >= to ? p + d : p > from + newlen ? from + newlen : p; };
-    for (MarkerObj* m : b->markers) m->pos = map(m->pos);
+    b->markers.move(map);
     b->pt = map(b->pt);
     if (d > 0) b->props.insert_gap(to - 1, d, true);
     else b->props.delete_range(from + newlen - 1, to - 1);
@@ -301,7 +373,7 @@ void replace_buffer_chars(BufferObj* b, int64_t from, int64_t to, const std::vec
     }
     b->zv += d;
     for_each_sharer(b, [&](BufferObj* o) {
-      for (MarkerObj* m : o->markers) m->pos = map(m->pos);
+      o->markers.move(map);
       o->pt = map(o->pt); o->zv += d;
     });
   }
@@ -343,16 +415,11 @@ void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, b
     record_delete(b, from, deletion);
   }
   int64_t d = newlen - oldlen;
-  auto mmap = [&](MarkerObj* m) {
-    if (oldlen == 0) {
-      if (m->pos > from || (m->pos == from && m->insertion_type)) m->pos += newlen;
-    } else if (m->pos >= to) {
-      m->pos += d;
-    } else if (m->pos > from) {
-      m->pos = from;
-    }
+  auto move_markers = [&](MarkerList& l) {
+    if (oldlen == 0) l.inserted(from, newlen, false);
+    else l.move([&](int64_t p) { return p >= to ? p + d : p > from ? from : p; });
   };
-  for (MarkerObj* m : b->markers) mmap(m);
+  move_markers(b->markers);
   if (from < b->pt || b->pt == to) b->pt += from + newlen - std::min(b->pt, to);
   if (oldlen > 0) b->props.delete_range(from - 1, to - 1);
   if (newlen > 0) b->props.insert_gap(from - 1, newlen, inherit);
@@ -362,7 +429,7 @@ void replace_range_string(BufferObj* b, int64_t from, int64_t to, Value ins_s, b
   }
   b->zv += d;
   for_each_sharer(b, [&](BufferObj* o) {
-    for (MarkerObj* m : o->markers) mmap(m);
+    move_markers(o->markers);
     auto mp = [&](int64_t p) { return p >= to ? p + d : p > from ? from : p; };
     o->pt = mp(o->pt);
     o->zv += d;
@@ -393,10 +460,10 @@ void insert_into_buffer(Value dest, std::string_view text, bool multibyte) {
     if (!m->buf) error("Marker does not point anywhere");
     b = m->buf;
     savept = b->pt;
-    b->pt = m->pos;
+    b->pt = m->pos();
     Value s = make_string(text, multibyte);
     insert_text(b, text_for_buffer(b, s));
-    m->pos = b->pt;
+    m->set_pos(b->pt);
     b->pt = savept;
     return;
   }
@@ -526,10 +593,7 @@ Value save_state(int which) {
   if (which == 0) {
     // (BUFFER . POINT-MARKER)
     auto* m = new MarkerObj;
-    m->buf = b;
-    m->bufv = current_buffer_v;
-    m->pos = b->pt;
-    b->markers.push_back(m);
+    m->attach(b, current_buffer_v, b->pt);
     return cons(current_buffer_v, marker_object(m));
   }
   // save-restriction: ((BUFFER BEGV-MARKER . ZV-MARKER) or BUFFER) . LABELS
@@ -538,11 +602,8 @@ Value save_state(int which) {
   if (b->begv == 1 && b->zv == b->z()) return cons(current_buffer_v, labels);
   auto mk = [&](int64_t pos, bool ins) {
     auto* m = new MarkerObj;
-    m->buf = b;
-    m->bufv = current_buffer_v;
-    m->pos = pos;
     m->insertion_type = ins;
-    b->markers.push_back(m);
+    m->attach(b, current_buffer_v, pos);
     return marker_object(m);
   };
   GcRoot keep(labels);
@@ -560,9 +621,9 @@ void restore_state(int which, Value st) {
     if (native_of<BufferObj>(buf)->live) {
       current_buffer_v = buf;
       BufferObj* b = cur();
-      b->pt = std::clamp(m->pos, b->begv, b->zv);
+      b->pt = std::clamp(m->pos(), b->begv, b->zv);
     }
-    if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; }
+    m->detach();
     return;
   }
   extern void labeled_restrictions_restore(Value);
@@ -578,11 +639,11 @@ void restore_state(int which, Value st) {
   MarkerObj* m1 = native_of<MarkerObj>(XCAR(XCDR(st)));
   MarkerObj* m2 = native_of<MarkerObj>(XCDR(XCDR(st)));
   if (m1->buf && m2->buf) {
-    b->begv = m1->pos;
-    b->zv = m2->pos;
+    b->begv = m1->pos();
+    b->zv = m2->pos();
     b->pt = std::clamp(b->pt, b->begv, b->zv);
   }
-  for (MarkerObj* m : {m1, m2}) if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; }
+  for (MarkerObj* m : {m1, m2}) m->detach();
 }
 
 // ------------------------------------------------------------ buffers
@@ -744,7 +805,7 @@ Value read_from_buffer(Value stream) {
   if (markerp(stream)) {
     m = native_of<MarkerObj>(stream);
     b = m->buf;
-    start = m->pos;
+    start = m->pos();
   } else {
     b = native_of<BufferObj>(buffer_arg(stream));
     start = b->pt;
@@ -784,7 +845,7 @@ Value read_from_buffer(Value stream) {
   r.set_pos_base(start);
   auto advance = [&] {
     int64_t consumed = count_chars(reinterpret_cast<const uint8_t*>(text.data()), int64_t(std::min(r.pos(), text.size())));
-    if (m) m->pos = start + consumed;
+    if (m) m->set_pos(start + consumed);
     else b->pt = start + consumed;
   };
   Value v;
@@ -798,7 +859,7 @@ Value read_from_buffer(Value stream) {
       Value saved = current_buffer_value();
       extern void set_current_buffer_internal(Value);
       set_current_buffer_internal(b->self);
-      int64_t pt = m ? m->pos : b->pt;
+      int64_t pt = m ? m->pos() : b->pt;
       int64_t line = 1;
       for (int64_t i = b->begv; i < pt; ++i) if (b->text[size_t(i - 1)] == '\n') ++line;
       int64_t saved_pt = b->pt;
@@ -1011,9 +1072,9 @@ EL_INIT_PRIO(init_buffers, 30) {
     std::swap(a->multibyte, o->multibyte);
     std::swap(a->modiff, o->modiff); std::swap(a->chars_modiff, o->chars_modiff);
     std::swap(a->save_modiff, o->save_modiff); std::swap(a->modified, o->modified);
-    std::swap(a->markers, o->markers);
-    for (MarkerObj* m : a->markers) { m->buf = a; m->bufv = a->self; }
-    for (MarkerObj* m : o->markers) { m->buf = o; m->bufv = o->self; }
+    a->markers.swap(o->markers);
+    a->markers.each([&](MarkerObj* m) { m->buf = a; m->bufv = a->self; });
+    o->markers.each([&](MarkerObj* m) { m->buf = o; m->bufv = o->self; });
     std::swap(a->overlays, o->overlays);
     overlays_touched(a);
     overlays_touched(o);
@@ -1147,7 +1208,6 @@ EL_INIT_PRIO(init_buffers, 30) {
     Value out = Qnil;
     for (Value l = buffer_list; consp(l); l = XCDR(l)) if (!(XCAR(l) == buf)) out = cons(XCAR(l), out);
     buffer_list = nreverse_list(out);
-    for (MarkerObj* m : bo->markers) { m->buf = nullptr; m->bufv = Qnil; }
     bo->markers.clear();
     overlays_detach_all(bo);
     if (current_buffer_v == buf) {
@@ -1218,7 +1278,7 @@ EL_INIT_PRIO(init_buffers, 30) {
       while (bi <= old.size()) map[bi++] = int64_t(nt.size());
     }
     auto m1 = [&](int64_t p) { return map[size_t(std::clamp<int64_t>(p - 1, 0, int64_t(old.size())))] + 1; };
-    for (MarkerObj* m : b->markers) m->pos = m1(m->pos);
+    b->markers.move(m1);
     b->pt = m1(b->pt); b->begv = m1(b->begv); b->zv = m1(b->zv);
     for (Value v : b->overlays) {
       OverlayObj* o = native_of<OverlayObj>(v);
@@ -1419,50 +1479,37 @@ EL_INIT_PRIO(init_buffers, 30) {
   });
   DEFUN("point-marker", () -> Value {
     auto* m = new MarkerObj;
-    m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->pt;
-    cur()->markers.push_back(m);
+    m->attach(cur(), current_buffer_v, cur()->pt);
     return marker_object(m);
   });
   DEFUN("point-min-marker", () -> Value {
     auto* m = new MarkerObj;
-    m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->begv;
-    cur()->markers.push_back(m);
+    m->attach(cur(), current_buffer_v, cur()->begv);
     return marker_object(m);
   });
   DEFUN("point-max-marker", () -> Value {
     auto* m = new MarkerObj;
-    m->buf = cur(); m->bufv = current_buffer_v; m->pos = cur()->zv;
-    cur()->markers.push_back(m);
+    m->attach(cur(), current_buffer_v, cur()->zv);
     return marker_object(m);
   });
   DEFUN("set-marker", (Ref<MarkerObj> m, Value pos, Opt<Value> buf) -> Value {
     if (nilp(pos)) {
-      if (m->buf) unlink_marker(m->buf->markers, m.ptr());
-      m->buf = nullptr; m->bufv = Qnil;
+      m->detach();
       return m;
     }
     Value bv = buffer_arg(buf.value_or(Qnil));
     BufferObj* b = native_of<BufferObj>(bv);
     if (!b->live) {   // in a killed buffer there is no place
-      if (m->buf) unlink_marker(m->buf->markers, m.ptr());
-      m->buf = nullptr; m->bufv = Qnil;
+      m->detach();
       return m;
     }
-    // (moved within its buffer, as markers mostly are: it keeps its place in
-    // the buffer's list; taking it out was a search through all of them)
-    const int64_t at = std::clamp<int64_t>(pos_arg(pos), 1, b->z());
-    if (m->buf != b) {
-      if (m->buf) unlink_marker(m->buf->markers, m.ptr());
-      b->markers.push_back(m.ptr());
-    }
-    m->buf = b;
-    m->bufv = bv;
-    m->pos = at;
+    // (moved within its buffer, as markers mostly are, it keeps its place in the list)
+    m->attach(b, bv, std::clamp<int64_t>(pos_arg(pos), 1, b->z()));
     return m;
   });
   DEFALIAS("move-marker", "set-marker");
-  DEFUN("marker-position", (Ref<MarkerObj> m) -> Value { return m->buf ? make_fixnum(m->pos) : Qnil; });
-  DEFUN("marker-last-position", (Ref<MarkerObj> m) -> int64_t { return m->pos; });
+  DEFUN("marker-position", (Ref<MarkerObj> m) -> Value { return m->buf ? make_fixnum(m->pos()) : Qnil; });
+  DEFUN("marker-last-position", (Ref<MarkerObj> m) -> int64_t { return m->pos(); });
   DEFUN("marker-buffer", (Ref<MarkerObj> m) -> Value { return m->buf ? m->bufv : Qnil; });
   DEFUN("marker-insertion-type", (Ref<MarkerObj> m) -> bool { return m->insertion_type; });
   DEFUN("set-marker-insertion-type", (Ref<MarkerObj> m, Value t) -> Value { m->insertion_type = !nilp(t); return t; });
@@ -1477,10 +1524,9 @@ EL_INIT_PRIO(init_buffers, 30) {
     if (markerp(*src)) {
       MarkerObj* s = native_of<MarkerObj>(*src);
       if (!s->buf) return mv;
-      b = s->buf; bv = s->bufv; pos = s->pos;
+      b = s->buf; bv = s->bufv; pos = s->pos();
     } else pos = std::clamp<int64_t>(as<Fixnum>(*src).get(), 1, b->z());
-    m->buf = b; m->bufv = bv; m->pos = pos;
-    b->markers.push_back(m);
+    m->attach(b, bv, pos);
     return mv;
   });
 

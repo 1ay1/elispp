@@ -195,7 +195,7 @@ template <class F> void each_child(Value v, F&& f) {
       f(b->syntax_table); f(b->case_table); f(b->category_table); f(b->keymap); f(b->mark);
       for (auto& r : b->props.runs) f(r.plist);
       for (Value o : b->overlays) f(o);
-      for (MarkerObj* m : b->markers) if (!nilp(m->self)) f(m->self);
+      b->markers.each([&](MarkerObj* m) { if (!nilp(m->self)) f(m->self); });
       return;
     }
     case PVec::Frame: {
@@ -623,7 +623,7 @@ struct Writer {
       }
       case PVec::Marker: {
         MarkerObj* m = native_of<MarkerObj>(v);
-        out.val(m->bufv); out.i64(m->pos); out.u8(m->insertion_type);
+        out.val(m->bufv); out.i64(m->pos()); out.u8(m->insertion_type);
         return;
       }
       case PVec::Overlay: {
@@ -811,10 +811,9 @@ void restore_body(Reader& R, Value v, Pending& P) {
     }
     case PVec::Marker: {
       MarkerObj* m = native_of<MarkerObj>(v);
-      if (m->buf) unlink_marker(m->buf->markers, m);
-      m->bufv = in.val(); m->pos = in.i64(); m->insertion_type = in.u8();
-      m->buf = pvecp(m->bufv, PVec::Buffer) ? native_of<BufferObj>(m->bufv) : nullptr;
-      if (!m->buf) m->bufv = Qnil;
+      m->detach();
+      m->bufv = in.val(); m->last = in.i64(); m->insertion_type = in.u8();
+      if (!pvecp(m->bufv, PVec::Buffer)) m->bufv = Qnil;
       P.markers.push_back(v);
       return;
     }
@@ -1216,7 +1215,7 @@ bool pdump_restore(const PdumpKey& key) {
   }
   for (Value mv : P.markers) {
     MarkerObj* m = native_of<MarkerObj>(mv);
-    if (m->buf) m->buf->markers.push_back(m);
+    if (!nilp(m->bufv)) m->attach(native_of<BufferObj>(m->bufv), m->bufv, m->last);   // (every buffer is there now)
   }
   if (!R.in.bad)
     for (auto& [h, kv] : P.hashes) hash_table_restore_entries(h, kv);

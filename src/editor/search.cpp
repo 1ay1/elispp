@@ -603,7 +603,7 @@ EL_INIT(init_search) {
       for (Value l = *reuse; consp(l); l = XCDR(l))
         if (pvecp(XCAR(l), PVec::Marker)) {
           auto* m = native_of<MarkerObj>(XCAR(l));
-          if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; m->bufv = Qnil; }
+          m->detach();
         }
     GcVec items;
     for (size_t i = 0; i < n; ++i) {
@@ -643,7 +643,7 @@ EL_INIT(init_search) {
       for (Value l = list; consp(l); l = XCDR(l))
         if (pvecp(XCAR(l), PVec::Marker)) {
           auto* m = native_of<MarkerObj>(XCAR(l));
-          if (m->buf) { unlink_marker(m->buf->markers, m); m->buf = nullptr; m->bufv = Qnil; }
+          m->detach();
           xcons(l)->car = Qnil;   // search.c: XSETCAR (list, Qnil)
         }
     return Qnil;

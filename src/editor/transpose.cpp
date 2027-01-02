@@ -79,13 +79,9 @@ EL_INIT(init_transpose) {
 
     if (!leave_markers || nilp(*leave_markers)) {
       int64_t amt1 = len2 + len_mid, amt2 = len1 + len_mid, diff = len2 - len1;
-      for (MarkerObj* m : b->markers) {
-        int64_t& p = m->pos;
-        if (p < start1 || p >= end2) continue;
-        if (p < end1) p += amt1;
-        else if (p < start2) p += diff;
-        else p -= amt2;
-      }
+      b->markers.move([&](int64_t p) {
+        return p < start1 || p >= end2 ? p : p < end1 ? p + amt1 : p < start2 ? p + diff : p - amt2;
+      });
     }
     if (b->watched)
       for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, start1, end2, end2});
