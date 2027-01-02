@@ -53,6 +53,9 @@ int64_t buf_line_at(BufferObj* b, int64_t pos);
 int64_t buf_charpos_to_bytepos(BufferObj* b, int64_t charpos);
 int64_t buf_bytepos_to_charpos(BufferObj* b, int64_t bytepos);
 
+// What tree-sitter hands over to be freed (treesit_pool.cpp: not malloc's).
+void treesit_free(void* p);
+
 #if ELISPP_HAVE_TREESIT
 // A parse on a thread of its own, over a copy of the text (or the buffer's
 // own, till that is edited: GapText::shared): Lisp goes on meanwhile, and what it edits is replayed on the tree when it is taken.
@@ -72,7 +75,7 @@ struct TsBackground {
   ~TsBackground() {
     cancel = true;
     if (thread.joinable()) thread.join();
-    free(changed);
+    treesit_free(changed);
     if (base) ts_tree_delete(base);
     if (tree) ts_tree_delete(tree);
     if (parser) ts_parser_delete(parser);

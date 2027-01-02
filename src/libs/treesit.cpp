@@ -444,7 +444,7 @@ Value get_affected_ranges(TSTree* old_tree, TSTree* new_tree, Value parser) {
     uint32_t len;
     TSRange* ranges = ts_tree_get_changed_ranges(old_tree, new_tree, &len);
     Value r = make_ranges(ranges, len, parser, buf);
-    free(ranges);
+    treesit_free(ranges);
     return r;
   }
   return list1(cons(make_fixnum(buf->begv), make_fixnum(buf->zv)));
@@ -1365,7 +1365,7 @@ EL_INIT_PRIO(init_treesit, 172) {
     treesit_check_node(node);
     char* s = ts_node_string(xts_node(node)->node);
     Value r = make_string_auto(s);
-    free(s);
+    treesit_free(s);
     return r;
   });
   DEFUN("treesit-node-parent", (Value node) -> Value {
