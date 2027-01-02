@@ -13,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include "core/chars.hpp"
+#include "core/parallel.hpp"
 #include "libs/treesit.hpp"
 #include "prims/defun.hpp"
 
@@ -33,11 +34,23 @@ static void ensure_byte_cache(BufferObj* b) {
     b->byte_cache_gen = b->text_gen;
   }
 }
+// Characters [AT, AT + N) of a multibyte buffer's text in pieces: the bytes before each, and of all.
+static std::vector<size_t> bytes_by_piece(const BufferObj* b, size_t at, size_t n, size_t pieces) {
+  std::vector<size_t> bytes(pieces + 1, 0);
+  at_once(pieces, [&](size_t k) {
+    const size_t a = n / pieces * k, z = k + 1 == pieces ? n : n / pieces * (k + 1);
+    b->text.each(at + a, z - a, [&](const char32_t* t, size_t m) { bytes[k + 1] += chars_bytes(t, m); });
+  });
+  for (size_t k = 0; k < pieces; ++k) bytes[k + 1] += bytes[k];
+  return bytes;
+}
 // The bytes of positions [FROM, TO) of a multibyte buffer.
 static int64_t bytes_between(const BufferObj* b, int64_t from, int64_t to) {
-  int64_t n = 0;
-  b->text.each(size_t(from - 1), size_t(to - from), [&](const char32_t* t, size_t k) { n += int64_t(chars_bytes(t, k)); });
-  return n;
+  const size_t n = size_t(to - from);
+  if (n >= 2 << 20) return int64_t(bytes_by_piece(b, size_t(from - 1), n, pieces_of(n, 1 << 20)).back());
+  int64_t bytes = 0;
+  b->text.each(size_t(from - 1), n, [&](const char32_t* t, size_t k) { bytes += int64_t(chars_bytes(t, k)); });
+  return bytes;
 }
 // The byte position of the buffer's end.
 static int64_t end_byte_of(BufferObj* b) {
@@ -824,13 +837,16 @@ static bool parse_in_background(Value parser) {
       for (size_t i = a; i < z; ++i) out.push_back(char(buffer->text[i]));
       return;
     }
-    size_t bytes = 0;
-    buffer->text.each(a, z - a, [&](const char32_t* t, size_t k) { bytes += chars_bytes(t, k); });
+    const size_t n = z - a, pieces = pieces_of(n, 1 << 20);
+    const std::vector<size_t> bytes = bytes_by_piece(buffer, a, n, pieces);
     const size_t base = out.size();
-    out.resize_and_overwrite(base + bytes, [&](char* p, size_t) {
-      uint8_t* o = reinterpret_cast<uint8_t*>(p) + base;
-      buffer->text.each(a, z - a, [&](const char32_t* t, size_t k) { o = chars_encode(t, k, o); });
-      return base + bytes;
+    out.resize_and_overwrite(base + bytes.back(), [&](char* p, size_t) {
+      at_once(pieces, [&](size_t k) {
+        const size_t i = n / pieces * k, e = k + 1 == pieces ? n : n / pieces * (k + 1);
+        uint8_t* o = reinterpret_cast<uint8_t*>(p) + base + bytes[k];
+        buffer->text.each(a + i, e - i, [&](const char32_t* t, size_t m) { o = chars_encode(t, m, o); });
+      });
+      return base + bytes.back();
     });
   };
   // the last parse's copy, with what changed since spliced in; else a new one

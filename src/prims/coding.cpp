@@ -16,6 +16,7 @@
 #include <string>
 #include <unordered_map>
 #include "core/chars.hpp"
+#include "core/parallel.hpp"
 #include "prims/mbcodec.hpp"
 #include "prims/detect.hpp"
 #include "editor/buffer.hpp"
@@ -380,8 +381,10 @@ template <bool CONTROL> static bool has_odd_byte(std::string_view s) {
 }
 
 static bool valid_utf8(std::string_view s) {
-  bool uni;
-  return multibyte_as_is(s, &uni) && uni;
+  return !any_piece(s, [](std::string_view v) { bool uni; return !multibyte_as_is(v, &uni) || !uni; });
+}
+static bool has_cr(std::string_view s) {
+  return any_piece(s, [](std::string_view v) { return !v.empty() && std::memchr(v.data(), '\r', v.size()); });
 }
 
 // DIRECT, when given: text that is RAW's own bytes is pointed at there, and no
@@ -519,7 +522,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
   // coding.c decode_coding_object with an undecided coding: detect the
   // coding system (with this coding's EOL if it has one) and decode with it.
   if (cs.type == CodingType::Undecided) {
-    if (has_odd_byte<true>(raw)) {
+    if (any_piece(raw, has_odd_byte<true>)) {
       bool found = false;
       Value d = detect_with(raw, raw.size(), true, &found);
       // coding.c detect_coding: an escape that designates no charset (a log's
@@ -544,7 +547,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
   int8_t eol_used;
   std::string in_store;
   std::string_view in = raw;
-  if (raw.empty() || std::memchr(raw.data(), '\r', raw.size()) == nullptr) {
+  if (!has_cr(raw)) {
     // no CR, nothing to convert: decode_eol would hand back a copy of a whole file
     eol_used = c->eol != EOL_DETECT ? c->eol
                : !raw.empty() && std::memchr(raw.data(), '\n', raw.size()) ? EOL_UNIX : EOL_DETECT;
@@ -564,7 +567,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
       std::string_view v = in;
       if (v.starts_with("\xEF\xBB\xBF") && (c->bom || cs.type == CodingType::Undecided)) v.remove_prefix(3);
       bool na;
-      if (known || multibyte_as_is(v, nullptr)) { as_is = v; have_as_is = true; }
+      if (known || !any_piece(v, [](std::string_view s) { return !multibyte_as_is(s, nullptr); })) { as_is = v; have_as_is = true; }
       else out = bytes_to_multibyte(v, &na);
       break;
     }
@@ -629,7 +632,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
   // coding.c: an undecided coding becomes the detected one (utf-8 for
   // valid UTF-8 with non-ASCII bytes, raw-text for invalid bytes).
   if (cs.type == CodingType::Undecided) {
-    if (has_odd_byte<false>(raw)) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
+    if (any_piece(raw, has_odd_byte<false>)) base = t == CodingType::Utf8 ? Q<"utf-8"> : Q<"raw-text">;
     if (t == CodingType::Utf8 && raw.starts_with("\xEF\xBB\xBF") && find_coding(Q<"utf-8-with-signature">))
       base = Q<"utf-8-with-signature">;
   }
@@ -761,7 +764,20 @@ static Value decode_file_bytes(std::string_view raw, Value coding, std::string_v
 Value decode_coding_for_file(Value s, Value coding) { return decode_file_bytes(bytes_of(s), coding); }
 // The same for a file's bytes as read: no Lisp string made of them first, nor
 // after, when they are the text as it is (DIRECT points at it, the value is t).
-Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct) { return decode_file_bytes(raw, coding, direct); }
+Value decode_coding_for_file(std::string_view raw, Value coding, std::string_view* direct) {
+  // A file that stops in the middle of a character (a log still written, a download cut
+  // off) is the UTF-8 it is up to there, as GNU Emacs has it: not Latin-1 all through.
+  const Coding* c = symbolp(coding) ? find_coding(coding) : nullptr;
+  if (c && c->type == CodingType::Undecided && !raw.empty() && uint8_t(raw.back()) >= 0x80) {
+    size_t cut = raw.size() - 1;
+    while (cut > 0 && raw.size() - cut < 4 && (uint8_t(raw[cut]) & 0xC0) == 0x80) --cut;
+    if (uint8_t(raw[cut]) < 0x80) ++cut;
+    if (!valid_utf8(raw.substr(cut)) && valid_utf8(raw.substr(0, cut)) &&
+        !any_piece(raw, [](std::string_view v) { return std::memchr(v.data(), 0, v.size()) != nullptr; }))
+      coding = c->eol == EOL_DETECT ? Q<"utf-8"> : xvector(find_coding(Q<"utf-8">)->subsidiaries)->items()[c->eol];
+  }
+  return decode_file_bytes(raw, coding, direct);
+}
 
 static Value encode_chars_raw(Value s, Coding& c, Value* used);
 // Whether CODING writes characters as their internal bytes, line ends as they

@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include "core/parallel.hpp"
 #include "editor/buffer.hpp"
 #include "editor/insdel.hpp"
 #include "elispp/elispp.hpp"
@@ -226,36 +227,39 @@ std::vector<int64_t> chars_for_buffer(BufferObj* b, Value s) {
 
 // The same, as the buffer stores them: decoded once, with room to type after
 // a long text.
+static size_t room_after(size_t n) { return n >= 65536 ? n / 16 + 256 : 0; }
+// BYTES of the internal form at D, N characters, written at O.
+static size_t widen(const uint8_t* d, size_t bytes, char32_t* o, size_t n, bool bmb) {
+  size_t k = 0;
+  if (bytes == n) {   // a byte a character: nothing to decode
+    for (; k < n; ++k) o[k] = d[k];
+    return n;
+  }
+  for (int64_t i = 0, e = int64_t(bytes); i < e && k < n;) {
+    if (d[i] < 0x80) {
+      while (i + 32 <= e && k + 32 <= n) {   // (plain text by the stretch)
+        uint64_t w[4];
+        std::memcpy(w, d + i, 32);
+        if ((w[0] | w[1] | w[2] | w[3]) & 0x8080808080808080ull) break;
+        for (int j = 0; j < 32; ++j) o[k + size_t(j)] = d[i + j];
+        i += 32, k += 32;
+      }
+      if (i < e && k < n && d[i] < 0x80) o[k++] = d[i++];
+      continue;
+    }
+    int len;
+    const int64_t c = string_char(d + i, &len);
+    o[k++] = char32_t(bmb ? c : c >= 0x3FFF80 ? c - 0x3FFF00 : c & 0xff);
+    i += len;
+  }
+  return k;
+}
 static std::u32string wide_text(const uint8_t* d, size_t bytes, size_t n, bool smb, bool bmb) {
   std::u32string out;
-  out.resize_and_overwrite(n + (n >= 65536 ? n / 16 + 256 : 0), [&](char32_t* o, size_t) {
-    if (!smb) {
-      for (size_t i = 0; i < n; ++i) o[i] = d[i] >= 0x80 && bmb ? char32_t(d[i]) + 0x3FFF00 : char32_t(d[i]);
-      return n;
-    }
-    size_t k = 0;
-    if (bytes == n) {   // a byte a character: nothing to decode
-      for (; k < n; ++k) o[k] = d[k];
-      return n;
-    }
-    for (int64_t i = 0, e = int64_t(bytes); i < e && k < n;) {
-      if (d[i] < 0x80) {
-        while (i + 32 <= e && k + 32 <= n) {   // (plain text by the stretch)
-          uint64_t w[4];
-          std::memcpy(w, d + i, 32);
-          if ((w[0] | w[1] | w[2] | w[3]) & 0x8080808080808080ull) break;
-          for (int j = 0; j < 32; ++j) o[k + size_t(j)] = d[i + j];
-          i += 32, k += 32;
-        }
-        if (i < e && k < n && d[i] < 0x80) o[k++] = d[i++];
-        continue;
-      }
-      int len;
-      const int64_t c = string_char(d + i, &len);
-      o[k++] = char32_t(bmb ? c : c >= 0x3FFF80 ? c - 0x3FFF00 : c & 0xff);
-      i += len;
-    }
-    return k;
+  out.resize_and_overwrite(n + room_after(n), [&](char32_t* o, size_t) {
+    if (smb) return widen(d, bytes, o, n, bmb);
+    for (size_t i = 0; i < n; ++i) o[i] = d[i] >= 0x80 && bmb ? char32_t(d[i]) + 0x3FFF00 : char32_t(d[i]);
+    return n;
   });
   return out;
 }
@@ -268,8 +272,19 @@ std::u32string text_for_buffer(BufferObj* b, Value s) {
 // multibyte buffer at point: the characters it had.
 int64_t insert_file_text(BufferObj* b, std::string&& bytes, std::string_view text) {
   const auto* d = reinterpret_cast<const uint8_t*>(text.data());
-  const int64_t n = count_chars(d, int64_t(text.size()));
-  std::u32string wide = wide_text(d, text.size(), size_t(n), true, true);
+  const size_t pieces = pieces_of(text.size(), 1 << 20);
+  const std::vector<size_t> from = cut_text(text, pieces);
+  std::vector<size_t> at(pieces + 1, 0);   // the characters before each piece
+  at_once(pieces, [&](size_t k) {
+    at[k + 1] = size_t(std::count_if(d + from[k], d + from[k + 1], [](uint8_t c) { return (c & 0xC0) != 0x80; }));
+  });
+  for (size_t k = 0; k < pieces; ++k) at[k + 1] += at[k];
+  const auto n = int64_t(at[pieces]);
+  std::u32string wide;
+  wide.resize_and_overwrite(size_t(n) + room_after(size_t(n)), [&](char32_t* o, size_t) {
+    at_once(pieces, [&](size_t k) { widen(d + from[k], from[k + 1] - from[k], o + at[k], at[k + 1] - at[k], true); });
+    return size_t(n);
+  });
   std::string().swap(bytes);   // (not kept while its text goes in)
   insert_text(b, std::move(wide));
   return n;
