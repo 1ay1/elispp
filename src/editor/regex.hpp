@@ -49,10 +49,12 @@ class Regex {
 
   struct Inst;
   struct CharSet;
+  struct Look;
 
  private:
   std::vector<Inst> prog_;
   std::vector<CharSet> sets_;
+  std::vector<std::shared_ptr<const Look>> looks_;   // what is looked at from a place, not matched
   int ngroups_ = 1;
   int nregs_ = 0;
   bool fold_ = false;

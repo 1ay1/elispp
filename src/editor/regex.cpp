@@ -5,10 +5,14 @@
 // \B \< \> \_< \_>, greedy and lazy repetition, and the context rules for
 // when ^ $ * + ? are special. Matching is leftmost-first like Emacs, with
 // Emacs's empty-loop rule (one empty iteration is allowed, then exit).
+//
+// Beyond Emacs, where these are errors: \(?=X\) \(?!X\) what follows here is
+// (is not) an X, \(?<=X\) \(?<!X\) what is before here ends in one (in none).
 #include "editor/regex.hpp"
 #include <algorithm>
 #include <bit>
 #include <unordered_map>
+#include <utility>
 #include "prims/defun.hpp"
 #include "prims/strings.hpp"
 
@@ -20,12 +24,18 @@ bool char_has_category(int64_t c, int64_t cat);
 enum Op : uint8_t {
   CHAR, ANY, SET, NSET, SPLIT, JMP, SAVE, MATCH, BOL, EOL, BUFBEG, BUFEND, POINT,
   WORDB, NWORDB, WORDBEG, WORDEND, SYMBEG, SYMEND, SYNTAX, NSYNTAX, CATEGORY, NCATEGORY,
-  BACKREF, LOOP_MARK, LOOP_CHECK
+  BACKREF, LOOP_MARK, LOOP_CHECK, LOOK, AT_LIMIT
 };
 
 struct Regex::Inst {
   Op op;
-  int32_t a = 0, b = 0;   // SPLIT: a preferred, b alternate; JMP: a; SAVE: a=slot; CHAR: a=char
+  int32_t a = 0, b = 0;   // SPLIT: a preferred, b alternate; JMP: a; SAVE: a=slot; CHAR: a=char; LOOK: a=index into looks_
+};
+
+struct Regex::Look {
+  Regex re;
+  bool behind = false, negated = false;
+  int64_t reach = 0;   // behind: how far back an X can begin
 };
 
 struct Regex::CharSet {
@@ -308,6 +318,7 @@ struct RegexCompiler {
         if (at('?') && i + 1 < p.size()) {
           ++i;
           if (at(':')) { ++i; shy = true; }
+          else if (at('=') || at('!') || at2('<', '=') || at2('<', '!')) { look(out); return true; }
           else {
             // Only (?:...) and (?N:...) with N not starting with 0.
             int n = 0;
@@ -378,6 +389,32 @@ struct RegexCompiler {
         out.push_back({CHAR, int32_t(d)});
         return true;
     }
+  }
+
+  // \(?= \(?! \(?<= \(?<!: what is in it is a program of its own (i is past the "?").
+  void look(Prog& out) {
+    auto lk = std::make_shared<Regex::Look>();
+    if (at('<')) { ++i; lk->behind = true; }
+    lk->negated = p[i++] == '!';
+    Prog inner = alt(false);
+    i += 2;   // skip \)
+    lk->reach = 0;
+    for (const auto& in : inner) {
+      if (in.op == LOOP_MARK || in.op == BACKREF) { lk->reach = 1000; break; }
+      if (in.op == CHAR || in.op == ANY || in.op == SET || in.op == NSET || in.op == SYNTAX || in.op == NSYNTAX ||
+          in.op == CATEGORY || in.op == NCATEGORY)
+        ++lk->reach;
+    }
+    if (lk->behind) inner.push_back({AT_LIMIT});
+    inner.push_back({MATCH});
+    lk->re.prog_ = std::move(inner);
+    lk->re.sets_ = re.sets_;
+    lk->re.looks_ = re.looks_;
+    lk->re.ngroups_ = re.ngroups_;
+    lk->re.nregs_ = re.nregs_;
+    lk->re.fold_ = re.fold_;
+    re.looks_.push_back(std::move(lk));
+    out.push_back({LOOK, int32_t(re.looks_.size() - 1)});
   }
 
   static int syntax_code(int64_t c) {
@@ -705,6 +742,26 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
           if (ok) { pos += len; ++pc; }
           break;
         }
+        case AT_LIMIT: if (pos == limit) ++pc; else ok = false; break;
+        case LOOK: {
+          const Look& lk = *looks_[size_t(in.a)];
+          const bool was = std::exchange(regex_posix_mode, false);
+          std::vector<int64_t> got;
+          bool hit = false;
+          if (!lk.behind) hit = lk.re.match_at(s, pos, int64_t(text.size()), got);
+          else
+            for (int64_t b = pos; !hit && b >= std::max<int64_t>(0, pos - lk.reach); --b) hit = lk.re.match_at(s, b, pos, got);
+          regex_posix_mode = was;
+          if (hit == lk.negated) { ok = false; break; }
+          if (hit)   // the groups in it are the pattern's
+            for (size_t g = 2; g < got.size(); ++g)
+              if (got[g] >= 0) {
+                stack.push_back({-1, 0, int32_t(g), regs[g]});
+                regs[g] = got[g];
+              }
+          ++pc;
+          break;
+        }
         case MATCH:
           if (!posix || pos > best_end) {
             groups.assign(regs.begin(), regs.begin() + 2 * ngroups_);
@@ -772,7 +829,7 @@ void Regex::compute_fastmap() {
       case JMP: todo.push_back(pc + in.a); break;
       case LOOP_CHECK: todo.push_back(pc + 1); todo.push_back(pc + in.b); break;
       case SAVE: case LOOP_MARK: case BOL: case EOL: case BUFBEG: case BUFEND: case POINT:
-      case WORDB: case NWORDB: case WORDBEG: case WORDEND: case SYMBEG: case SYMEND:
+      case WORDB: case NWORDB: case WORDBEG: case WORDEND: case SYMBEG: case SYMEND: case LOOK: case AT_LIMIT:
         todo.push_back(pc + 1);   // zero width
         break;
       case SYNTAX: case NSYNTAX: case CATEGORY: case NCATEGORY: case BACKREF: case MATCH:

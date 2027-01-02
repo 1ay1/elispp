@@ -197,13 +197,15 @@ class RunVec {
   void shift_from(size_t i, int64_t n) {
     if (i >= size() || n == 0) return;
     if (pend_ == kNone) { pend_ = i, pend_n_ = n; return; }
-    // (two shifts are one from the later place on; the runs between the two get the one that is theirs)
-    const int64_t between = i >= pend_ ? pend_n_ : n;
+    // The place they are behind from goes with the change, as the gap does: the runs
+    // between the two are corrected, or are behind now too. (It used to stay at the
+    // later one: a hundred thousand lines undone from the last up went over more runs each.)
+    const int64_t between = i >= pend_ ? pend_n_ : -pend_n_;
     for (size_t k = std::min(i, pend_), hi = std::max(i, pend_); k < hi; ++k) {
       PropRun& r = v_[phys(k)];
       r.start += between, r.end += between;
     }
-    pend_ = std::max(i, pend_);
+    pend_ = i;
     pend_n_ += n;
     if (pend_n_ == 0) pend_ = kNone;
   }
