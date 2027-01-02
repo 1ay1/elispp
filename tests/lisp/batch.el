@@ -74,6 +74,25 @@
   (insert (propertize "foo" 'face 'bold 'x 1) "foo" (propertize "zfoo" 'face 'underline))
   (if (not (fboundp 'elispp-replace-all)) '(3 bold nil nil underline)
     (list (elispp-replace-all "foo" "QQ" t 1 (point-max) 'face) (get-text-property 2 'face) (get-text-property 2 'x) (get-text-property 3 'face) (get-text-property 7 'face))))
+;; changes listed first, then made as one; what comes takes on the properties around it, as `insert-and-inherit' has it
+(defun bt-change (changes)
+  (if (fboundp 'elispp-change-all) (elispp-change-all changes t)
+    (dolist (c (reverse changes) t) (goto-char (car c)) (delete-region (car c) (cadr c)) (insert-and-inherit (cddr c)))))
+(let (out)
+  (dotimes (s 80)
+    (setq bt-seed (+ 3 (* 43 s)))
+    (with-temp-buffer
+      (bt-text 200) (put-text-property 5 9 'rear-nonsticky t) (put-text-property 30 60 'front-sticky '(face))
+      (let ((at 1) changes (was (buffer-string)))
+        (while (< (setq at (+ at 1 (bt-random 9))) (- (point-max) 6))
+          (let ((end (+ at (bt-random 4)))) (push (cons at (cons end (aref ["Q" "" "éé" "more"] (bt-random 4)))) changes) (setq at end)))
+        (undo-boundary)
+        (push (bt-change (nreverse changes)) out)
+        (goto-char 1) (push (bt-state nil nil) out)
+        (bt-undo) (push (equal-including-properties was (buffer-string)) out))))
+  out)
+;; into one another, or the wrong way round: not done
+(with-temp-buffer (insert "abcdef") (if (fboundp 'elispp-change-all) (list (elispp-change-all '((1 3 . "x") (2 4 . "y"))) (elispp-change-all '((4 5 . "x") (1 2 . "y"))) (elispp-change-all '((4 9 . "x"))) (buffer-string)) '(nil nil nil "abcdef")))
 ;; not for a text that can't be changed
 (with-temp-buffer (insert "foo foo") (setq buffer-read-only t) (condition-case e (bt-replace "foo" "x" t 1 8) (error (car e))))
 (with-temp-buffer (insert "foo foo") (condition-case e (bt-replace "foo" "x\\q" nil 1 8) (error (car e))))

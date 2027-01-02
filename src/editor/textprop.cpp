@@ -195,12 +195,10 @@ bool PropList::add_face(int64_t len, int64_t a, int64_t b, Value prop, Value fac
   return true;
 }
 
-static Value sticky_plist(const PropList& pl, int64_t pos) {
+Value sticky_plist(Value pleft, Value pright) {
   // intervals.c merge_properties_sticky (PLEFT = props before POS, PRIGHT
   // = props after): the properties text inserted at POS inherits, with
   // their front-sticky / rear-nonsticky bookkeeping.
-  Value pleft = pos > 0 ? pl.plist_at(pos - 1) : Qnil;
-  Value pright = pl.plist_at(pos);
   Value dflt_ns = find_symbol_value(Q<"text-property-default-nonsticky">);
   if (!consp(dflt_ns)) dflt_ns = Qnil;
   auto tmem = [](Value sym, Value set) { return consp(set) ? !nilp(memq_value(sym, set)) : !nilp(set); };
@@ -297,12 +295,10 @@ void PropList::insert_gap(int64_t pos, int64_t n, bool inherit) {
       else {
         // Split: both neighbours carry the run's properties.
         Value both = plist;
-        PropList tmp;
-        tmp.runs = {{0, 1, both}, {1, 2, both}};
-        inherited = sticky_plist(tmp, 1);
+        inherited = sticky_plist(both, both);
       }
     } else {
-      inherited = sticky_plist(*this, pos);
+      inherited = sticky_plist(pos > 0 ? plist_at(pos - 1) : Qnil, plist_at(pos));
     }
   }
   int64_t i = index_at(pos > 0 ? pos - 1 : 0);

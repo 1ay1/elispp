@@ -27,6 +27,9 @@ class Changes {
   // of property KEPT what comes has what the first character of what goes had.
   void replace(int64_t from, int64_t to, std::u32string_view with, Value props_of, Value kept = Qnil);
 
+  // What the last one brought has the properties PLIST.
+  void wear(Value plist);
+
   // Where the changes so far leave marker M; 0: it is behind them, not looked up.
   [[nodiscard]] int64_t where(const MarkerObj* m) const;
   // M is to be at POS, in the last change.

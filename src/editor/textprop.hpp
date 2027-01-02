@@ -256,6 +256,7 @@ struct PropList {
 // Emacs's intervals_equal: same properties with `eq' values, any order.
 bool plists_equal(Value a, Value b);
 Value plist_lookup(Value plist, Value prop, bool* found);
+Value sticky_plist(Value left, Value right);   // what text put in between the two inherits
 // Property lookup through `category', `char-property-alias-alist' and
 // `default-text-properties', like Emacs's textget.
 Value textget(Value plist, Value prop);

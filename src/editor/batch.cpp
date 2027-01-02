@@ -195,6 +195,13 @@ void Changes::replace(int64_t from, int64_t to, std::u32string_view with, Value 
   grown_ += int64_t(with.size()) - (to - from);
 }
 
+void Changes::wear(Value plist) {
+  One& c = all_.back();
+  if (nilp(plist) || c.size() == 0) return;
+  spans_.push_back({c.from, c.to, held(plist)});
+  ++c.span_to;
+}
+
 int64_t Changes::where(const MarkerObj* m) const {
   const int64_t p = m->pos();
   if (all_.empty()) return p;
@@ -502,6 +509,37 @@ EL_INIT_PRIO(init_batch, 200) {
     }
     if (n > 0 && !changes.make(0)) return Qnil;
     return make_fixnum(n);
+  });
+
+  // CHANGES: (BEG END . STRING) each, in the order of the text and none into
+  // another, all in the text as it is: each BEG..END becomes its STRING.
+  // INHERIT: one without properties has those `insert-and-inherit' would give it.
+  // Returns t; nil: they aren't so, or this can't be done here, and nothing is changed.
+  DEFUN("elispp-change-all", (Value list, Opt<Value> inherit) -> Value {
+    BufferObj* b = current_buffer();
+    if (!alone(b)) return Qnil;
+    GcRoot keep(list);
+    const NoGc still;
+    Changes changes(b);
+    const bool inherits = !nilp(inherit.value_or(Qnil)) && !b->props.runs.empty();
+    std::u32string with;
+    Value was = Qnil, left = Qnil, right = Qnil, between = Qnil;
+    int64_t at = b->begv;
+    for (Value l = list; consp(l); l = XCDR(l)) {
+      const Value c = XCAR(l), rest = cdr(c), s = cdr(rest);
+      if (!stringp(s)) wrong_type(Q<"stringp">, s);
+      const int64_t x = position_arg(car(c)), y = position_arg(car(rest));
+      if (x < at || y < x || y > b->zv) return Qnil;
+      at = y;
+      if (!(s == was)) with = text_for_buffer(b, s), was = s;
+      if (x == y && with.empty()) continue;
+      changes.replace(x, y, with, s);
+      if (!inherits || !nilp(xstring(s)->plist)) continue;
+      const Value p = x > 1 ? b->props.plist_at(x - 2) : Qnil, q = b->props.plist_at(y - 1);
+      if (!(p == left && q == right)) left = p, right = q, between = sticky_plist(p, q);
+      changes.wear(between);
+    }
+    return changes.make(0) ? Qt : Qnil;
   });
 }
 
