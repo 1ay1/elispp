@@ -64,7 +64,9 @@ int64_t buf_charpos_to_bytepos(BufferObj* buf, int64_t charpos) {
   ensure_byte_cache(b);
   if (charpos >= b->z()) return end_byte_of(b);
   int64_t c = b->byte_cache_char, by = b->byte_cache_byte;
-  if (one_byte_each(b, std::abs(charpos - c))) return charpos;
+  // (the anchor comes along: left behind a change, it is lost with it, and
+  // every one of a replace-all's changes counted the whole text again)
+  if (one_byte_each(b, std::abs(charpos - c))) return b->byte_cache_char = b->byte_cache_byte = charpos;
   if (charpos < c / 2) { c = 1; by = 1; }
   else if (charpos > c && b->end_byte_gen == b->text_gen && b->z() - charpos < charpos - c) { c = b->z(); by = b->end_byte; }
   if (c < charpos) by += bytes_between(b, c, charpos);
@@ -300,9 +302,9 @@ void record_change_1(BufferObj* cur, int64_t start_byte, int64_t old_end_byte, i
       sp = make_ts_point(nb, start_lc);
       np = make_ts_point(nb, new_end_lc);
     }
-    if (tree) tree_edit_1(tree, start_offset, old_end_offset, new_end_offset, sp, op, np);
+    if (tree && ++p->edits <= TsParserObj::kMaxEdits) tree_edit_1(tree, start_offset, old_end_offset, new_end_offset, sp, op, np);
     if (p->background || !p->copy.empty()) p->dirty.add(start_offset, old_end_offset, new_end_offset);
-    if (p->background)
+    if (p->background && int64_t(p->background->edits.size()) <= TsParserObj::kMaxEdits)
       p->background->edits.push_back({uint32_t(start_offset), uint32_t(old_end_offset), uint32_t(new_end_offset), sp, op, np});
     p->need_reparse = true;
   }
@@ -740,6 +742,17 @@ static void measure(TsBackground* b) {
   ts_tree_cursor_delete(&cur);
 }
 
+// A tree past its `kMaxEdits' goes: nobody's node of it is good any more.
+static void drop_outworn(TsParserObj* p) {
+  if (!p->outworn()) return;
+  p->edits = 0;
+  if (!p->tree) return;
+  // (a big tree takes tens of ms to free)
+  std::thread([old = std::exchange(p->tree, nullptr)] { ts_tree_delete(old); }).detach();
+  p->need_reparse = true;
+  p->timestamp++;
+}
+
 // Take the tree a background parse made (waiting for it if it isn't done):
 // edits since it began are applied to it, and leave it to be reparsed.
 static Value take_background(Value parser) {
@@ -750,6 +763,14 @@ static Value take_background(Value parser) {
   if (bg->depth) p->depth = bg->depth, p->width = bg->width;
   if (!bg->tree) return Qnil;
   p->last_ms = bg->ms;
+  if (int64_t(bg->edits.size()) > TsParserObj::kMaxEdits) {
+    // not all of them are there: the next parse drops what there is, which
+    // answers until then
+    p->edits = TsParserObj::kMaxEdits + 1;
+    p->need_reparse = true;
+    return Qnil;
+  }
+  p->edits = int64_t(bg->edits.size());
   TSTree* old = p->tree;
   TSTree* made = std::exchange(bg->tree, nullptr);
   for (const TSInputEdit& e : bg->edits) ts_tree_edit(made, &e);
@@ -785,6 +806,7 @@ static bool parse_in_background(Value parser) {
   BufferObj* buffer = parser_buffer(p);
   if (p->within_reparse || !buffer->live || !nilp(p->last_set_ranges)) return false;
   check_buffer_size(buffer);
+  drop_outworn(p);
   sync_visible_region(parser);
   if (p->tree && !p->need_reparse) return false;
   auto bg = std::make_unique<TsBackground>();
@@ -886,8 +908,14 @@ Value treesit_ensure_parsed(Value parser) {
       sync_visible_region(parser);
       if (!p->need_reparse) return ranges;
     }
+    if (defer && p->outworn()) {   // (so much was changed meanwhile that it is no help: the next, over there too)
+      p->within_reparse = false;
+      if (parse_in_background(parser)) { stand_in(p); return Qnil; }
+      p->within_reparse = true;
+    }
   }
   check_buffer_size(buffer);
+  drop_outworn(p);
   sync_visible_region(parser);
   if (!p->need_reparse) return Qnil;
   TSTree* tree = p->tree;
@@ -896,6 +924,7 @@ Value treesit_ensure_parsed(Value parser) {
   p->last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   if (!new_tree) xsignal1(Q<"treesit-parse-error">, p->buffer);
   p->tree = new_tree;
+  p->edits = 0;
   p->need_reparse = false;
   p->timestamp++;
   Value ranges = get_affected_ranges(tree, new_tree, parser);

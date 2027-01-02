@@ -100,6 +100,13 @@ struct TsParserObj final : LibObj {
   std::string copy;   // the text the last background parse read, `dirty' since
   int64_t copy_beg = 0;
   TsDirty dirty;
+  // Changes made since `tree' was parsed. A tree changed in very many places is
+  // no help to the next parse: over one of a file whose ten thousand lines were
+  // turned round it took a minute, and 50 ms with none. Past the limit the
+  // changes aren't told to the tree any more, and the parse starts from nothing.
+  int64_t edits = 0;
+  static constexpr int64_t kMaxEdits = 250;
+  bool outworn() const { return edits > kMaxEdits; }
   int64_t depth = 0, width = 0;
   double last_ms = 0;           // how long its last parse took (a slow one is not waited for: treesit-defer-slow-parses)
   ~TsParserObj() override;
