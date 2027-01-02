@@ -9,7 +9,7 @@
 
 namespace el {
 
-static Value copy_list_shallow(Value l) {
+Value copy_list_shallow(Value l) {
   Value head = Qnil, tail = Qnil;
   for (; consp(l); l = XCDR(l)) {
     Value c = cons(XCAR(l), Qnil);
@@ -20,7 +20,7 @@ static Value copy_list_shallow(Value l) {
   return head;
 }
 
-static Value plist_lookup(Value plist, Value prop, bool* found) {
+Value plist_lookup(Value plist, Value prop, bool* found) {
   for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
     if (XCAR(l) == prop) { *found = true; return XCAR(XCDR(l)); }
   *found = false;

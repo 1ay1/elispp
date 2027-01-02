@@ -120,6 +120,12 @@ static void record_first_change(BufferObj* b) {
   set_undo_list(cons(cons(Qt, funcall_lisp(Q<"visited-file-modtime">, {})), undo_list()));
 }
 
+void record_many_begin(BufferObj* b, int64_t beg) {
+  if (!undo_enabled()) return;
+  record_point(b, beg);
+  record_first_change(b);
+}
+
 void record_insert(BufferObj* b, int64_t beg, int64_t len) {
   if (!undo_enabled() || len <= 0) return;
   record_point(b, beg);

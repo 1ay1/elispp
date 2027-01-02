@@ -33,6 +33,8 @@ struct TsEdit {
 };
 TsEdit treesit_pre_change(BufferObj* b, int64_t start, int64_t old_end);
 void treesit_post_change(BufferObj* b, const TsEdit& e, int64_t new_end);
+// B was changed all over, and its parsers told of it as one change: they start from nothing.
+void treesit_outworn(BufferObj* b);
 // The text from position FROM on changed: the char<->byte and line anchors
 // before it still hold, one after it starts over.
 inline void treesit_text_changed(BufferObj* buf, int64_t from = 0) {

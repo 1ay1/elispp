@@ -158,6 +158,9 @@ static void notify_change(BufferObj* b, int64_t start, int64_t old_end, int64_t 
   for (elispp::BufferObserver* o : elispp::buffer_observers()) o->on_change({b, start, old_end, new_end});
 }
 
+Value buffer_text(const BufferObj* b, int64_t from, int64_t to) { return text_to_string(b, from, to, true); }
+void notify_text_change(BufferObj* b, int64_t start, int64_t old_end, int64_t new_end) { notify_change(b, start, old_end, new_end); }
+
 // Calls F on every live buffer other than B that shares B's text.
 template <class F> static void for_each_sharer(BufferObj* b, F&& f) {
   BufferObj* root = b->base ? b->base : b;
@@ -257,7 +260,7 @@ static std::u32string wide_text(const uint8_t* d, size_t bytes, size_t n, bool s
   return out;
 }
 
-static std::u32string text_for_buffer(BufferObj* b, Value s) {
+std::u32string text_for_buffer(BufferObj* b, Value s) {
   const String* st = xstring(s);
   return wide_text(st->data, size_t(st->size_byte), size_t(st->size), st->multibyte(), b->multibyte);
 }

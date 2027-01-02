@@ -34,6 +34,8 @@ class MarkerList {
   void deleted(int64_t from, int64_t to);
   // F(place) -> place, of each.
   template <class F> void move(F&& f) { for (int64_t& p : at_) if (p > 0) p = f(p); }
+  // F(place, marker) -> place, of each.
+  template <class F> void move_each(F&& f) { for (size_t i = 0; i < who_.size(); ++i) if (who_[i]) at_[i] = f(at_[i], who_[i]); }
   // F(marker) for each, oldest first.
   template <class F> void each(F&& f) const { for (MarkerObj* m : who_) if (m) f(m); }
   // F(marker, place) for each in [FROM, TO], newest first.

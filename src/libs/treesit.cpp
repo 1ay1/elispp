@@ -132,6 +132,7 @@ static void line_anchor_before(BufferObj* buf, int64_t start) {
 #if !ELISPP_HAVE_TREESIT
 TsEdit treesit_pre_change(BufferObj* b, int64_t start, int64_t) { line_anchor_before(b, start); return {}; }
 void treesit_post_change(BufferObj*, const TsEdit&, int64_t) {}
+void treesit_outworn(BufferObj*) {}
 #else
 
 namespace {
@@ -634,6 +635,13 @@ void treesit_post_change(BufferObj* b, const TsEdit& e, int64_t new_end) {
     b->ts_linecol_begv = nb;
     b->ts_linecol_point = new_end_lc;
     b->ts_linecol_zv = nz;
+  }
+}
+
+void treesit_outworn(BufferObj* b) {
+  for (Value l = base_of(b)->ts_parser_list; consp(l); l = XCDR(l)) {
+    TsParserObj* p = check_ts_parser(XCAR(l));
+    p->edits = std::max(p->edits, TsParserObj::kMaxEdits + 1);
   }
 }
 

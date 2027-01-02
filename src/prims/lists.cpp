@@ -1,5 +1,6 @@
 // prims/lists.cpp — lists and generic sequence functions.
 #include <algorithm>
+#include "editor/textprop.hpp"
 #include "compiler/compiler.hpp"
 #include "prims/tail.hpp"
 #include "core/bignum.hpp"
@@ -735,12 +736,6 @@ EL_INIT(init_lists) {
     if (stringp(a) && stringp(b)) {
       Value pa = xstring(a)->plist, pb = xstring(b)->plist;
       if (nilp(pa) && nilp(pb)) return true;
-      // Compare per character, ignoring run boundaries (compare_string_intervals).
-      auto at = [](Value fl, int64_t pos) -> Value {
-        for (Value l = fl; consp(l); l = XCDR(XCDR(XCDR(l))))
-          if (xfixnum(XCAR(l)) <= pos && pos < xfixnum(XCAR(XCDR(l)))) return XCAR(XCDR(XCDR(l)));
-        return Qnil;
-      };
       auto sub = [](Value x, Value y) {
         for (Value l = x; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l))) {
           Value m = y;
@@ -749,9 +744,17 @@ EL_INIT(init_lists) {
         }
         return true;
       };
-      for (int64_t i = 0; i < xstring(a)->size; ++i) {
-        Value x = at(pa, i), y = at(pb, i);
-        if (!sub(x, y) || !sub(y, x)) return false;
+      // Stretch by stretch, wherever the runs of each are cut (compare_string_intervals).
+      const PropList ra = string_props(a), rb = string_props(b);
+      size_t i = 0, j = 0;
+      for (int64_t at = 0; at < xstring(a)->size;) {
+        while (i < ra.runs.size() && ra.runs.peek(i).end <= at) ++i;
+        while (j < rb.runs.size() && rb.runs.peek(j).end <= at) ++j;
+        const bool ia = i < ra.runs.size(), ib = j < rb.runs.size();
+        const Value x = ia ? ra.runs.peek(i).plist : Qnil, y = ib ? rb.runs.peek(j).plist : Qnil;
+        if (!(x == y) && (!sub(x, y) || !sub(y, x))) return false;
+        if (!ia && !ib) break;
+        at = std::min(ia ? ra.runs.peek(i).end : INT64_MAX, ib ? rb.runs.peek(j).end : INT64_MAX);
       }
       return true;
     }

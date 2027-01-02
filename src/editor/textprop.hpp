@@ -192,6 +192,14 @@ class RunVec {
     return {this, a};
   }
   iterator erase(const_iterator at) { return erase(at, at + 1); }
+  /// The runs [LO, HI) are WITH now, and those after them N characters further along.
+  void splice(size_t lo, size_t hi, const std::vector<PropRun>& with, int64_t n) {
+    if (lo > 0) (void)(*this)[lo - 1];   // (those before it say where they are)
+    erase(begin() + ptrdiff_t(lo), begin() + ptrdiff_t(hi));
+    size_t i = lo;
+    for (const PropRun& r : with) insert(begin() + ptrdiff_t(i++), r);
+    shift_from(i, n);
+  }
   void resize(size_t n) { if (n < size()) erase(begin() + ptrdiff_t(n), end()); }
   /// Move every run from the Ith on by N characters (text came or went before them).
   void shift_from(size_t i, int64_t n) {
@@ -247,6 +255,7 @@ struct PropList {
 
 // Emacs's intervals_equal: same properties with `eq' values, any order.
 bool plists_equal(Value a, Value b);
+Value plist_lookup(Value plist, Value prop, bool* found);
 // Property lookup through `category', `char-property-alias-alist' and
 // `default-text-properties', like Emacs's textget.
 Value textget(Value plist, Value prop);
