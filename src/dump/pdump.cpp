@@ -247,7 +247,8 @@ template <class F> void each_root(F&& f, size_t nroots) {
   for (Value v : module_values()) f(v);
 }
 
-template <class V> void walk_heap(V&& visit, size_t nroots) {
+// ALSO: more to start from.
+template <class V> void walk_heap(V&& visit, size_t nroots, const std::vector<Value>& also = {}) {
   std::unordered_set<uint64_t> seen;
   std::vector<Value> stack;
   auto push = [&](Value v) {
@@ -255,6 +256,7 @@ template <class V> void walk_heap(V&& visit, size_t nroots) {
     if (seen.insert(v.bits).second) stack.push_back(v);
   };
   each_root(push, nroots);
+  for (Value v : also) push(v);
   // nil and t are not heap objects but their slots point into the heap.
   for (Value v : {Qnil, Qt}) {
     visit(v);
@@ -323,7 +325,7 @@ uint64_t base_fingerprint() {
 }
 
 // ------------------------------------------------------------ file
-constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '5'};
+constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '6'};
 
 std::string self_exe() { return el::platform::executable_path(); }
 
@@ -1126,9 +1128,10 @@ void pdump_note_preload() {
   // nil and t are static symbols (never visited as heap objects) but their
   // plists and functions change during loadup.
   for (Value v : {Qnil, Qt}) base_objects.push_back(v);
-  walk_heap([&](Value v) {
-    if (identity_kind(v) && v != Qnil && v != Qt) base_objects.push_back(v);
-  }, n_preload_roots);
+  // All there are, whoever holds them: nothing but what is built in was made yet,
+  // in the same order as ever, so where one lies says which it is (base_fingerprint
+  // has the last word).
+  gc_each_symbol_and_vector([](void*, Value v) { if (heap_object(v) && identity_kind(v)) base_objects.push_back(v); }, nullptr);
   base_root->assign(base_objects.begin(), base_objects.end());
 }
 
@@ -1177,7 +1180,7 @@ void pdump_save(const PdumpKey& key) {
         throw DumpUnsupported{"new identity object of type " + std::to_string(int(xvec(v)->type))};
       W.index[v.bits] = W.objs.size();
       W.objs.push_back(v);
-    }, gc_static_roots().size());
+    }, gc_static_roots().size(), base_objects);
     DumpOut meta;
     meta.u64(base_fingerprint());
     meta.u64(deps.size());

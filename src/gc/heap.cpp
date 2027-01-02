@@ -792,6 +792,17 @@ void garbage_collect() {
   if (was_abortable) ++gc_idle_count;
 }
 
+void gc_each_symbol_and_vector(void (*f)(void* ctx, Value v), void* ctx) {
+  for (int p = 0; p < N_POOLS; ++p) {
+    if (pools[p].kind != K_SYMBOL && pools[p].kind != K_VEC) continue;
+    for (Block* b : pools[p].blocks)
+      for (uint32_t w = 0; w < b->nwords; ++w)
+        for (uint64_t m = b->alloc[w] & ~tail_mask(b, w); m; m &= m - 1)
+          f(ctx, Value{uintptr_t(b->first + size_t(w * 64 + uint32_t(std::countr_zero(m))) * b->objsize) + kind_tag(b->kind)});
+  }
+  for (BlockHdr* h : large_objects) f(ctx, Value{uintptr_t(h->first) + T_VEC});
+}
+
 // Debug: after a GC, count live objects by kind / vector type / native
 // C++ type (typeid name). Used to scope the startup snapshot.
 std::vector<GcPoolUse> gc_pool_use(int64_t* rest) {

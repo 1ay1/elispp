@@ -100,6 +100,9 @@ struct GcRun {
 };
 GcRun gc_alloc_run(int pool_kind, size_t bytes, size_t n);
 int gc_pool_of(size_t bytes);   // the pool of a vector this long; -1 past the largest
+// Every symbol and vector there is, in the order of their blocks: the same at
+// each start, as long as what made them is.
+void gc_each_symbol_and_vector(void (*f)(void* ctx, Value v), void* ctx);
 // Strings' bytes between these are the mapped snapshot's, not malloc's.
 extern const uint8_t *snapshot_bytes, *snapshot_bytes_end;
 void free_string_bytes(uint8_t* p);
