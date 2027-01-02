@@ -91,6 +91,7 @@ std::vector<Value*> static_roots;
 bool pools_ready = false;
 uint64_t live_bytes = 0;
 
+void reserve_region();
 void init_pools() {
   pools[P_CONS] = {K_CONS, sizeof(Cons), {}};
   pools[P_FLOAT] = {K_FLOAT, sizeof(Float), {}};
@@ -103,6 +104,7 @@ void init_pools() {
     vec_class_for16[u] = uint8_t(P_VEC_FIRST + c);
   }
   pools_ready = true;
+  reserve_region();
 }
 
 void note_range(uintptr_t a, size_t n) {
@@ -119,7 +121,58 @@ size_t free_blocks_advised = 0;   // free_blocks[0, advised) have had their page
 constexpr size_t ARENA_BLOCKS = 64;
 constexpr size_t FREE_RESERVE = 256;   // 16 MiB kept hot
 
-void* block_mem() {
+// ── the region (heap.hpp) ──
+// A pool has its own addresses there: how many conses a longer environment takes
+// must not move a symbol.
+constexpr uintptr_t BASE_BLOCKS = 128;   // a pool's: 8 MiB
+constexpr uintptr_t IMAGE_FROM = uintptr_t(512) << 20, IMAGE_MOST = uintptr_t(1) << 30;
+static_assert(BASE_BLOCKS * BLOCK * N_POOLS <= IMAGE_FROM);
+#if defined(__aarch64__)
+constexpr uintptr_t REGION_WANTED = 0x2000000000;     // (39 bits are all some have)
+#else
+constexpr uintptr_t REGION_WANTED = 0x200000000000;
+#endif
+GcRegion region;
+bool in_base = true;
+uint32_t base_used[N_POOLS];
+
+void reserve_region() {
+  const size_t len = IMAGE_FROM + IMAGE_MOST;
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+  flags |= MAP_NORESERVE;
+#endif
+  void* const want = reinterpret_cast<void*>(REGION_WANTED);
+  void* at = mmap(want, len, PROT_NONE, flags, -1, 0);   // (a wish: never over what is there)
+  if (at != want) {
+    if (at != MAP_FAILED) munmap(at, len);
+    at = mmap(nullptr, len + BLOCK, PROT_NONE, flags, -1, 0);
+    if (at == MAP_FAILED) return;
+  }
+  region.at = (uintptr_t(at) + BLOCK - 1) & ~(BLOCK - 1);
+  region.image = region.at + IMAGE_FROM;
+  region.end = region.at + len;
+#ifdef MADV_NOHUGEPAGE
+  madvise(reinterpret_cast<void*>(region.at), IMAGE_FROM, MADV_NOHUGEPAGE);   // (a few pages of each pool's)
+#endif
+}
+
+void* base_block(int pool) {
+  constexpr uint32_t step = 16;
+  uint32_t& n = base_used[pool];
+  if (!region.at || n == BASE_BLOCKS) return nullptr;
+  const uintptr_t at = region.at + (uintptr_t(pool) * BASE_BLOCKS + n) * BLOCK;
+  if (n % step == 0) {
+    if (mprotect(reinterpret_cast<void*>(at), step * BLOCK, PROT_READ | PROT_WRITE) != 0) return nullptr;
+    note_range(at, step * BLOCK);
+  }
+  ++n;
+  return reinterpret_cast<void*>(at);
+}
+
+void* block_mem(int pool) {
+  if (in_base)
+    if (void* p = base_block(pool)) return p;
   if (free_blocks.empty()) {
     const size_t len = BLOCK * (ARENA_BLOCKS + 1);
     void* raw = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -146,11 +199,10 @@ void trim_free_blocks() {
   free_blocks_advised = std::max(free_blocks_advised, excess);
 }
 
-Block* new_block(int pool) {
-  PoolState& ps = pools[pool];
-  void* mem = block_mem();
-  Block* b = static_cast<Block*>(mem);
-  std::memset(b, 0, sizeof(Block));
+// The header of a block of POOL to lie at AT, written at B.
+void block_header(Block* b, int pool, uintptr_t at) {
+  const PoolState& ps = pools[pool];
+  std::memset(static_cast<void*>(b), 0, sizeof(Block));
   b->kind = ps.kind;
   b->pool = uint8_t(pool);
   b->objsize = ps.objsize;
@@ -158,11 +210,16 @@ Block* new_block(int pool) {
   b->nobjs = uint32_t((BLOCK - SMALL_HDR) / ps.objsize);
   if (b->nobjs > WORDS * 64) b->nobjs = WORDS * 64;
   b->nwords = (b->nobjs + 63) / 64;
-  b->first = reinterpret_cast<char*>(b) + SMALL_HDR;
+  b->first = reinterpret_cast<char*>(at) + SMALL_HDR;
   // Bits past nobjs are permanently "allocated" so the allocator skips them.
   if (b->nobjs % 64) b->alloc[b->nwords - 1] = ~uint64_t(0) << (b->nobjs % 64);
+}
+
+Block* new_block(int pool) {
+  Block* b = static_cast<Block*>(block_mem(pool));
+  block_header(b, pool, reinterpret_cast<uintptr_t>(b));
   all_blocks.insert(reinterpret_cast<uintptr_t>(b));
-  ps.blocks.push_back(b);
+  pools[pool].blocks.push_back(b);
   return b;
 }
 
@@ -196,8 +253,10 @@ void* alloc_small(int pool) {
   }
 }
 
+size_t large_blocks(size_t bytes) { return (LARGE_HDR + bytes + BLOCK - 1) / BLOCK; }
+
 void* alloc_large(size_t bytes) {
-  size_t total = (LARGE_HDR + bytes + BLOCK - 1) & ~(BLOCK - 1);
+  size_t total = large_blocks(bytes) * BLOCK;
   void* mem = std::aligned_alloc(BLOCK, total);
   if (!mem) throw std::bad_alloc();
   BlockHdr* h = static_cast<BlockHdr*>(mem);
@@ -546,8 +605,10 @@ void sweep() {
       keep.push_back(h);
     } else {
       finalize(K_LARGE, h->first);
-      all_blocks.erase(reinterpret_cast<uintptr_t>(h));
-      std::free(h);
+      const uintptr_t at = reinterpret_cast<uintptr_t>(h);
+      all_blocks.erase(at);
+      if (at < region.image || at >= region.end) std::free(h);
+      else for (size_t left = large_blocks(h->objsize); left-- > 0;) release_block(reinterpret_cast<void*>(at + left * BLOCK));
     }
   }
   large_objects.swap(keep);
@@ -666,25 +727,88 @@ void* gc_alloc_pool(int pool, size_t bytes) {
   return alloc_small(pool);
 }
 
-int gc_pool_of(size_t bytes) { return bytes > MAX_CLASS ? -1 : vec_class_for16[(bytes + 15) / 16]; }
+const GcRegion& gc_region() { return region; }
+void gc_base_done() { in_base = false; }
 
-GcRun gc_alloc_run(int pool, size_t bytes, size_t n) {
-  if (!pools_ready) init_pools();
-  if (pool >= P_VEC_FIRST) pool = gc_pool_of(bytes);
-  GcRun r;
-  r.size = pools[pool].objsize;
-  r.per = std::min<uint32_t>(uint32_t((BLOCK - SMALL_HDR) / r.size), WORDS * 64);
-  r.first.reserve(n / r.per + 1);
-  for (size_t left = n; left > 0;) {
-    Block* b = new_block(pool);
-    const uint32_t k = uint32_t(std::min<size_t>(left, b->nobjs));
-    for (uint32_t w = 0; w < k / 64; ++w) b->alloc[w] = ~uint64_t(0);
-    if (k % 64) b->alloc[k / 64] |= (uint64_t(1) << (k % 64)) - 1;
-    r.first.push_back(b->first);
-    left -= k;
+GcImage::GcImage() : at_(region.image), cur_(N_POOLS) {}
+
+uintptr_t GcImage::add(int pool, size_t bytes) {
+  if (pool >= P_VEC_FIRST) {
+    if (bytes > MAX_CLASS) {
+      const size_t from = mem_.size();
+      mem_.resize(from + large_blocks(bytes) * BLOCK);
+      BlockHdr* h = reinterpret_cast<BlockHdr*>(mem_.data() + from);
+      h->kind = K_LARGE;
+      h->objsize = uint32_t(bytes);
+      h->nobjs = 1;
+      h->first = reinterpret_cast<char*>(at_ + from) + LARGE_HDR;
+      return at_ + from + LARGE_HDR;
+    }
+    pool = vec_class_for16[(bytes + 15) / 16];
   }
-  gc_bytes_since += pool == P_CONS || pool == P_FLOAT ? r.first.size() * (BLOCK / 4) : n * r.size;
-  return r;
+  Cur& c = cur_[size_t(pool)];
+  const auto block = [&] { return reinterpret_cast<Block*>(mem_.data() + c.block); };
+  if (mem_.empty() || c.n == 0 || c.n == block()->nobjs) {
+    c = {mem_.size(), 0};
+    mem_.resize(c.block + BLOCK);
+    block_header(block(), pool, at_ + c.block);
+  }
+  Block* b = block();
+  b->alloc[c.n / 64] |= uint64_t(1) << (c.n % 64);
+  return at_ + c.block + SMALL_HDR + size_t(c.n++) * b->objsize;
+}
+
+template <class F> static void each_image_block(size_t bytes, F&& f) {
+  for (uintptr_t at = region.image, end = at + bytes; at < end;) {
+    BlockHdr* h = reinterpret_cast<BlockHdr*>(at);
+    at += (h->kind == K_LARGE ? large_blocks(h->objsize) : 1) * BLOCK;
+    f(h);
+  }
+}
+
+void gc_adopt_image(size_t bytes) {
+  note_range(region.image, bytes);
+  all_blocks.reserve(all_blocks.size() + 2 * bytes / BLOCK);
+  each_image_block(bytes, [](BlockHdr* h) {
+    all_blocks.insert(reinterpret_cast<uintptr_t>(h));
+    if (h->kind == K_LARGE) large_objects.push_back(h);
+    else pools[h->pool].blocks.push_back(static_cast<Block*>(h));
+  });
+}
+
+void gc_relocate_image(size_t bytes, uintptr_t was, uint64_t nil, uint64_t t) {
+  const uint64_t by = region.at - was, len = region.end - region.at;
+  const auto word = [&](Value& v) {
+    if (v.bits == nil) v = Qnil;
+    else if (v.bits == t) v = Qt;
+    else if (!fixnump(v) && v.bits - was < len) v.bits += by;
+  };
+  const auto object = [&](uint8_t kind, char* p) {
+    switch (kind) {
+      case K_CONS: word(reinterpret_cast<Cons*>(p)->car); word(reinterpret_cast<Cons*>(p)->cdr); return;
+      case K_FLOAT: return;
+      case K_STRING: word(reinterpret_cast<String*>(p)->plist); reinterpret_cast<String*>(p)->data += by; return;
+      case K_SYMBOL: {
+        Symbol* s = reinterpret_cast<Symbol*>(p);
+        for (Value* v : {&s->val, &s->function, &s->plist, &s->name}) word(*v);
+        return;
+      }
+      default: break;
+    }
+    VecLike* x = reinterpret_cast<VecLike*>(p);
+    if (x->type == PVec::Closure) word(static_cast<Closure*>(x)->code);
+    else if (x->type != PVec::Normal && x->type != PVec::Record) return;   // (nothing of Lisp's in it)
+    Value* it = x->type == PVec::Closure ? static_cast<Closure*>(x)->slots() : static_cast<Vector*>(x)->items();
+    for (uint64_t i = 0; i < x->size; ++i) word(it[i]);
+  };
+  each_image_block(bytes, [&](BlockHdr* h) {
+    h->first += by;
+    if (h->kind == K_LARGE) return object(K_VEC, h->first);
+    const Block* b = static_cast<Block*>(h);
+    for (uint32_t w = 0; w < b->nwords; ++w)
+      for (uint64_t m = b->alloc[w] & ~tail_mask(b, w); m; m &= m - 1)
+        object(b->kind, b->first + size_t(w * 64 + uint32_t(std::countr_zero(m))) * b->objsize);
+  });
 }
 
 void* gc_alloc(size_t bytes) { return gc_alloc_pool(P_VEC_FIRST, bytes); }

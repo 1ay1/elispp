@@ -161,7 +161,7 @@ for the second).
 
 `elispp -Q --batch --eval 1` takes about **35 ms** (GNU Emacs: ~40 ms). Like
 Emacs's pdumper, elispp saves the heap after loading the ~117 preloaded files
-and restores it on later starts (`src/dump/pdump.cpp`). The first run builds
+and maps it into place on later starts (`src/dump/pdump.cpp`). The first run builds
 the snapshot (~170 ms). It is stored in
 `$XDG_CACHE_HOME/elispp/loadup-HASH.dump` (default `~/.cache/elispp/`) and
 rebuilt automatically when the binary, the load path, any preloaded file, or

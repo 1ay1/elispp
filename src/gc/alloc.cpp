@@ -6,12 +6,26 @@
 #include "runtime/runtime.hpp"
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <sys/mman.h>
 
 namespace el {
 
+#ifdef sym_nil
+[[gnu::constructor(101)]] static void place_static_symbols() {
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+  void* const want = reinterpret_cast<void*>(STATIC_SYMBOLS_AT);
+  if (mmap(want, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == want) return;
+  std::fprintf(stderr, "elispp: no memory at %p, where nil lives\n", want);
+  std::_Exit(70);
+}
+#else
 alignas(16) Symbol sym_nil;
 alignas(16) Symbol sym_t;
+#endif
 
 Value cons(Value a, Value d) {
   Cons* c = static_cast<Cons*>(fast_alloc(fast_cons_pool));

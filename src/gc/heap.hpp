@@ -91,15 +91,31 @@ void malloc_probe(size_t size);         // alloc.c malloc_probe
 
 enum Pool : uint8_t { P_CONS, P_FLOAT, P_SYMBOL, P_STRING, P_VEC_FIRST };
 void* gc_alloc_pool(int pool_kind, size_t bytes);
-// N objects at once, side by side in blocks of their own: where each of them
-// lies, nothing written there yet (the snapshot's, filled in by many threads).
-struct GcRun {
-  std::vector<char*> first;   // of each block
-  uint32_t per = 1, size = 0;
-  char* at(size_t i) const { return first[i / per] + (i % per) * size; }
+// Where the objects made before any Lisp is loaded lie, and the snapshot after
+// them: one stretch of addresses, asked for where every process can have it.
+// What is made in the same order lies at the same place, a pool's blocks
+// side by side, so the snapshot's pointers, to them and to its own, are right
+// as they are in the file (gc_relocate_image, where the stretch lies elsewhere).
+struct GcRegion { uintptr_t at = 0, image = 0, end = 0; };   // (at 0: there is none)
+const GcRegion& gc_region();
+void gc_base_done();   // what is made from here on lies anywhere
+
+// The blocks of a heap to be, made in MEM to be mapped at gc_region().image.
+class GcImage {
+  uintptr_t at_;
+  std::string mem_;
+  struct Cur { size_t block = 0; uint32_t n = 0; };
+  std::vector<Cur> cur_;
+ public:
+  GcImage();
+  uintptr_t add(int pool_kind, size_t bytes);   // where a new object will be; zeros till it is written
+  char* mem(uintptr_t at) { return mem_.data() + (at - at_); }
+  const std::string& bytes() const { return mem_; }
 };
-GcRun gc_alloc_run(int pool_kind, size_t bytes, size_t n);
-int gc_pool_of(size_t bytes);   // the pool of a vector this long; -1 past the largest
+// The heap has the blocks mapped there from now on.
+void gc_adopt_image(size_t bytes);
+// They were made for other addresses: REGION, NIL and T are what was there then.
+void gc_relocate_image(size_t bytes, uintptr_t region, uint64_t nil, uint64_t t);
 // Every symbol and vector there is, in the order of their blocks: the same at
 // each start, as long as what made them is.
 void gc_each_symbol_and_vector(void (*f)(void* ctx, Value v), void* ctx);

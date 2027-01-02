@@ -150,9 +150,18 @@ inline Subr* xsubr(Value v) { return static_cast<Subr*>(xvec(v)); }
 inline bool integerp(Value v) { return fixnump(v) || bignump(v); }
 inline bool numberp(Value v) { return fixnump(v) || floatp(v) || bignump(v); }
 
-// nil and t live at fixed static addresses so comparisons need no load.
+// nil and t live at fixed addresses so comparisons need no load: where the
+// system lets one choose, the same in every process, as the startup snapshot's
+// other objects are (gc/heap.hpp, GcImage), and short enough for a comparison
+// to hold. (alloc.cpp puts the page there before anything runs.)
+#if defined(__linux__) && __SIZEOF_POINTER__ == 8
+constexpr uintptr_t STATIC_SYMBOLS_AT = 0x20000000;
+#define sym_nil (*reinterpret_cast<::el::Symbol*>(::el::STATIC_SYMBOLS_AT))
+#define sym_t (*reinterpret_cast<::el::Symbol*>(::el::STATIC_SYMBOLS_AT + 128))
+#else
 alignas(16) extern Symbol sym_nil;
 alignas(16) extern Symbol sym_t;
+#endif
 inline Value vnil() { return make_symbol_value(&sym_nil); }
 inline Value vt() { return make_symbol_value(&sym_t); }
 #define Qnil (::el::vnil())

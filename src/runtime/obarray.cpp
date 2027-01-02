@@ -363,9 +363,6 @@ void obarray_set_buckets(Value ob, int bits, const std::vector<uint32_t>& sizes,
   for (size_t i = 0; i < sizes.size(); at += sizes[i++]) o->buckets[i].lend(at, sizes[i]);
 }
 Value make_obarray_object(int bits) { return make_native(PVec::Obarray, new Obarray(bits)); }
-// A symbol object for the restorer: fresh and uninterned (the restorer
-// fills every field).
-Value dump_new_symbol() { return make_symbol_value(alloc_symbol(Qnil)); }
 
 EL_INIT_PRIO(init_obarray_subrs, 10) {
   defvar_lisp("obarray", Vobarray);

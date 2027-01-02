@@ -936,9 +936,10 @@ static bool init() {
   a.imm(R12, Qnil.bits);
   a.imm(R13, Qt.bits);
   a.b(0xFF); a.b(0xE7);     // jmp rdi
-  std::memcpy(arena, a.c.data(), a.c.size());
-  enter = reinterpret_cast<Enter>(reinterpret_cast<void*>(arena));
-  arena_used = (a.c.size() + 15) & ~size_t(15);
+  constexpr size_t from = 16;   // (UBSan reads what is just before a function it calls)
+  std::memcpy(arena + from, a.c.data(), a.c.size());
+  enter = reinterpret_cast<Enter>(reinterpret_cast<void*>(arena + from));
+  arena_used = (from + a.c.size() + 15) & ~size_t(15);
   return ok = true;
 }
 
