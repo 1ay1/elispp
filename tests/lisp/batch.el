@@ -54,6 +54,14 @@
       (nreverse out))))
 (let (out) (dotimes (s 40) (push (bt-edits (+ 7 (* 31 s)) t) out)) out)
 (let (out) (dotimes (s 40) (push (bt-edits (+ 5 (* 37 s)) nil) out)) out)
+;; the last change comes to nothing (what came went again): redone, point is still there
+(with-temp-buffer
+  (dotimes (_ 90) (insert "abcdefgh\n")) (buffer-enable-undo) (setq buffer-undo-list nil)
+  (let ((p (point-max)) out)
+    (dotimes (_ 80) (setq p (- p 9)) (goto-char p) (delete-char 1) (insert "zz"))
+    (goto-char 20) (insert "new") (delete-region 20 23)
+    (dotimes (_ 3) (bt-undo) (push (point) out))
+    (list out (md5 (buffer-string)))))
 ;; every match replaced, and that undone: as it was, markers too (which GNU Emacs leaves where `replace-match' put them)
 (let (out)
   (dotimes (s 150)

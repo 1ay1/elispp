@@ -107,12 +107,16 @@ struct Ctx {
   mutable Value run_prop = Qnil;
   mutable int ascii_swf[128];
   mutable bool ascii_valid = false;
+  mutable const unsigned char* kinds = nullptr;   // (fill_ascii's)
   void invalidate_caches() const { run_lo = 1; run_hi = 0; ascii_valid = false; text = b->text.view(); }
   Value prop_at(int64_t pos) const {
     int64_t off = pos - 1;
     if (off < run_lo || off >= run_hi) [[unlikely]] {
       int64_t i = b->props.index_at(off);
-      if (i < 0) { run_lo = off; run_hi = off + 1; run_prop = Qnil; }
+      if (i < 0) {
+        const size_t next = b->props.runs.first_end_after(off);
+        run_lo = off; run_hi = next < b->props.runs.size() ? b->props.runs[next].start : INT64_MAX; run_prop = Qnil;
+      }
       else {
         const auto& r = b->props.runs[size_t(i)];
         run_lo = r.start; run_hi = r.end;
@@ -137,18 +141,21 @@ struct Ctx {
       Value table = Qnil, std = Qnil;
       uint64_t writes = ~uint64_t(0);
       int codes[128];
+      unsigned char kinds[256];
       Shared() { staticpro(&table); staticpro(&std); }   // rooted: an address is never reused under us
     };
     static Shared sh;
     const Value t = char_table_p(b->syntax_table) ? b->syntax_table : Qnil;
     const Value st = standard_syntax_table();
     if (!(sh.table == t) || !(sh.std == st) || sh.writes != char_table_writes) {
-      for (int i = 0; i < 128; ++i) sh.codes[i] = entry_code(syntax_entry_of(i));
+      std::memset(sh.kinds, kAny, sizeof sh.kinds);
+      for (int i = 0; i < 128; ++i) sh.kinds[i] = kind_of(sh.codes[i] = entry_code(syntax_entry_of(i)));
       sh.table = t;
       sh.std = st;
       sh.writes = char_table_writes;
     }
     std::memcpy(ascii_swf, sh.codes, sizeof ascii_swf);
+    kinds = sh.kinds;
     ascii_valid = true;
   }
   static int entry_code(Value e) { return consp(e) && fixnump(XCAR(e)) ? int(xfixnum(XCAR(e))) : Swhitespace; }
@@ -170,6 +177,68 @@ struct Ctx {
     return plain_swf(c);
   }
   int SYN(int64_t pos) const { return SWF(pos) & 0xff; }
+
+  // What a scan has to look at, by where it is; any other character leaves it as
+  // it was, and is passed over with no more than a look at its kind.
+  enum Kind : unsigned char {
+    kWord = 1,       // of a word or a symbol
+    kCode = 2,       // going forward, outside of strings and comments
+    kInString = 4,
+    kInComment = 8,
+    kBack = 16,      // going backward, outside
+    kAny = 0xFE,     // not ASCII: all of them
+  };
+  static unsigned char kind_of(int f) {
+    const int code = f & 0xff;
+    const bool word = code == Sword || code == Ssymbol, escape = code == Sescape || code == Scharquote;
+    const bool still = (word || code == Swhitespace || code == Spunct) && !PREFIX(f);
+    int k = word ? kWord : 0;
+    if (!(still || (code == Sendcomment && !PREFIX(f))) || COMSTART_FIRST(f)) k |= kCode;
+    if (escape || code == Sstring || code == Sstring_fence) k |= kInString;
+    if (escape || code == Sendcomment || code == Scomment || code == Scomment_fence || COMSTARTEND_FIRST(f)) k |= kInComment;
+    if (!still || COMEND_SECOND(f)) k |= kBack;
+    return static_cast<unsigned char>(k);
+  }
+  // The first place from FROM, before END, that a scan for WHAT has to look at; END; or
+  // where the properties of the text say what its syntax is, or are not known yet.
+  int64_t skip(int64_t from, int64_t end, Kind what) const {
+    if (!ascii_valid) [[unlikely]] fill_ascii();
+    if (lookup_props) end = std::min(end, done);
+    while (from < end) {
+      int64_t to = end;
+      if (lookup_props && !b->props.empty()) {
+        if (!nilp(prop_at(from))) return from;
+        if (run_hi < to) to = run_hi + 1;
+      }
+      const int64_t at = text.stretch(size_t(from - 1), [&](const auto* t, size_t, size_t stop) {
+        size_t i = size_t(from - 1);
+        const size_t n = std::min(stop, size_t(to - 1));
+        while (i < n && !(kind(t[i]) & what)) ++i;
+        return int64_t(i) + 1;
+      });
+      if (at == from) return from;
+      from = at;
+      if (from < to && kind(text[size_t(from - 1)]) & what) return from;
+    }
+    return from;
+  }
+  // The same going backward: the characters from there up to FROM are passed over.
+  int64_t skip_back(int64_t from, int64_t stop, Kind what) const {
+    if (!ascii_valid) [[unlikely]] fill_ascii();
+    const auto escapes = [&](int64_t p) { const int c = SYN(p); return c == Sescape || c == Scharquote; };
+    const int64_t was = from;
+    while (from > stop && from - 1 < done) {
+      if (kind(text[size_t(from - 2)]) & what) break;
+      if (lookup_props && !b->props.empty() && !nilp(prop_at(from - 1))) break;
+      --from;
+    }
+    return from < was && from > stop && escapes(from - 1) ? from + 1 : from;   // (it says what the one after it is)
+  }
+  bool word_at(int64_t pos) const { return kind(text[size_t(pos - 1)]) & kWord; }   // (of one passed over)
+  template <class C> unsigned char kind(C c) const {
+    if constexpr (sizeof(C) == 1) return kinds[static_cast<unsigned char>(c)];
+    else return c < 128 ? kinds[c] : static_cast<unsigned char>(kAny);
+  }
   int64_t MATCH(int64_t pos) const {
     Value e = syntax_entry_of(FETCH(pos));
     if (lookup_props) {
@@ -213,21 +282,39 @@ struct Ctx {
   Value scan_lists(int64_t from0, int64_t count, int64_t depth, bool sexpflag);
 };
 
-// find_defun_start with open-paren-in-column-0-is-defun-start nil (the
-// default since Emacs 27 for syntax-ppss): the beginning of the
-// accessible region is the safe place.
-static int64_t find_defun_start(Ctx& c, int64_t pos) {
-  Value v = find_symbol_value(Q<"open-paren-in-column-0-is-defun-start">);
-  if (nilp(v) || v == Qunbound) return c.BEGV();
-  // Back up to an open paren in column 0.
-  int64_t p = pos;
-  while (p > c.BEGV()) {
-    // Go to the start of the previous line.
-    --p;
-    while (p > c.BEGV() && c.FETCH(p - 1) != '\n') --p;
-    if (p < pos && c.SYN(p) == Sopen) return p;
+// syntax.c find_defun_start: a place before POS, not too far, that is outside of
+// every string and comment or where the one POS is in begins.
+struct DefunStart {
+  int64_t buffer = -1, modiff = 0, begv = 0, pos = 0, value = 0;   // (the buffer's serial: it may be gone)
+};
+static DefunStart g_start;
+static int64_t find_defun_start(const Ctx& c, int64_t pos) {
+  BufferObj* b = c.b;
+  if (g_start.buffer == int64_t(b->serial) && pos <= g_start.pos + 1000 && pos >= g_start.value && b->begv == g_start.begv &&
+      b->modiff == g_start.modiff)
+    return g_start.value;
+  const auto truthy = [](Value v) { return !nilp(v) && !(v == Qunbound); };
+  int64_t at = c.BEGV();
+  if (truthy(find_symbol_value(Q<"comment-use-syntax-ppss">)) && !nilp(xsymbol(Q<"syntax-ppss">)->function)) {
+    const int64_t opoint = b->pt, modiffs = b->chars_modiff;
+    const Value ppss = funcall_lisp(Q<"syntax-ppss">, {make_fixnum(pos)});
+    if (modiffs != b->chars_modiff) error("syntax-ppss modified the buffer!");
+    b->pt = opoint;
+    c.invalidate_caches();
+    if (c.lookup_props) c.read_done();
+    Value l = ppss;
+    for (int k = 0; k < 8 && consp(l); ++k) l = XCDR(l);
+    at = consp(l) && fixnump(XCAR(l)) ? xfixnum(XCAR(l)) : pos;
+  } else if (truthy(find_symbol_value(Q<"open-paren-in-column-0-is-defun-start">))) {
+    // back to an open paren at the beginning of a line
+    for (at = pos;;) {
+      while (at > c.BEGV() && c.FETCH(at - 1) != '\n') --at;
+      if (at <= c.BEGV() || c.SYN(at) == Sopen) break;
+      --at;
+    }
   }
-  return c.BEGV();
+  g_start = {int64_t(b->serial), b->modiff, b->begv, pos, at};
+  return at;
 }
 
 struct lisp_parse_state {
@@ -391,7 +478,7 @@ bool Ctx::back_comment(int64_t from, int64_t stop, bool comnested, int comstyle,
         // Assume a defun-start point is outside of strings.
         {
           Value v = find_symbol_value(Q<"open-paren-in-column-0-is-defun-start">);
-          if (!nilp(v) && !(v == Qunbound) && (from == stop || FETCH(from - 1) == '\n')) {
+          if (!nilp(v) && !(v == Qunbound) && nilp(find_symbol_value(Q<"comment-use-syntax-ppss">)) && (from == stop || FETCH(from - 1) == '\n')) {
             defun_start = from;
             from = stop;   // Break out of the loop.
           }
@@ -421,14 +508,18 @@ lossage: {
   lisp_parse_state state;
   bool adjusted = true;
   // If we did not already find the defun start, find it now.
-  if (defun_start == 0) defun_start = find_defun_start(*this, comment_end);
+  if (defun_start == 0) {
+    defun_start = find_defun_start(*this, comment_end);
+    adjusted = defun_start > BEGV();
+  }
   do {
     state = lisp_parse_state{};
     scan_sexps_forward(*this, &state, defun_start, comment_end, INT64_MIN, false, 0);
     defun_start = comment_end;
     if (!adjusted) {
       adjusted = true;
-      find_defun_start(*this, comment_end);
+      if (consp(state.levelstarts)) g_start.value = xfixnum(XCAR(state.levelstarts));
+      else if (state.thislevelstart >= 0) g_start.value = state.thislevelstart;
     }
     if (state.incomment == (comnested ? 1 : -1) && state.comstyle == comstyle)
       from = state.comstr_start;
@@ -474,6 +565,12 @@ bool Ctx::forw_comment(int64_t from, int64_t stop, int64_t nesting, int style, i
                              ? syntax
                              : Smax;
       return false;
+    }
+    if (const int64_t on = skip(from, stop, kInComment); on > from) {
+      from = on;
+      syntax = SWF(from - 1);
+      code = syntax & 0xff;
+      continue;
     }
     c = FETCH(from);
     prev_syntax = syntax;
@@ -556,6 +653,12 @@ Value Ctx::scan_lists(int64_t from0, int64_t count, int64_t depth, bool sexpflag
     while (from < stop) {
       bool comstart_first, prefix;
       int syntax, other_syntax;
+      if (depth || !sexpflag)
+        if (const int64_t on = skip(from, stop, kCode); on > from) {
+          from = on;
+          if (depth == min_depth) last_good = from - 1;
+          continue;
+        }
       c = FETCH(from);
       syntax = SWF(from);
       code = syntax_multibyte(from, multibyte_symbol_p);
@@ -649,6 +752,7 @@ Value Ctx::scan_lists(int64_t from0, int64_t count, int64_t depth, bool sexpflag
           stringterm = FETCH(temp_pos);
           while (true) {
             int c_code;
+            from = skip(from, stop, kInString);
             if (from >= stop) goto lose;
             c = FETCH(from);
             c_code = syntax_multibyte(from, multibyte_symbol_p);
@@ -678,6 +782,12 @@ Value Ctx::scan_lists(int64_t from0, int64_t count, int64_t depth, bool sexpflag
   while (count < 0) {
     while (from > stop) {
       int syntax;
+      if (depth || !sexpflag)
+        if (const int64_t on = skip_back(from, stop, kBack); on < from) {
+          from = on;
+          if (depth == min_depth) last_good = from;
+          continue;
+        }
       --from;
       c = FETCH(from);
       syntax = SWF(from);
@@ -903,6 +1013,32 @@ static void scan_sexps_forward(Ctx& c, lisp_parse_state* state, int64_t from, in
   }
 
   while (from < end) {
+    if (!stopbefore)
+      if (const int64_t on = c.skip(from, end, Ctx::kCode); on > from) {
+        // of what was passed over, only where the last word began is told
+        int64_t word = on;
+        while (word > from && !c.word_at(word - 1)) --word;
+        const bool inside = word == on;   // (it may go on)
+        if (word > from) {
+          while (word > from && c.word_at(word - 1)) --word;
+          curlevel->last = word;
+          if (inside) {   // (then the one before it is the last that is over)
+            int64_t w = word;
+            while (w > from && !c.word_at(w - 1)) --w;
+            if (w > from) {
+              while (w > from && c.word_at(w - 1)) --w;
+              curlevel->prev = w;
+            }
+          } else {
+            curlevel->prev = word;
+          }
+        }
+        from = on;
+        prev_from = from - 1;
+        prev_from_syntax = c.SWF(prev_from);
+        if (inside) goto symstarted;
+        continue;
+      }
     INC_FROM();
 
     if (from < end && in_2char_comment_start(c, state, prev_from_syntax, prev_from, from)) {
@@ -1021,6 +1157,11 @@ static void scan_sexps_forward(Ctx& c, lisp_parse_state* state, int64_t from, in
         while (true) {
           int ch;
           int c_code;
+          if (const int64_t on = c.skip(from, end, Ctx::kInString); on > from) {
+            from = on;
+            prev_from = from - 1;
+            prev_from_syntax = c.SWF(prev_from);
+          }
           if (from >= end) goto done;
           ch = c.FETCH(from);
           c_code = c.SYN(from);

@@ -255,6 +255,8 @@ void Changes::record() {
   std::stable_sort(in.begin(), in.end(), [](const In& x, const In& y) { return x.change < y.change; });
   record_many_begin(b_, all_[down_ ? all_.size() - 1 : 0].at);
   Value l = find_symbol_value(Q<"buffer-undo-list">);
+  // (one that came to nothing has no entry; where it was is still where undoing this leaves point)
+  if (const One& c = all_[down_ ? all_.size() - 1 : 0]; c.gone == 0 && c.size() == 0 && consp(l) && !fixnump(XCAR(l))) l = cons(make_fixnum(c.at), l);
   for (size_t k = 0; k < all_.size(); ++k) {
     const size_t i = down_ ? all_.size() - 1 - k : k;
     const One& c = all_[i];
