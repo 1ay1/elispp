@@ -41,6 +41,8 @@ struct Regex::Look {
 struct Regex::CharSet {
   std::vector<std::pair<int64_t, int64_t>> ranges;
   uint32_t classes = 0;   // bitmask of [:class:]
+  uint64_t ascii[2] = {};   // the ASCII characters in it, whatever the buffer's tables say (settle)
+  void settle();
   bool test(int64_t c, bool fold) const;
 };
 
@@ -116,8 +118,20 @@ static bool class_test(uint32_t cl, int64_t c) {
   return false;
 }
 
+// The classes whose ASCII members a buffer's syntax or case table decides.
+constexpr uint32_t kTableClasses = C_SPACE | C_WORD | C_UPPER | C_LOWER;
+
+void Regex::CharSet::settle() {
+  for (auto& [lo, hi] : ranges)
+    for (int64_t c = std::max<int64_t>(lo, 0); c <= std::min<int64_t>(hi, 127); ++c) ascii[c >> 6] |= uint64_t(1) << (c & 63);
+  if (const uint32_t fixed = classes & ~kTableClasses)
+    for (int64_t c = 0; c < 128; ++c)
+      if (class_test(fixed, c)) ascii[c >> 6] |= uint64_t(1) << (c & 63);
+}
+
 bool Regex::CharSet::test(int64_t c, bool fold) const {
   auto in = [&](int64_t x) {
+    if (x >= 0 && x < 128) return ((ascii[x >> 6] >> (x & 63)) & 1) != 0 || ((classes & kTableClasses) && class_test(classes & kTableClasses, x));
     for (auto& [lo, hi] : ranges) if (x >= lo && x <= hi) return true;
     return classes && class_test(classes, x);
   };
@@ -134,6 +148,38 @@ bool Regex::CharSet::test(int64_t c, bool fold) const {
 }
 
 [[noreturn]] static void bad(const char* msg) { xsignal1(Qinvalid_regexp, make_string_auto(msg)); }
+
+// The case table patterns are folded by, for the characters under 256: one for
+// all patterns (each worked it out for itself: most of what its first match cost).
+struct Folding {
+  const void* table = reinterpret_cast<const void*>(1);
+  uint64_t gcs = ~0ULL;   // (after a collection another table may be where it was)
+  uint64_t gen = 0;       // counts the foldings there were: what is made of one holds while this does
+  int64_t canon[256] = {};
+  uint64_t same[256][4];   // by canonical form: the characters that have it
+  uint64_t beyond[4];      // those whose canonical form is no such character
+};
+static const Folding& folding() {
+  extern int64_t canon_char(int64_t);
+  extern const void* canon_table_id();
+  static Folding f;
+  if (const void* id = canon_table_id(); f.table != id || f.gcs != gc_count) {
+    f.table = id;
+    f.gcs = gc_count;
+    bool other = f.gen == 0;
+    for (int c = 0; c < 256; ++c)
+      if (const int64_t k = canon_char(c); f.canon[c] != k) f.canon[c] = k, other = true;
+    if (!other) return f;
+    ++f.gen;
+    std::fill_n(&f.same[0][0], 256 * 4, 0);
+    std::fill_n(f.beyond, 4, 0);
+    for (int c = 0; c < 256; ++c) {
+      const int64_t k = f.canon[c];
+      (k >= 0 && k < 256 ? f.same[k] : f.beyond)[c >> 6] |= uint64_t(1) << (c & 63);
+    }
+  }
+  return f;
+}
 
 // ------------------------------------------------------------ compiler
 struct RegexCompiler {
@@ -158,33 +204,45 @@ struct RegexCompiler {
     }
     if (!top && !at2('\\', ')')) bad("Unmatched ( or \\(");
     if (branches.size() == 1) return std::move(branches[0]);
-    // Build right-nested alternation.
-    Prog out = std::move(branches.back());
-    for (size_t k = branches.size() - 1; k-- > 0;) {
-      Prog& b = branches[k];
-      Prog n;
-      n.push_back({SPLIT, 1, int32_t(b.size()) + 2});
-      relocate_append(n, b, 1);
-      n.push_back({JMP, int32_t(out.size()) + 1, 0});
-      relocate_append(n, out, int32_t(n.size()));
-      out = std::move(n);
+    // each but the last: SPLIT to it or past it, and a JMP over all the rest
+    size_t rest = branches.back().size();
+    for (size_t k = 0; k + 1 < branches.size(); ++k) rest += branches[k].size() + 2;
+    Prog out;
+    out.reserve(rest);
+    for (size_t k = 0; k + 1 < branches.size(); ++k) {
+      const Prog& b = branches[k];
+      rest -= b.size() + 2;
+      out.push_back({SPLIT, 1, int32_t(b.size()) + 2});
+      out.insert(out.end(), b.begin(), b.end());
+      out.push_back({JMP, int32_t(rest) + 1, 0});
     }
+    out.insert(out.end(), branches.back().begin(), branches.back().end());
     return out;
   }
 
-  // Append `src` (with relative jump targets) into `dst` at offset `base`.
-  // Jump targets inside programs are relative offsets from the instruction.
-  static void relocate_append(Prog& dst, const Prog& src, int32_t) { dst.insert(dst.end(), src.begin(), src.end()); }
+  // Does what is at K repeat the atom before it?
+  bool postfix_at(size_t k) const {
+    return k < p.size() && (p[k] == '*' || p[k] == '+' || p[k] == '?' || (p[k] == '\\' && k + 1 < p.size() && p[k + 1] == '{'));
+  }
 
+  // Jumps inside programs are relative to the instruction, so programs are
+  // put one after another as they are.
   Prog seq() {
     Prog out;
+    out.reserve(16);
     bool start = true;    // laststart unset: postfix operators are literal
     bool begline = true;  // at_begline_loc_p: ^ is an anchor here
     while (i < p.size()) {
       if (at2('\\', '|') || at2('\\', ')')) break;
-      size_t atom_start = out.size();
-      Prog atom;
       int64_t c = p[i];
+      // most of a pattern: a character that is itself, once
+      if (c != '\\' && c != '[' && c != '.' && c != '^' && c != '$' && c != '*' && c != '+' && c != '?' && !postfix_at(i + 1)) {
+        out.push_back({CHAR, int32_t(c)});
+        ++i;
+        start = begline = false;
+        continue;
+      }
+      Prog atom;
       if (c == '^' && begline) {
         ++i;
         atom.push_back({BOL});
@@ -217,7 +275,6 @@ struct RegexCompiler {
       }
       else if (!parse_atom(atom)) break;
       start = false;
-      (void)atom_start;
       // Postfix operators.
       for (;;) {
         if (at('*') || at('+') || at('?')) {
@@ -490,6 +547,7 @@ struct RegexCompiler {
       }
       cs.ranges.push_back({c, c});
     }
+    cs.settle();
     re.sets_.push_back(std::move(cs));
     out.push_back({neg ? NSET : SET, int32_t(re.sets_.size() - 1)});
   }
@@ -555,17 +613,30 @@ static std::vector<int64_t> substitute_spaces(const std::vector<int64_t>& p, con
 }
 
 std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
-  static std::unordered_map<std::string, std::shared_ptr<Regex>> cache[2];
-  std::string key(xstring(pattern)->sv());
-  key.push_back(xstring(pattern)->multibyte() ? 'M' : 'U');   // same bytes, different chars
+  using Cache = std::unordered_map<std::string, std::shared_ptr<Regex>>;
+  static Cache cache[2];
+  const String* ps = xstring(pattern);
+  const std::string_view pv = ps->sv();
+  const char kind = ps->multibyte() ? 'M' : 'U';   // same bytes, different chars
   Value wsv = find_symbol_value(Q<"search-spaces-regexp">);
-  bool ws = stringp(wsv) && key.find(' ') != std::string::npos;
+  bool ws = stringp(wsv) && pv.find(' ') != std::string_view::npos;
+  // The patterns asked for over and over are the same strings: where one was
+  // found last time is looked at first, and compared, not copied and hashed.
+  static const Cache::value_type* recent[2][1024];
+  const auto at = reinterpret_cast<uintptr_t>(pv.data());
+  const Cache::value_type*& last = recent[fold ? 1 : 0][((at >> 3) ^ (at >> 13) ^ pv.size()) & 1023];
+  if (!ws && last && last->first.size() == pv.size() + 1 && last->first.back() == kind && last->first.starts_with(pv)) return last->second;
+  std::string key(pv);
+  key.push_back(kind);
   if (ws) {
     key.push_back('\0');
     key.append(xstring(wsv)->sv());
   }
   auto& c = cache[fold ? 1 : 0];
-  if (auto it = c.find(key); it != c.end()) return it->second;
+  if (auto it = c.find(key); it != c.end()) {
+    if (!ws) last = &*it;
+    return it->second;
+  }
   auto re = std::make_shared<Regex>();
   re->fold_ = fold;
   std::vector<int64_t> chars = string_to_chars(pattern);
@@ -581,8 +652,12 @@ std::shared_ptr<Regex> Regex::compile(Value pattern, bool fold) {
   re->anchored_start_ = !re->prog_.empty() && re->prog_[0].op == BUFBEG;
   re->anchored_point_ = !re->prog_.empty() && re->prog_[0].op == POINT;
   re->compute_fastmap();
-  if (c.size() > 4096) c.clear();
-  c.emplace(std::move(key), re);
+  if (c.size() > 4096) {
+    c.clear();
+    std::fill_n(recent[fold ? 1 : 0], 1024, nullptr);
+  }
+  const auto put = c.emplace(std::move(key), re).first;
+  if (!ws) last = &*put;
   return re;
 }
 
@@ -630,9 +705,12 @@ bool Regex::match_at(const Subject& s, int64_t start, int64_t limit, std::vector
   bool posix = regex_posix_mode, found = false;
   int64_t best_end = -1;
   const auto& text = s.text;
+  const Folding* const fd = fold_ ? &folding() : nullptr;
   auto eqc = [&](int64_t a, int64_t b) {
     extern int64_t canon_char(int64_t);
-    return a == b || (fold_ && canon_char(a) == canon_char(b));
+    if (a == b) return true;
+    if (!fd) return false;
+    return (uint64_t(a) < 256 ? fd->canon[a] : canon_char(a)) == (uint64_t(b) < 256 ? fd->canon[b] : canon_char(b));
   };
   int64_t steps = 0;
   while (!stack.empty()) {
@@ -870,22 +948,13 @@ int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64
     // Folded: a char may start a match if its canonical form does. The
     // canon table is the current buffer's; the folded map is cached per
     // table (rebuilt only when a buffer with another table searches).
-    extern int64_t canon_char(int64_t);
-    extern const void* canon_table_id();
-    if (fold_table_ != canon_table_id()) {
-      fold_table_ = canon_table_id();
-      uint64_t canon_set[4] = {};
-      for (int c = 0; c < 256; ++c)
-        if ((fast_lo_[c >> 6] >> (c & 63)) & 1) {
-          const int64_t k = canon_char(c);
-          if (k < 256) canon_set[k >> 6] |= uint64_t(1) << (k & 63);
-        }
-      for (int c = 0; c < 256; ++c) {
-        const int64_t k = canon_char(c);
-        const bool in = k < 256 ? ((canon_set[k >> 6] >> (k & 63)) & 1) != 0 : true;
-        if (in || ((fast_lo_[c >> 6] >> (c & 63)) & 1)) fold_lo_[c >> 6] |= uint64_t(1) << (c & 63);
-        else fold_lo_[c >> 6] &= ~(uint64_t(1) << (c & 63));
-      }
+    if (const Folding& f = folding(); fold_gen_ != f.gen) {
+      fold_gen_ = f.gen;
+      for (int w = 0; w < 4; ++w) fold_lo_[w] = fast_lo_[w] | f.beyond[w];
+      for (int w = 0; w < 4; ++w)
+        for (uint64_t m = fast_lo_[w]; m != 0; m &= m - 1)
+          if (const int64_t k = f.canon[w * 64 + std::countr_zero(m)]; k >= 0 && k < 256)
+            for (int j = 0; j < 4; ++j) fold_lo_[j] |= f.same[k][j];
     }
   }
   const uint64_t* lo = fold_ ? fold_lo_ : fast_lo_;
@@ -907,14 +976,12 @@ int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64
       if (lit2_ < 256) sec[lit2_ >> 6] |= uint64_t(1) << (lit2_ & 63);
     } else if (use2) {
       extern int64_t canon_char(int64_t);
-      extern const void* canon_table_id();
-      if (second_table_ != canon_table_id()) {
-        second_table_ = canon_table_id();
+      if (const Folding& f = folding(); second_gen_ != f.gen) {
+        second_gen_ = f.gen;
         const int64_t want = canon_char(lit2_);
-        for (int c = 0; c < 256; ++c) {
-          if (c == lit2_ || canon_char(c) == want) second_lo_[c >> 6] |= uint64_t(1) << (c & 63);
-          else second_lo_[c >> 6] &= ~(uint64_t(1) << (c & 63));
-        }
+        for (int w = 0; w < 4; ++w) second_lo_[w] = 0;
+        for (int c = 0; c < 256; ++c)
+          if (c == lit2_ || f.canon[c] == want) second_lo_[c >> 6] |= uint64_t(1) << (c & 63);
       }
       for (int w = 0; w < 4; ++w) sec[w] = second_lo_[w];
     }
@@ -937,7 +1004,7 @@ int64_t Regex::search(const Subject& s, int64_t start, int64_t last_start, int64
       return k;
     };
     char32_t few[4] = {}, few2[4] = {};
-    const int nfirst = few_of(lo, few);
+    const int nfirst = end - start >= 32 ? few_of(lo, few) : 5;   // (a short text has no such block)
     const bool skip = nfirst <= 4 && (nfirst >= 1 || high);
     const bool pairs = skip && use2 && few_of(sec, few2) <= 4;
     const uint32_t other = high ? 1 : 0;

@@ -67,9 +67,9 @@ class Regex {
   bool high_char_ = false;     // a literal char >= 256 can start a match
   int32_t lit2_ = -1;          // the second character, when a match begins with two literal ones
   mutable uint64_t second_lo_[4] = {};        // the chars < 256 that fold to it
-  mutable const void* second_table_ = reinterpret_cast<const void*>(1);
-  mutable uint64_t fold_lo_[4] = {};          // fast_lo_ closed under the canon table
-  mutable const void* fold_table_ = reinterpret_cast<const void*>(1);  // ... of this case table (1: none yet)
+  mutable uint64_t second_gen_ = 0;           // ... as folded then (0: not yet)
+  mutable uint64_t fold_lo_[4] = {};          // fast_lo_ closed under the case table
+  mutable uint64_t fold_gen_ = 0;             // ... as folded then (0: not yet)
   void compute_fastmap();
   int64_t match_any(const Subject& s, int64_t start, int64_t last_start, int64_t limit,
                     std::vector<int64_t>& groups) const;

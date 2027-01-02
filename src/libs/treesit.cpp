@@ -907,12 +907,15 @@ static bool parse_in_background(Value parser) {
 }
 
 // A tree to answer with while a big text's first parse is still on its way: of
-// the text's opening, which takes a few ms and is what a file just opened shows.
+// the text's opening lines, which takes a ms or two and is what a file just opened shows.
 // What is asked of the rest finds nothing; the real tree replaces it.
 static void stand_in(TsParserObj* p) {
   if (p->tree) return;
   const std::string_view text = p->background && p->background->text ? std::string_view(*p->background->text) : std::string_view{};
   size_t n = std::min<size_t>(text.size(), 32768);
+  // (more lines than a window has, and a third again: `treesit-background-head')
+  for (size_t at = 0, lines = 0; (at = text.find('\n', at)) < n; ++at)
+    if (++lines == 200) { n = at + 1; break; }
   if (n < text.size()) {
     if (const size_t nl = text.rfind('\n', n); nl != std::string_view::npos) n = nl + 1;
     while (n > 0 && (uint8_t(text[n]) & 0xC0) == 0x80) --n;
