@@ -879,6 +879,7 @@ EL_INIT(init_load) {
         bool cookie_lex = false, cookie_dyn = false;
         Value line = call(Q<"buffer-substring-no-properties">,
                           {make_fixnum(b->begv), make_fixnum(std::min(b->zv, b->begv + 400))});
+        const GcRoot held(line);
         Reader r(xstring(line)->sv(), true);
         int cookie = r.lexical_cookie_kind();
         cookie_lex = cookie == 1;

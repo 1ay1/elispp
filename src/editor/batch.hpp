@@ -38,6 +38,11 @@ class Changes {
   [[nodiscard]] size_t size() const { return all_.size(); }
   [[nodiscard]] int64_t grown() const { return grown_; }
 
+  // Would undoing them lose an overlay that undoing each by itself keeps? (One that goes
+  // when it is empty, in a stretch where things came and went by turns: all that came
+  // is taken out of there at once, and it is empty then.)
+  [[nodiscard]] bool loses() const;
+
   // All of them made, hooks run once around them; point goes to POINT (0: it
   // stays by the text it was at). False: nothing was, a hook changed the text.
   bool make(int64_t point);
@@ -47,6 +52,7 @@ class Changes {
   struct One {
     int64_t at, gone;
     size_t from, to, span, span_to;
+    bool in = false, mixed = false;   // something was put in; and then more came or went
     [[nodiscard]] int64_t size() const { return int64_t(to - from); }
   };
   struct Span { size_t from, to; Value plist; };   // the properties of [from, to) of the pool

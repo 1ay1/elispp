@@ -651,6 +651,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
   if (mb_props) {
     // coding.c produce_charset: each run carries (charset NAME).
     int64_t len = xstring(r)->size;
+    const NoGc still;
     PropList pl;
     for (const CharsetRun& run : runs)
       if (run.from < run.to) pl.modify(len, run.from, run.to, list2(Q<"charset">, run.charset), 0);
@@ -659,6 +660,7 @@ static Value decode_bytes_raw(std::string_view raw, Coding& cs, Value* used, std
   if (latin_props) {
     // Like Emacs: decoded non-ASCII runs carry (charset iso-8859-1).
     std::vector<int64_t> chars = string_to_chars(r);
+    const NoGc still;
     PropList pl;
     for (int64_t i = 0; i < int64_t(chars.size());) {
       if (chars[size_t(i)] < 0x80) { ++i; continue; }

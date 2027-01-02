@@ -65,6 +65,14 @@ extern uint64_t gc_threshold;
 extern uint64_t gc_bytes_since;
 extern uint64_t gc_count;
 extern bool gc_inhibit;
+// No collection while one of these is: for values kept where the collector
+// doesn't look (a vector's, a run list's own memory).
+struct NoGc {
+  bool was = gc_inhibit;
+  NoGc() { gc_inhibit = true; }
+  ~NoGc() { gc_inhibit = was; }
+  NoGc(const NoGc&) = delete;
+};
 // Idle collection: with gc_defer_to_idle set, allocation only collects past
 // a hard ceiling; the host calls gc_idle_point() when Lisp waits for input
 // (after the frame is published), which collects if the soft threshold was

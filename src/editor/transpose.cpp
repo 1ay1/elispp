@@ -1,4 +1,5 @@
 // editor/transpose.cpp — transpose-regions (editfns.c Ftranspose_regions).
+#include <optional>
 #include <algorithm>
 #include "editor/buffer.hpp"
 #include "editor/insdel.hpp"
@@ -14,6 +15,7 @@ static Value region_text(BufferObj* b, int64_t from, int64_t to) {
   std::vector<int64_t> cs;
   for (int64_t i = from; i < to; ++i) cs.push_back(int64_t(b->text[size_t(i - 1)]));
   Value s = chars_to_string(cs);
+  const NoGc still;
   if (!b->props.empty()) set_string_props(s, b->props.slice(from - 1, to - 1));
   return s;
 }
@@ -46,6 +48,7 @@ EL_INIT(init_transpose) {
     int64_t len_mid = start2 - end1;
 
     modify_begin(b, start1, end2);
+    std::optional<NoGc> still(std::in_place);   // (P1, P2 and PM hold what is on its way)
     PropList p1 = b->props.slice(start1 - 1, end1 - 1);
     PropList p2 = b->props.slice(start2 - 1, end2 - 1);
     PropList pm;
@@ -76,6 +79,7 @@ EL_INIT(init_transpose) {
       if (!p1.empty()) b->props.graft(tlen, p1, end2 - 1 - len1);
       if (!p2.empty()) b->props.graft(tlen, p2, start1 - 1);
     }
+    still.reset();
 
     if (!leave_markers || nilp(*leave_markers)) {
       int64_t amt1 = len2 + len_mid, amt2 = len1 + len_mid, diff = len2 - len1;

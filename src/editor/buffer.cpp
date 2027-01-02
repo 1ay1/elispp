@@ -147,7 +147,7 @@ static Value text_to_string(const BufferObj* b, int64_t from, int64_t to, bool p
     b->text.each(at, n, [&](const char32_t* t, size_t k) { o = chars_encode(t, k, o); });
   }
   if (props && !b->props.empty()) {
-    GcRoot keep(s);
+    const NoGc still;
     set_string_props(s, b->props.slice(from - 1, to - 1));
   }
   return s;

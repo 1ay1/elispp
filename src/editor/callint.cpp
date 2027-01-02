@@ -130,7 +130,7 @@ static Value call_interactively(Value function, Value record_flag, Value keys) {
       record_history(function, values);
     }
     restore_commands();
-    std::vector<Value> v;
+    GcVec v;
     for (Value l = args; consp(l); l = XCDR(l)) v.push_back(XCAR(l));
     return funcall_vec(function, v);
   }
@@ -160,7 +160,7 @@ static Value call_interactively(Value function, Value record_flag, Value keys) {
     }
   }
 
-  std::vector<Value> args, visargs;
+  GcVec args, visargs;
   std::vector<int> varies;   // 1: point, 2: mark, 3/4: region beg/end
   bool arg_from_tty = false;
   size_t next_event = 0;
@@ -173,7 +173,8 @@ static Value call_interactively(Value function, Value record_flag, Value keys) {
     std::string prompt_text = spec.substr(p + 1, nl == std::string::npos ? std::string::npos : nl - p - 1);
     p = nl == std::string::npos ? spec.size() : nl + 1;
     // The prompt is formatted with the visible values read so far.
-    std::vector<Value> fargs{make_string_auto(prompt_text)};
+    GcVec fargs;
+    fargs.push_back(make_string_auto(prompt_text));
     for (Value v : visargs) fargs.push_back(v);
     Value* fb = vm_sp;
     vm_reserve(fargs.size());

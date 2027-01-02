@@ -1,5 +1,6 @@
 // editor/textprop.cpp — text property intervals and their primitives.
 #include "editor/textprop.hpp"
+#include <optional>
 #include <algorithm>
 #include "editor/buffer.hpp"
 #include "editor/insdel.hpp"
@@ -356,7 +357,7 @@ void PropList::delete_range(int64_t a, int64_t b) {
   runs.shift_from(w, -n);
 }
 
-PropList PropList::slice(int64_t a, int64_t b) const {
+PropList PropList::slice(int64_t a, int64_t b) const {   // (the caller's NoGc holds what comes)
   PropList out;
   for (size_t ri = first_overlap(runs, a); ri < runs.size() && runs[ri].start < b; ++ri) {
     const PropRun& r = runs[ri];
@@ -372,6 +373,7 @@ void PropList::graft(int64_t len, const PropList& other, int64_t offset, bool me
 }
 
 Value PropList::to_flat() const {
+  const NoGc still;
   Value out = Qnil;
   for (auto it = runs.rbegin(); it != runs.rend(); ++it)
     if (!nilp(it->plist)) out = cons(make_fixnum(it->start), cons(make_fixnum(it->end), cons(it->plist, out)));
@@ -431,23 +433,25 @@ struct PropObj {
   int64_t lo, hi;        // valid position range in the object's own coordinates
   int64_t base;          // subtract to get 0-based index
 
-  static PropObj of(Value object) {
-    PropObj o;
+  std::optional<NoGc> still;   // a string's are made over in STRPROPS, and are its own again with `commit'
+
+  static PropObj of(Value object) { return PropObj(object); }
+  explicit PropObj(Value object) {
     if (nilp(object)) object = current_buffer_value();
-    o.obj = object;
+    obj = object;
     if (stringp(object)) {
-      o.is_string = true;
-      o.strprops = string_props(object);
-      o.lo = 0;
-      o.hi = xstring(object)->size;
-      o.base = 0;
+      still.emplace();
+      is_string = true;
+      strprops = string_props(object);
+      lo = 0;
+      hi = xstring(object)->size;
+      base = 0;
     } else {
-      o.buf = as<BufferObj>(object).ptr();
-      o.lo = o.buf->begv;
-      o.hi = o.buf->zv;
-      o.base = 1;
+      buf = as<BufferObj>(object).ptr();
+      lo = buf->begv;
+      hi = buf->zv;
+      base = 1;
     }
-    return o;
   }
   PropList& props() { return is_string ? strprops : buf->props; }
   int64_t len() const { return is_string ? xstring(obj)->size : int64_t(buf->text.size()); }
@@ -751,9 +755,10 @@ EL_INIT(init_textprop) {
     if (props.n & 1) xsignal2(Qwrong_number_of_arguments, Q<"propertize">, make_fixnum(props.n + 1));
     Value r = make_string(s->sv(), s->multibyte());
     xstring(r)->plist = s->plist;
-    PropList pl = string_props(r);
     Value plist = Qnil;
     for (int64_t i = 0; i < props.n; i += 2) plist = cons(props[i], cons(props[i + 1], plist));
+    const NoGc still;
+    PropList pl = string_props(r);
     pl.modify(s->size, 0, s->size, plist, 0);
     set_string_props(r, pl);
     return r;

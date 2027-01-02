@@ -72,6 +72,7 @@ EL_INIT_PRIO(init_cvars, 800) {
     if (lit.starts_with("<")) v = marker_value(lit);
     else {
       Value str = make_string_auto(lit);
+      const GcRoot held(str);   // (its bytes are what is read)
       Reader r(xstring(str)->sv(), xstring(str)->multibyte());
       try {
         v = r.read_one();

@@ -17,7 +17,7 @@ for f in "$@"; do
   pre=""
   [ "$name" = bytecode ] && pre="-l ${bc}c"
   ELTEST="$f" timeout 30 emacs -Q --batch $pre -l tests/driver.el >"$tmp/$name.emacs" 2>/dev/null
-  ELTEST="$f" timeout 30 "$ELISPP" --bootstrap $pre -l tests/driver.el >"$tmp/$name.elispp" 2>"$tmp/$name.err"
+  ELTEST="$f" timeout "${ELISPP_TIMEOUT:-30}" "$ELISPP" --bootstrap $pre -l tests/driver.el >"$tmp/$name.elispp" 2>"$tmp/$name.err"
   rc=$?
   if cmp -s "$tmp/$name.emacs" "$tmp/$name.elispp"; then
     n=$(wc -l <"$tmp/$name.emacs")

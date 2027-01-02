@@ -82,6 +82,7 @@ static Value table_for(Value prop) {
         continue;
       }
       Value s = make_string_auto(lit);
+      const GcRoot held(s);   // (its bytes are what is read)
       Reader r(xstring(s)->sv(), xstring(s)->multibyte());
       Value v = r.read_one();
       // Emacs decodes each char's list value (decomposition) to a fresh

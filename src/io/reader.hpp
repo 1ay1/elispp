@@ -8,6 +8,7 @@ namespace el {
 // Reads Lisp objects from text in Emacs internal encoding.
 class Reader {
  public:
+  // (TEXT isn't copied: one of a Lisp string's own needs that string held)
   Reader(std::string_view text, bool multibyte, size_t pos = 0) : s_(text), pos_(pos), multibyte_(multibyte) {
     // read-positioning-symbols arms the next Reader constructed.
     if (locate_next) { locate_syms_ = true; locate_next = false; }

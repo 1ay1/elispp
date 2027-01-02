@@ -550,7 +550,9 @@ void sweep() {
 
 }  // namespace
 
-uint64_t gc_threshold = 64ull << 20;
+// ELISPP_GC_EVERY=N: a collection each N bytes, to find what it can't see (tests/run.sh under it)
+static const uint64_t gc_every = [] { const char* e = std::getenv("ELISPP_GC_EVERY"); return e ? std::strtoull(e, nullptr, 10) : 0; }();
+uint64_t gc_threshold = gc_every ? gc_every : 64ull << 20;
 uint64_t gc_bytes_since = 0;
 uint64_t gc_count = 0;
 bool gc_inhibit = false;
@@ -751,7 +753,7 @@ void garbage_collect() {
   reset_fast_pools();
   ++gc_count;
   gc_bytes_since = 0;
-  gc_threshold = std::max<uint64_t>(64ull << 20, live_bytes);
+  gc_threshold = gc_every ? gc_every : std::max<uint64_t>(64ull << 20, live_bytes);
   gc_inhibit = false;
   // GNU's gcs-done / gc-elapsed, so gcmh-style Lisp and benchmarks see them.
   static Value q_done = intern("gcs-done"), q_elapsed = intern("gc-elapsed");

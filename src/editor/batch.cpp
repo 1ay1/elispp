@@ -26,14 +26,6 @@ namespace el {
 
 Value copy_list_shallow(Value l);
 
-// No collection meanwhile: markers and overlays are held here by address.
-struct NoGc {
-  bool was = gc_inhibit;
-  NoGc() { gc_inhibit = true; }
-  ~NoGc() { gc_inhibit = was; }
-  NoGc(const NoGc&) = delete;
-};
-
 // ------------------------------------------------------------ writing them down
 void Changes::came(int64_t at, int64_t n) {
   for (size_t i = pins_.size(); i-- > 0 && last(pins_[i]); ++work_)
@@ -78,6 +70,8 @@ Value Changes::held(Value plist) {
 int64_t Changes::put(One& c, size_t at, Value s) {
   const String* st = xstring(s);
   const auto n = size_t(st->size);
+  c.mixed |= c.in;
+  c.in = true;
   if (size_t(st->size_byte) == n && (st->multibyte() || !b_->multibyte)) {
     const size_t behind = pool_.size() - at;
     pool_.resize(pool_.size() + n);
@@ -146,6 +140,7 @@ bool Changes::erase(int64_t from, int64_t to) {
     grown_ -= to - from;
     return true;
   }
+  c.mixed |= c.in;
   // some of it is what was put in here, some lies beside it: as far as the next change that way
   const int64_t below = std::max<int64_t>(0, cs - from), above = std::max<int64_t>(0, to - ce);
   if (all_.size() > 1) {
@@ -217,6 +212,15 @@ void Changes::pin(MarkerObj* m, int64_t pos) {
   const int64_t off = std::clamp<int64_t>(pos - c.at - shift_, 0, c.size());
   for (size_t i = pins_.size(); i-- > 0 && last(pins_[i]);)
     if (pins_[i].marker == m) { pins_[i].off = off; return; }
+}
+
+bool Changes::loses() const {
+  std::vector<std::pair<const OverlayObj*, size_t>> starts, ends;
+  for (const Pin& p : pins_)
+    if (const One& c = all_[p.change]; p.overlay && c.mixed && c.gone > 0 && c.size() > 0 && !nilp(textget(p.overlay->plist, Q<"evaporate">)))
+      (p.end ? ends : starts).emplace_back(p.overlay, p.change);
+  std::sort(starts.begin(), starts.end());
+  return std::any_of(ends.begin(), ends.end(), [&](const auto& e) { return std::binary_search(starts.begin(), starts.end(), e); });
 }
 
 // ------------------------------------------------------------ making them
@@ -451,7 +455,7 @@ EL_INIT_PRIO(init_batch, 200) {
         l = rest;
       } else break;
     }
-    if (l == list || changes.size() == 0) return list;
+    if (l == list || changes.size() == 0 || changes.loses()) return list;
     const Bound anywhere(Q<"inhibit-read-only">, Qt);
     return changes.make(point) ? l : list;
   });

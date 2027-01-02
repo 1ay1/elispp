@@ -851,6 +851,7 @@ EL_INIT(init_reader) {
     if (b < 0) b += s->size;
     if (a < 0 || b > s->size || a > b) args_out_of_range(s, start ? *start : Qnil);
     int64_t ba = string_char_to_byte(s, a), bb = string_char_to_byte(s, b);
+    const GcRoot held(s);   // (its bytes are what is read)
     Reader r(s->sv().substr(0, size_t(bb)), s->multibyte(), size_t(ba));
     Value obj = r.read_one();
     int64_t endchar = s->multibyte() ? count_chars(s->data, int64_t(r.pos())) : int64_t(r.pos());
@@ -873,6 +874,7 @@ EL_INIT(init_reader) {
   DEFUN("read", (Opt<Value> stream) -> Value {
     Value st = stream ? *stream : find_symbol_value(Q<"standard-input">);
     if (stringp(st)) {
+      const GcRoot held(st);
       Reader r(xstring(st)->sv(), xstring(st)->multibyte());
       return r.read_one();
     }
@@ -880,6 +882,7 @@ EL_INIT(init_reader) {
     if (st == Qt || nilp(st)) {
       Value line = read_stdin_line();
       if (nilp(line)) xsignal0(Qend_of_file);
+      const GcRoot held(line);
       Reader r(xstring(line)->sv(), xstring(line)->multibyte());
       return r.read_one();
     }
