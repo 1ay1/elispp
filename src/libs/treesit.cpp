@@ -897,6 +897,14 @@ static bool parse_in_background(Value parser) {
       return b->text->data() + at;
     };
     b->tree = ts_parser_parse(b->parser, b->base, TSInput{b, read, TSInputEncodingUTF8, nullptr});
+    // more than half of a big text's nodes are another's double
+    if (!b->base && b->tree && !b->cancel.load(std::memory_order_relaxed)) {
+      ts_parser_delete(std::exchange(b->parser, nullptr));
+      treesit_pool_apart();
+      TSTree* const all = std::exchange(b->tree, ts_tree_shared_copy(b->tree));
+      // (freeing them takes tens of ms, which nobody need wait for)
+      std::thread([all] { ts_tree_delete(all); }).detach();
+    }
     if (!b->base && b->tree) measure(b);
     if (b->base && b->tree) b->changed = ts_tree_get_changed_ranges(b->base, b->tree, &b->n_changed);
     b->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

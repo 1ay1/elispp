@@ -55,6 +55,9 @@ int64_t buf_bytepos_to_charpos(BufferObj* b, int64_t bytepos);
 
 // What tree-sitter hands over to be freed (treesit_pool.cpp: not malloc's).
 void treesit_free(void* p);
+// What is made next lies in memory of its own, not in the holes of what is
+// there: for a copy of what is freed after.
+void treesit_pool_apart();
 
 #if ELISPP_HAVE_TREESIT
 // A parse on a thread of its own, over a copy of the text (or the buffer's

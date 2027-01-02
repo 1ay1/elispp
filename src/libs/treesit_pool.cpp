@@ -176,8 +176,20 @@ const bool set = [] {
 }  // namespace
 
 void treesit_free(void* p) { give(p); }
+void treesit_pool_apart() {
+  if (!base) return;
+  for (Size& s : sizes) {
+    std::lock_guard lk(s.lock);
+    for (Block *b = s.room, *next; b; b = next) {
+      next = b->next;
+      // (one with nothing in it is as good as new)
+      if (b->live) unlist(s, b);
+    }
+  }
+}
 #else
 void treesit_free(void* p) { std::free(p); }
+void treesit_pool_apart() {}
 #endif
 
 }  // namespace el
