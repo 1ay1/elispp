@@ -16,6 +16,17 @@
 (with-temp-buffer (emacs-lisp-mode) (insert "(let ((x 1))\n(foo x))") (indent-region (point-min) (point-max)) (buffer-string))
 (with-temp-buffer (emacs-lisp-mode) (insert "  foo") (list (current-indentation) (progn (back-to-indentation) (current-column))))
 (with-temp-buffer (insert "\tab") (end-of-line) (current-column))
+;; columns in text with properties: what is hidden or shown as something else counts, a colour doesn't
+(with-temp-buffer
+  (insert (propertize "ab" 'face 'bold) "\tcd" (propertize "hid" 'invisible t) "e" (propertize "x" 'display "12345") "f\n" (propertize "z" 'invisible t) "q")
+  (let (out (col (lambda () (goto-char (point-min)) (end-of-line) (list (point) (current-column) (move-to-column 12) (point)))))
+    (push (funcall col) out)
+    (remove-text-properties 1 (point-max) '(invisible nil)) (push (funcall col) out)
+    (remove-text-properties 1 (point-max) '(display nil)) (push (funcall col) out)
+    (let ((o (make-overlay 2 4))) (overlay-put o 'face 'bold) (push (funcall col) out) (overlay-put o 'invisible t) (push (funcall col) out) (move-overlay o 12 13) (put-text-property 1 2 'my-own 1) (push (funcall col) out))
+    (setq-local char-property-alias-alist '((face font-lock-face))) (push (funcall col) out)
+    (setq-local char-property-alias-alist '((invisible my-hidden))) (put-text-property 1 3 'my-hidden t) (push (funcall col) out)
+    (nreverse out)))
 (with-temp-buffer (insert "abcdef") (move-to-column 3) (point))
 (with-temp-buffer (emacs-lisp-mode) (insert "(a\n  b)") (goto-char 4) (thing-at-point 'symbol))
 (with-temp-buffer (insert "hello world") (goto-char 3) (list (thing-at-point 'word) (bounds-of-thing-at-point 'word)))

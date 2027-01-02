@@ -93,6 +93,33 @@ static int64_t display_width(int64_t pos, int64_t col, int64_t* endp) {
   return width;
 }
 
+// Can nothing between FROM and its line's end (or END) be invisible, or shown
+// as something else?  Asked of the line's runs and overlays once: asking at
+// each character (it is asked twice there) was most of what a column cost in
+// coloured text.
+static bool shown_as_is(BufferObj* b, int64_t from, int64_t end) {
+  if (const Value v = find_symbol_value(Q<"default-text-properties">); v != Qunbound && !nilp(v)) return false;
+  // (font-lock has one in every buffer, for `face')
+  if (const Value v = find_symbol_value(Q<"char-property-alias-alist">); consp(v) && (!nilp(assq_value(Q<"display">, v)) || !nilp(assq_value(Q<"invisible">, v))))
+    return false;
+  int64_t to = from;
+  while (to < end && b->text[size_t(to - 1)] != U'\n') ++to;
+  auto plain = [](Value plist) {
+    for (Value l = plist; consp(l) && consp(XCDR(l)); l = XCDR(XCDR(l)))
+      if (XCAR(l) == Q<"display"> || XCAR(l) == Q<"invisible"> || XCAR(l) == Q<"category">) return false;
+    return true;
+  };
+  const auto& runs = buffer_props(b).runs;
+  // (TO itself too: a run that begins there may be asked about)
+  for (size_t i = runs.first_end_after(from - 1); i < runs.size() && runs.peek(i).start < to; ++i)
+    if (!plain(runs.peek(i).plist)) return false;
+  for (Value o : b->overlays) {
+    const OverlayObj* ov = native_of<OverlayObj>(o);
+    if (ov->start <= to && ov->end >= from && !plain(ov->plist)) return false;
+  }
+  return true;
+}
+
 // indent.c scan_for_column: scan from the start of POS's line to END or
 // until the column reaches GOAL, whichever comes first.  Returns the
 // position reached; COL/PREV_* get the column there and the position and
@@ -113,6 +140,7 @@ static ColumnScan scan_for_column(BufferObj* b, int64_t from, int64_t end, int64
     if (sdt != Qunbound) dt = sdt;
   }
   bool sel_disp = find_symbol_value(Q<"selective-display">) == Qt;
+  if (props && shown_as_is(b, line_start(b, from), end)) props = false;
   int64_t scan = line_start(b, from), col = 0, prev_col = 0, prev_pos = scan;
   while (scan < end) {
     if (props) {
