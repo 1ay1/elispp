@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace el {
@@ -46,9 +47,45 @@ static uint64_t hash_char_array(const char* ptr, size_t len) {
 // buckets in order. mapatoms walks buckets in index order, so iteration
 // order matches GNU Emacs for obarrays built the same way (cc-langs's
 // c-kwds-lang-consts is a mapatoms over `c-lang-constants').
-// Each bucket vector stores its chain oldest-first (push_back = new head).
+// Each bucket stores its chain oldest-first (push_back = new head): one symbol,
+// as most have, in the bucket itself; more in an array, its own or (a restored
+// obarray's) a stretch of `pool'.
+class Bucket {
+  static constexpr uint32_t LENT = UINT32_MAX;
+  union { Value one_; Value* many_; };
+  uint32_t n_ = 0, cap_ = 0;   // cap_ 0: in `one_'; LENT: in the pool
+ public:
+  Bucket() : many_(nullptr) {}
+  Bucket(Bucket&& o) noexcept : many_(o.many_), n_(std::exchange(o.n_, 0)), cap_(std::exchange(o.cap_, 0)) {}
+  Bucket& operator=(Bucket&& o) noexcept { std::swap(many_, o.many_); std::swap(n_, o.n_); std::swap(cap_, o.cap_); return *this; }
+  ~Bucket() { if (cap_ && cap_ != LENT) delete[] many_; }
+  Value* begin() { return cap_ ? many_ : &one_; }
+  Value* end() { return begin() + n_; }
+  const Value* begin() const { return cap_ ? many_ : &one_; }
+  const Value* end() const { return begin() + n_; }
+  size_t size() const { return n_; }
+  Value& operator[](size_t i) { return begin()[i]; }
+  Value operator[](size_t i) const { return begin()[i]; }
+  void lend(Value* p, uint32_t n) {   // (into one that is empty)
+    n_ = n;
+    if (n == 1) one_ = *p;
+    else if (n) many_ = p, cap_ = LENT;
+  }
+  void push_back(Value v) {
+    if (n_ == (cap_ == LENT ? n_ : std::max(cap_, 1u))) {
+      const uint32_t cap = std::max(2u, n_ * 2);
+      auto* to = new Value[cap];
+      std::copy(begin(), end(), to);
+      if (cap_ && cap_ != LENT) delete[] many_;
+      many_ = to, cap_ = cap;
+    }
+    begin()[n_++] = v;
+  }
+  void erase(size_t i) { std::copy(begin() + i + 1, end(), begin() + i); --n_; }
+};
 struct Obarray : NativeObj {
-  std::vector<std::vector<Value>> buckets;
+  std::vector<Bucket> buckets;
+  std::vector<Value> pool;
   int bits = 3;
   size_t count = 0;
   explicit Obarray(int b = 3) : buckets(size_t(1) << b), bits(b) {}
@@ -72,18 +109,17 @@ struct Obarray : NativeObj {
     if (++count > buckets.size()) grow();
   }
   void grow() {
-    std::vector<std::vector<Value>> old;
+    std::vector<Bucket> old(size_t(1) << ++bits);
     old.swap(buckets);
-    ++bits;
-    buckets.assign(size_t(1) << bits, {});
     for (auto& b : old)
       for (size_t i = b.size(); i-- > 0;) buckets[index(symbol_name(b[i]))].push_back(b[i]);
+    pool = {};
   }
   bool erase(Value sym) {
     auto& b = buckets[index(symbol_name(sym))];
     for (size_t i = b.size(); i-- > 0;)
       if (b[i] == sym) {
-        b.erase(b.begin() + ptrdiff_t(i));
+        b.erase(i);
         --count;
         return true;
       }
@@ -94,7 +130,8 @@ struct Obarray : NativeObj {
       for (size_t i = b.size(); i-- > 0;) f(b[i]);
   }
   void clear() {
-    buckets.assign(size_t(1) << 3, {});
+    buckets = std::vector<Bucket>(size_t(1) << 3);
+    pool = {};
     bits = 3;
     count = 0;
   }
@@ -309,13 +346,21 @@ void obarray_symbols(Value ob, GcVec& out) {
 // Snapshot (dump/pdump.cpp): the exact bucket layout, so mapatoms order
 // survives a restore. Each bucket is oldest-first.
 int obarray_bits(Value ob) { return obarray_arg(ob)->bits; }
-void obarray_buckets(Value ob, std::vector<std::vector<Value>>* out) { *out = obarray_arg(ob)->buckets; }
-void obarray_set_buckets(Value ob, int bits, std::vector<std::vector<Value>>&& buckets) {
+// Each bucket's length, and all they hold end to end.
+void obarray_buckets(Value ob, std::vector<uint32_t>* sizes, std::vector<Value>* all) {
+  for (auto& b : obarray_arg(ob)->buckets) {
+    sizes->push_back(uint32_t(b.size()));
+    all->insert(all->end(), b.begin(), b.end());
+  }
+}
+void obarray_set_buckets(Value ob, int bits, const std::vector<uint32_t>& sizes, std::vector<Value>&& all) {
   Obarray* o = obarray_arg(ob);
   o->bits = bits;
-  o->buckets = std::move(buckets);
-  o->count = 0;
-  for (auto& b : o->buckets) o->count += b.size();
+  o->buckets = std::vector<Bucket>(sizes.size());
+  o->pool = std::move(all);
+  o->count = o->pool.size();
+  Value* at = o->pool.data();
+  for (size_t i = 0; i < sizes.size(); at += sizes[i++]) o->buckets[i].lend(at, sizes[i]);
 }
 Value make_obarray_object(int bits) { return make_native(PVec::Obarray, new Obarray(bits)); }
 // A symbol object for the restorer: fresh and uninterned (the restorer

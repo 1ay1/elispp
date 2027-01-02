@@ -33,6 +33,18 @@ struct CharTableObj final : NativeObj {
   Value get(int64_t c) const;                      // with default + parent
   void set(int64_t c, Value v) { set_range(c, c, v); }
   void set_range(int64_t from, int64_t to, Value v);
+  // Fills a whole table from its first character to its last, a run after the
+  // other (for_each_run's). Not counted in char_table_writes: whoever fills a
+  // table that was read before counts that himself.
+  class Filler {
+    CharTableObj& t_;
+    int64_t at_ = 0;
+    Leaf* leaf_ = nullptr;
+   public:
+    explicit Filler(CharTableObj& t) : t_(t) {}
+    bool run(int64_t n, Value v);   // false: past the last character
+    bool whole() const { return at_ == 0x400000; }
+  };
   // Calls f(from, to, value) for maximal runs of `eq' own values (nil included).
   template <class F> void for_each_run(F&& f) const { for_each_run_in(0, 0x3FFFFF, f); }
   // Same, restricted to [lo, hi]: only touches the trie blocks it overlaps.

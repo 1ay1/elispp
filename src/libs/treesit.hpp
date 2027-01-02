@@ -127,6 +127,9 @@ struct TsNodeObj final : LibObj {
   Value type_symbol() const override { return intern("treesit-node"); }
   void trace(Tracer& t) override { t.mark(parser); }
 };
+std::pair<std::string, std::string> treesit_language_source(const TSLanguage* lang);   // the library LANG was loaded from, and its function there
+// ts_query_new, or the same query from the ones made ahead (treesit_ahead.cpp).
+TSQuery* treesit_query_new(const TSLanguage* lang, std::string_view source, uint32_t* off, TSQueryError* error);
 struct TsQueryObj final : LibObj {
   Value language = Qnil, source = Qnil;
   TSQuery* query = nullptr;

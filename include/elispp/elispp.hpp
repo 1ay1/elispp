@@ -197,4 +197,9 @@ class Runtime {
 Host& host();
 const std::vector<BufferObserver*>& buffer_observers();
 
+// Compile, on threads of their own, the tree-sitter queries noted in FILE by
+// an earlier run (Lisp's `treesit-note-queries' writes it, the first time too):
+// for a program that knows what it will open before its Lisp is up. Once.
+void prepare_queries(std::string file);
+
 }  // namespace elispp

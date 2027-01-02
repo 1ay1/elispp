@@ -89,7 +89,7 @@ TSQuery* ensure_query_compiled(Value query, Value* sig, Value* data) {
   uint32_t off;
   TSQueryError et;
   std::string_view s = xstring(source)->sv();
-  TSQuery* tq = ts_query_new(lang, s.data(), uint32_t(s.size()), &off, &et);
+  TSQuery* tq = treesit_query_new(lang, s, &off, &et);
   if (!tq) {
     *sig = Q<"treesit-query-error">;
     *data = query_signal_data(off, et, source);
@@ -322,7 +322,7 @@ Value query_capture(Value node, Value query, Value beg, Value end, Value node_on
     uint32_t off;
     TSQueryError et;
     std::string_view s = xstring(src)->sv();
-    tq = ts_query_new(lang, s.data(), uint32_t(s.size()), &off, &et);
+    tq = treesit_query_new(lang, s, &off, &et);
     if (!tq) xsignal(Q<"treesit-query-error">, query_signal_data(off, et, src));
     cursor = ts_query_cursor_new();
     need_free = true;
@@ -640,7 +640,7 @@ EL_INIT_PRIO(init_treesit_query, 173) {
       for (size_t i; (i = next.fetch_add(1)) < objs.size();) {
         uint32_t off;
         TSQueryError et;
-        objs[i]->query = ts_query_new(lang, sources[i].data(), uint32_t(sources[i].size()), &off, &et);
+        objs[i]->query = treesit_query_new(lang, sources[i], &off, &et);
       }
     };
     {

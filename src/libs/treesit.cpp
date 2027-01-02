@@ -492,7 +492,7 @@ const char* read_buffer(void* payload, uint32_t byte_index, TSPoint, uint32_t* b
 struct LoadedLang {
   Value symbol;
   const TSLanguage* lang;
-  std::string filename;
+  std::string filename, function;
 };
 std::vector<LoadedLang> lang_cache;
 
@@ -604,9 +604,14 @@ const TSLanguage* treesit_load_language(Value language_symbol, Value* sig, Value
   Dl_info info{};
   std::string fname;
   if (dladdr(reinterpret_cast<void*>(langfn), &info) && info.dli_fname) fname = info.dli_fname;
-  lang_cache.push_back({language_symbol, lang, fname});
+  lang_cache.push_back({language_symbol, lang, fname, c_name});
   if (filename) *filename = lang_cache.back().filename.c_str();
   return lang;
+}
+
+std::pair<std::string, std::string> treesit_language_source(const TSLanguage* lang) {
+  for (auto& e : lang_cache) if (e.lang == lang) return {e.filename, e.function};
+  return {};
 }
 
 Value resolve_language_symbol(Value lang) {

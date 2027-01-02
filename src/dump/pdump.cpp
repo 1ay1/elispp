@@ -75,8 +75,8 @@ Value hash_table_restore_shell(Value test_name, Value cmp, Value hfn, int kind, 
 void hash_table_set_test(Value h, Value test_name, Value cmp, Value hfn, int kind, Value weak);
 void hash_table_restore_entries(Value h, const std::vector<Value>& kv);
 int obarray_bits(Value ob);
-void obarray_buckets(Value ob, std::vector<std::vector<Value>>* out);
-void obarray_set_buckets(Value ob, int bits, std::vector<std::vector<Value>>&& buckets);
+void obarray_buckets(Value ob, std::vector<uint32_t>* sizes, std::vector<Value>* all);
+void obarray_set_buckets(Value ob, int bits, const std::vector<uint32_t>& sizes, std::vector<Value>&& all);
 Value make_obarray_object(int bits);
 Value dump_new_symbol();
 bool blv_dump_local_if_set(Symbol* s);
@@ -185,9 +185,10 @@ template <class F> void each_child(Value v, F&& f) {
       return;
     }
     case PVec::Obarray: {
-      std::vector<std::vector<Value>> b;
-      obarray_buckets(v, &b);
-      for (auto& bucket : b) for (Value s : bucket) f(s);
+      std::vector<uint32_t> sizes;
+      std::vector<Value> all;
+      obarray_buckets(v, &sizes, &all);
+      for (Value s : all) f(s);
       return;
     }
     case PVec::Marker: f(native_of<MarkerObj>(v)->bufv); return;
@@ -322,7 +323,7 @@ uint64_t base_fingerprint() {
 }
 
 // ------------------------------------------------------------ file
-constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '4'};
+constexpr char MAGIC[8] = {'E', 'L', 'D', 'U', 'M', 'P', '0', '5'};
 
 std::string self_exe() { return el::platform::executable_path(); }
 
@@ -700,21 +701,19 @@ struct Writer {
         out.val(ct->purpose); out.val(ct->dflt); out.val(ct->parent);
         out.u64(ct->extras.size());
         for (Value e : ct->extras) out.val(e);
-        std::vector<std::tuple<int64_t, int64_t, Value>> runs;
-        ct->for_each_run_in(0, 0x3FFFFF, [&](int64_t a, int64_t b, Value r) { runs.push_back({a, b, r}); });
-        out.u64(runs.size());
-        for (auto& [a, b, r] : runs) { out.i64(a); out.i64(b); out.val(r); }
+        // (side by side, from the first character to the last: how long each is says it all)
+        ct->for_each_run_in(0, 0x3FFFFF, [&](int64_t a, int64_t b, Value r) { out.u64(uint64_t(b - a + 1)); out.val(r); });
         return;
       }
       case PVec::Obarray: {
-        std::vector<std::vector<Value>> b;
-        obarray_buckets(v, &b);
+        std::vector<uint32_t> sizes;
+        std::vector<Value> all;
+        obarray_buckets(v, &sizes, &all);
         out.u64(uint64_t(obarray_bits(v)));
-        out.u64(b.size());
-        for (auto& bucket : b) {
-          out.u64(bucket.size());
-          for (Value s : bucket) out.val(s);
-        }
+        out.u64(sizes.size());
+        out.u64(all.size());
+        for (const uint32_t n : sizes) out.u64(n);
+        for (Value s : all) out.val(s);
         return;
       }
       case PVec::Marker: {
@@ -889,25 +888,24 @@ void restore_body(Reader& R, Value v, Pending& P) {
       uint64_t ne = in.u64();
       ct->extras.assign(size_t(ne), Qnil);
       for (uint64_t i = 0; i < ne && !in.bad; ++i) ct->extras[i] = in.val();
-      uint64_t nr = in.u64();
-      for (uint64_t i = 0; i < nr && !in.bad; ++i) {
-        int64_t a = in.i64(), b = in.i64();
-        Value r = in.val();
-        ct->set_range(a, b, r);
+      for (CharTableObj::Filler f(*ct); !f.whole() && !in.bad;) {
+        const int64_t n = int64_t(in.u64());
+        if (!f.run(n, in.val())) in.bad = true;
       }
       return;
     }
     case PVec::Obarray: {
       int bits = int(in.u64());
       uint64_t nb = in.u64();
-      std::vector<std::vector<Value>> buckets;
-      buckets.resize(size_t(nb));
-      for (uint64_t i = 0; i < nb && !in.bad; ++i) {
-        uint64_t n = in.u64();
-        buckets[i].reserve(size_t(n));
-        for (uint64_t k = 0; k < n && !in.bad; ++k) buckets[i].push_back(in.val());
-      }
-      obarray_set_buckets(v, bits, std::move(buckets));
+      const uint64_t all = in.u64();
+      if (bits < 0 || bits > 31 || nb != uint64_t(1) << bits || nb > uint64_t(in.end - in.p) || all > uint64_t(in.end - in.p)) { in.bad = true; return; }
+      std::vector<uint32_t> sizes(static_cast<size_t>(nb));
+      uint64_t sum = 0;
+      for (uint32_t& n : sizes) sum += n = uint32_t(in.u64());
+      if (sum != all) { in.bad = true; return; }
+      std::vector<Value> held(static_cast<size_t>(all));
+      for (Value& s : held) s = in.val();
+      obarray_set_buckets(v, bits, sizes, std::move(held));
       return;
     }
     case PVec::Marker: {
@@ -1127,17 +1125,20 @@ void pdump_note_preload() {
   n_preload_roots = gc_static_roots().size();
   // nil and t are static symbols (never visited as heap objects) but their
   // plists and functions change during loadup.
-  for (Value v : {Qnil, Qt}) {
-    base_index[v.bits] = base_objects.size();
-    base_objects.push_back(v);
-  }
+  for (Value v : {Qnil, Qt}) base_objects.push_back(v);
   walk_heap([&](Value v) {
-    if (!identity_kind(v) || v == Qnil || v == Qt) return;
-    base_index[v.bits] = base_objects.size();
-    base_objects.push_back(v);
+    if (identity_kind(v) && v != Qnil && v != Qt) base_objects.push_back(v);
   }, n_preload_roots);
   base_root->assign(base_objects.begin(), base_objects.end());
+}
+
+// No snapshot to start from: what the one made after loadup needs to know of
+// how things were before it.
+static void note_to_save() {
+  recording = base_recorded && !disabled();
+  if (!recording) return;
   for (Value v : base_objects) {
+    base_index.emplace(v.bits, base_index.size());
     if (symbolp(v)) {
       Symbol* s = xsymbol(v);
       if (s->redirect == Redirect::Forwarded && s->fwdkind != FwdKind::Obj) {
@@ -1155,7 +1156,6 @@ void pdump_note_preload() {
   }
   auto& roots = gc_static_roots();
   for (size_t i = 0; i < n_preload_roots; ++i) init_roots.push_back(init_of(*roots[i]));
-  recording = !disabled();
 }
 
 void pdump_save(const PdumpKey& key) {
@@ -1228,11 +1228,8 @@ void pdump_save(const PdumpKey& key) {
       if (aside(W.objs[i])) set_aside(false, i - simple, W.objs[i]);
     for (size_t j = 0; j < base_objects.size(); ++j)
       if (aside(base_objects[j])) set_aside(true, j, base_objects[j]);
-    // the obarrays each by itself, and then the char-tables, one job for them all (set_range counts its calls)
-    std::stable_sort(asides.begin(), asides.end(), [&](auto& a, auto& b) {
-      const auto tab = [&](auto& x) { return pvecp(x.first.first ? base_objects[x.first.second] : W.objs[simple + x.first.second], PVec::CharTable); };
-      return tab(a) < tab(b);
-    });
+    // the longest first: nothing is left to wait for at the end
+    std::stable_sort(asides.begin(), asides.end(), [](auto& a, auto& b) { return a.second.size() > b.second.size(); });
     W.out.u64(asides.size());
     for (auto& [what, body] : asides) { W.out.u8(what.first); W.out.u64(what.second); W.out.bytes(body); }
     for (size_t i = simple; i < W.objs.size(); ++i) if (!aside(W.objs[i])) W.body(W.objs[i]);
@@ -1275,7 +1272,7 @@ void pdump_save(const PdumpKey& key) {
   }
 }
 
-bool pdump_restore(const PdumpKey& key) {
+static bool restore_heap(const PdumpKey& key) {
   if (disabled() || !base_recorded) return false;
   std::string kb = key_blob(key);
   std::string path = cache_path(kb);
@@ -1295,7 +1292,7 @@ bool pdump_restore(const PdumpKey& key) {
   const std::string_view summed = blob.substr(0, size_t(outer.p - blob.data()));
   uint64_t sum = outer.u64();
   if (outer.bad) return reject("truncated");
-  Crew crew(std::min<size_t>(4, std::max(1u, std::thread::hardware_concurrency()) - 1));
+  Crew crew(std::min<size_t>(8, std::max(1u, std::thread::hardware_concurrency()) - 1));
   std::vector<uint64_t> sums(sum_pieces(summed));
   crew.start(sums.size(), [&](size_t k) { sums[k] = checksum_piece(summed.substr(k * SUM_PIECE, SUM_PIECE)); });
   crew.finish();
@@ -1367,31 +1364,31 @@ bool pdump_restore(const PdumpKey& key) {
   // what is long and by itself, then the pieces
   struct Aside { Value v; std::string_view body; };
   std::vector<Aside> asides(R.in.bad ? 0 : std::min<uint64_t>(R.in.u64(), n));
-  size_t alone = 0;   // the char-tables, from here on, are one job
   for (Aside& a : asides) {
     const bool base = R.in.u8();
     const uint64_t i = R.in.u64();
     a.body = R.in.bytes();
     if (R.in.bad || i >= (base ? base_objects.size() : n - nsimple)) { R.in.bad = true; break; }
     a.v = base ? base_objects[i] : R.objs[nsimple - R.ncons + i];
-    alone += pvecp(a.v, PVec::Obarray);
   }
-  if (R.in.bad) pieces.clear(), asides.clear(), alone = 0;
+  if (R.in.bad) pieces.clear(), asides.clear();
   std::atomic<bool> bad{false};
   char* const text = const_cast<char*>(text_s.data());
   snapshot_bytes = reinterpret_cast<uint8_t*>(text);
   snapshot_bytes_end = snapshot_bytes + text_s.size();
-  crew.start(alone + 1 + pieces.size(), [&](size_t k) {
+  crew.start(asides.size() + pieces.size(), [&](size_t k) {
     Reader r;
     r.conses = R.conses, r.ncons = R.ncons, r.objs = R.objs, r.nobjs = R.nobjs;
     Pending none;
     const auto from = [&](std::string_view s) { r.in = DumpIn{s.data(), s.data() + s.size(), &Reader::dec_cb, &r}; };
-    if (k <= alone) {
-      for (size_t i = k, e = k < alone ? k + 1 : asides.size(); i < e && !r.in.bad; ++i) { from(asides[i].body); restore_body(r, asides[i].v, none); }
+    if (k < asides.size()) {
+      from(asides[k].body);
+      restore_body(r, asides[k].v, none);
     } else {
-      const Piece& p = pieces[k - alone - 1];
+      const size_t at = k - asides.size();
+      const Piece& p = pieces[at];
       const Group& g = groups[p.group];
-      const uint64_t to = k - alone < pieces.size() && pieces[k - alone].group == p.group ? pieces[k - alone].from : g.n;
+      const uint64_t to = at + 1 < pieces.size() && pieces[at + 1].group == p.group ? pieces[at + 1].from : g.n;
       if (p.at > contents.size() || p.text > text_s.size() || to < p.from) { bad = true; return; }
       from(contents.substr(size_t(p.at)));
       make_piece(r, g, runs[p.group], p.from, to - p.from, text + p.text, text + text_s.size());
@@ -1408,6 +1405,7 @@ bool pdump_restore(const PdumpKey& key) {
   }
   crew.finish();
   if (bad) R.in.bad = true;
+  ++char_table_writes;
   auto& roots = gc_static_roots();
   uint64_t nr = R.in.u64();
   if (nr != n_preload_roots) R.in.bad = true;
@@ -1442,6 +1440,12 @@ bool pdump_restore(const PdumpKey& key) {
   }
   if (verbose()) fprintf(stderr, "[snapshot] restored %zu objects from %s\n", R.nobjs, path.c_str());
   return true;
+}
+
+bool pdump_restore(const PdumpKey& key) {
+  if (restore_heap(key)) return true;
+  note_to_save();
+  return false;
 }
 
 }  // namespace el

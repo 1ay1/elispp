@@ -38,6 +38,25 @@ Value CharTableObj::get(int64_t c) const {
 
 uint64_t char_table_writes = 0;
 
+bool CharTableObj::Filler::run(int64_t n, Value v) {
+  if (n < 1 || n > 0x400000 - at_) return false;
+  for (const int64_t end = at_ + n; at_ < end;) {
+    Top& t = t_.top[at_ >> 16];
+    if ((at_ & 0xFFFF) == 0 && end - at_ >= 0x10000) { t.mid.reset(); t.uniform = v; at_ += 0x10000; continue; }
+    if ((at_ & 0xFFFF) == 0) t.mid = std::make_unique<Mid>();
+    const size_t j = size_t(at_ >> 8) & 255;
+    if ((at_ & 255) == 0 && end - at_ >= 256) { t.mid->uniform[j] = v; at_ += 256; continue; }
+    if ((at_ & 255) == 0) {
+      t.mid->uniform[j] = Qnil;
+      leaf_ = (t.mid->leaf[j] = std::make_unique_for_overwrite<Leaf>()).get();
+    }
+    const int64_t to = std::min(end, (at_ | 255) + 1);
+    std::fill(leaf_->v + (at_ & 255), leaf_->v + ((to - 1) & 255) + 1, v);
+    at_ = to;
+  }
+  return true;
+}
+
 void CharTableObj::set_range(int64_t from, int64_t to, Value v) {
   ++char_table_writes;
   from = std::max<int64_t>(from, 0);
